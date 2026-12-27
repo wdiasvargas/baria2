@@ -13,6 +13,12 @@ pub struct Config {
     pub input_file: Option<str>,
     /// Expected digest of the finished file (`--checksum=type=hex`).
     pub checksum: Option<baria2.checksum.Spec>,
+    /// Bytes per second, 0 = unlimited. Overall caps the whole process, the other two cap
+    /// one download at a time (aria2's four limit flags).
+    pub max_overall_download: u64,
+    pub max_download: u64,
+    pub max_overall_upload: u64,
+    pub max_upload: u64,
     pub min_split_size: u64,
     /// PEM bundle used instead of the system anchors (private CA / self-signed test server).
     pub ca_certificate: Option<str>,
@@ -65,6 +71,10 @@ usage: baria2 [options] <url...>
                                        community list at cf.trackerslist.com)
       --no-default-trackers            keep only the torrent's own trackers
       --checksum=<TYPE=HEX>            verify the finished file (sha-1, sha-256, md5)
+      --max-overall-download-limit=<SPEED>  total download cap, e.g. 5M, 800K (0 = off)
+      --max-download-limit=<SPEED>     cap for one download (0 = off)
+      --max-overall-upload-limit=<SPEED>    total upload limit (seeding)
+      --max-upload-limit=<SPEED>       upload limit per torrent
   -q, --quiet                          no progress output
   -h, --help                           this text
   -V, --version                        print version
@@ -84,6 +94,10 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
         max_concurrent: 4,
         input_file: Option<str>.None,
         checksum: Option<baria2.checksum.Spec>.None,
+        max_overall_download: 0,
+        max_download: 0,
+        max_overall_upload: 0,
+        max_upload: 0,
         min_split_size: 524288,
         ca_certificate: Option<str>.None,
         max_peers: 20,
@@ -138,6 +152,30 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
                     }
                 }
                 .Some(.InputFile) => cfg.input_file = Option.Some(value),
+                .Some(.OverallDown) => {
+                    match baria2.limit.parse_rate(value) {
+                        .Some(n) => cfg.max_overall_download = n,
+                        .None => { return .Err(bad_value("--max-overall-download-limit", value)) }
+                    }
+                }
+                .Some(.PerDown) => {
+                    match baria2.limit.parse_rate(value) {
+                        .Some(n) => cfg.max_download = n,
+                        .None => { return .Err(bad_value("--max-download-limit", value)) }
+                    }
+                }
+                .Some(.OverallUp) => {
+                    match baria2.limit.parse_rate(value) {
+                        .Some(n) => cfg.max_overall_upload = n,
+                        .None => { return .Err(bad_value("--max-overall-upload-limit", value)) }
+                    }
+                }
+                .Some(.PerUp) => {
+                    match baria2.limit.parse_rate(value) {
+                        .Some(n) => cfg.max_upload = n,
+                        .None => { return .Err(bad_value("--max-upload-limit", value)) }
+                    }
+                }
                 .Some(.Checksum) => {
                     let parsed = baria2.checksum.parse(value)
                     match parsed {
@@ -207,6 +245,10 @@ pub enum Target {
     MaxConcurrent,
     InputFile,
     Checksum,
+    OverallDown,
+    PerDown,
+    OverallUp,
+    PerUp,
     MinSplit,
     Dir,
     Out,
@@ -226,6 +268,10 @@ fn flag_target(name: str) -> Option<Target> {
         "--max-concurrent-downloads" | "-j" => .Some(.MaxConcurrent),
         "--input-file" | "-i" => .Some(.InputFile),
         "--checksum" => .Some(.Checksum),
+        "--max-overall-download-limit" => .Some(.OverallDown),
+        "--max-download-limit" => .Some(.PerDown),
+        "--max-overall-upload-limit" => .Some(.OverallUp),
+        "--max-upload-limit" => .Some(.PerUp),
         "--min-split-size" => .Some(.MinSplit),
         "--dir" | "-d" => .Some(.Dir),
         "--out" | "-o" => .Some(.Out),

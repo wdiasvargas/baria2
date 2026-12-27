@@ -3,6 +3,21 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [0.9.0] - 2026-12-27
+
+### Added
+- **Rate limits**, aria2's four flags with `5M` / `800K` / `0` (off) syntax:
+  `--max-overall-download-limit`, `--max-download-limit`, `--max-overall-upload-limit`,
+  `--max-upload-limit`.
+- One token bucket per limit, shared by every connection and by the BitTorrent peers, so the
+  cap is aggregate rather than per socket. Downloads pay as bytes arrive, seeds pay before a
+  piece is sent.
+- Malformed speeds (`abc`, `1Z`) are rejected at parse time with the flag named.
+
+### Changed
+- Workers carry an optional gate pair (overall + local) through the HTTP and torrent paths;
+  `Limits` is closed per entry so a batch entry does not leak another's budget.
+
 ## [0.8.0] - 2026-12-27
 
 ### Added

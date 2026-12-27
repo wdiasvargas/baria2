@@ -184,7 +184,7 @@ pub fn done_count(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>) 
 }
 
 /// Downloads one piece from a peer, pipelining a few block requests.
-fn fetch_piece(mut w: baria2.peer.Wire, meta: baria2.torrent.Meta, index: u64, deadline: u64) -> Result<Vec<u8>, baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn fetch_piece(mut w: baria2.peer.Wire, meta: baria2.torrent.Meta, index: u64, deadline: u64, dl1: Option<baria2.limit.Gate>, dl2: Option<baria2.limit.Gate>) -> Result<Vec<u8>, baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let len = baria2.torrent.piece_len(meta, index)
     if len == 0 { return .Ok(Vec.new()) }
     let data = Vec.filled(len, 0u8)
@@ -212,6 +212,8 @@ fn fetch_piece(mut w: baria2.peer.Wire, meta: baria2.torrent.Meta, index: u64, d
                 // A stale block from an earlier piece: ignore it.
                 continue
             }
+            baria2.limit.consume_opt(dl1, block.len())
+            baria2.limit.consume_opt(dl2, block.len())
             let at = begin
             let stop = std.num.min(at + block.len(), len)
             let j: u64 = 0
@@ -237,8 +239,12 @@ fn finished_count(h: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
 }
 
 /// One peer: handshake, interested, then claim and download pieces until none are left.
-pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, finished: std.sync.Shared<std.sync.Mutex<u64>>, peer: baria2.tracker.Peer) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, finished: std.sync.Shared<std.sync.Mutex<u64>>, peer: baria2.tracker.Peer, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     defer worker_finished_later(finished)
+    let dl1 = baria2.limit.take(limits.dl_overall)
+    let dl2 = baria2.limit.take(limits.dl_local)
+    defer baria2.limit.drop_opt(move dl1)
+    defer baria2.limit.drop_opt(move dl2)
     let connected = baria2.peer.connect(peer.host, peer.port, ctx.meta.info_hash, ctx.peer_id)
     let w = match connected {
         .Ok(w) => w,
@@ -281,7 +287,7 @@ pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.piece
             .None => break,
         }
         cursor = index + 1
-        let outcome = fetch_piece(mut w, ctx.meta.clone(), index, deadline)
+        let outcome = fetch_piece(mut w, ctx.meta.clone(), index, deadline, dl1, dl2)
         match outcome {
             .Ok(data) => {
                 let hash = std.crypto.sha1(data.view_of())
@@ -427,6 +433,13 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
         std.sys.Stdio.eprintln("baria2: ${peers.len()} peer(s) from the tracker")
     }
 
+    // Rate limits: the aggregate and per-download gates both apply to the torrent.
+    let limits = baria2.limit.Limits {
+        dl_overall: if cfg.max_overall_download > 0 { Option.Some(baria2.limit.make(cfg.max_overall_download)) } else { Option.None },
+        dl_local: if cfg.max_download > 0 { Option.Some(baria2.limit.make(cfg.max_download)) } else { Option.None },
+        ul_overall: if cfg.max_overall_upload > 0 { Option.Some(baria2.limit.make(cfg.max_overall_upload)) } else { Option.None },
+        ul_local: if cfg.max_upload > 0 { Option.Some(baria2.limit.make(cfg.max_upload)) } else { Option.None },
+    }
     let stop = std.sync.Shared.new_mutex<bool>(false)
     let slots = std.sync.Shared.new_mutex<u64>(0)
     let share = baria2.seeder.Share { meta: meta.clone(), dir: cfg.dir.clone() }
@@ -448,7 +461,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
                 let sh = shared.share()
                 let sl = slots.share()
                 let sp = stop.share()
-                baria2.seeder.serve_fanout(listen_port, share.clone(), sh, sl, cfg.max_uploads, peer_id, sp, cfg.quiet, 8)
+                baria2.seeder.serve_fanout(listen_port, share.clone(), sh, sl, cfg.max_uploads, peer_id, sp, cfg.quiet, 8, limits)
                 std.sync.Shared.release_mutex(move sh)
                 std.sync.Shared.release_mutex(move sl)
                 std.sync.Shared.release_mutex(move sp)
@@ -463,7 +476,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
                 let sh = shared.share()
                 let cnt = baria2.progress.handle(prog)
                 let fin = finish.share()
-                peer_worker(ctx, sh, cnt, fin, peer)
+                peer_worker(ctx, sh, cnt, fin, peer, limits)
                 std.sync.Shared.release_mutex(move sh)
                 std.sync.Shared.release_mutex(move cnt)
                 std.sync.Shared.release_mutex(move fin)
@@ -511,6 +524,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     std.sync.Shared.release_mutex(move finish)
     std.sync.Shared.release_mutex(move stop)
     std.sync.Shared.release_mutex(move slots)
+    baria2.limit.close(move limits)
 
     let finished = summary.0
     let snap = summary.1

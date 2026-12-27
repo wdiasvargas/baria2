@@ -79,7 +79,7 @@ pub fn read_range(share: Share, index: u64, begin: u64, len: u64) -> Option<Vec<
 }
 
 /// Serves one inbound peer: handshake, our bitfield, then unchoke + request handling.
-pub fn serve(move inbound: std.os.Fd, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, max_uploads: u64, peer_id: [u8; 20], quiet: bool) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+pub fn serve(move inbound: std.os.Fd, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, max_uploads: u64, peer_id: [u8; 20], quiet: bool, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let accepted = baria2.peer.accept(move inbound, share.meta.info_hash, peer_id)
     let w = match accepted {
         .Ok(w) => w,
@@ -161,6 +161,7 @@ pub fn serve(move inbound: std.os.Fd, share: Share, states: std.sync.Shared<std.
                     put_u32(mut frame, index)
                     put_u32(mut frame, begin)
                     frame.push_bytes(bytes.view_of())
+                    baria2.limit.paid_upload(limits, bytes.len())
                     match baria2.peer.send(mut w, baria2.peer.ID_PIECE, frame.view_of(), deadline) {
                         .Ok(_) => served += 1,
                         .Err(_) => break,
@@ -194,7 +195,7 @@ fn be32(b: [u8], at: u64) -> u64 {
 /// One acceptor: open our own SO_REUSEPORT listener, accept, serve one peer at a time.
 /// Several of these run in parallel, which is how concurrency is obtained without handing
 /// a linear socket to another task.
-fn serve_loop(port: u16, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn serve_loop(port: u16, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let opened = listen_shared(port)
     let l = match opened {
         .Ok(v) => v,
@@ -206,7 +207,7 @@ fn serve_loop(port: u16, share: Share, states: std.sync.Shared<std.sync.Mutex<ba
             _ => .Err(()),
         }
         match accepted {
-            .Ok(fd) => serve(move fd, share.clone(), states, slots, max_uploads, peer_id, quiet),
+            .Ok(fd) => serve(move fd, share.clone(), states, slots, max_uploads, peer_id, quiet, limits),
             .Err(_) => {
                 let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(120))?) } catch { _ => .Err(()) }
             }
@@ -237,7 +238,7 @@ fn listen_shared(port: u16) -> Result<Listener, str> needs { std.sys.Net } {
 }
 
 /// Starts `acceptors` uplink workers and waits until `stop` is set.
-pub fn serve_fanout(port: u16, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool, acceptors: u64) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn serve_fanout(port: u16, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool, acceptors: u64, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let k: u64 = 0
@@ -246,7 +247,7 @@ pub fn serve_fanout(port: u16, share: Share, states: std.sync.Shared<std.sync.Mu
                 let sh = states.share()
                 let sl = slots.share()
                 let sp = stop.share()
-                serve_loop(port, share.clone(), sh, sl, max_uploads, peer_id, sp, quiet)
+                serve_loop(port, share.clone(), sh, sl, max_uploads, peer_id, sp, quiet, limits)
                 std.sync.Shared.release_mutex(move sh)
                 std.sync.Shared.release_mutex(move sl)
                 std.sync.Shared.release_mutex(move sp)

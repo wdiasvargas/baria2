@@ -34,6 +34,7 @@ torrent path can reuse the same transport, progress and exit-code rules.
 | `progress.blood` | Shared counters, throttled single-line progress renderer |
 | `batch.blood` | Input-file dialect: entries, mirrors, per-entry options |
 | `checksum.blood` | `--checksum` spec parsing and chunked digest verification |
+| `limit.blood` | Token buckets for the four aria2 rate-limit flags |
 | `download.blood` | Queue with `-j` concurrency over entries, checkpointing, rename and cleanup |
 | `bencode.blood` | Bencode decoder that keeps byte spans, plus a minimal encoder |
 | `torrent.blood` | Metainfo: info hash, piece hashes, file layout with absolute offsets |

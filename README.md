@@ -22,7 +22,7 @@ for by hand.
 - ~5.1k lines of Blood across 19 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
-- 69 black-box tests that assert on bytes and exit codes, against local servers.
+- 80 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -50,12 +50,13 @@ for by hand.
 | 6 | 0.6.0 | Seeding: inbound listener, unchoke slots, disk-backed uploads, `--seed-time` |
 | 7 | 0.7.0 | Batch mode: `-i/--input-file`, mirrors per line, per-entry options, stdin |
 | 8 | 0.8.0 | Checksums: `--checksum=type=hex` (sha-1, sha-256, md5), per entry too |
+| 9 | 0.9.0 | Rate limits: overall and per-download, download and upload |
 
 Working on macOS (arm64) with Blood `0.0.25`. The suite is green:
 
 ```
 $ make test
-passed: 69   failed: 0
+passed: 80   failed: 0
 ```
 
 ## Build
@@ -94,6 +95,9 @@ baria2 -d /tmp/dl "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10"
 # seed what you have: verify from disk, serve for an hour
 baria2 -d /tmp/iso --seed-time 60 --listen-port 6881 debian.torrent
 
+# keep the link usable while a big file comes down
+baria2 --max-overall-download-limit=5M -d /tmp/dl https://mirror/file.iso
+
 # verify the result before trusting it
 baria2 --checksum=sha-256=9f86d0…8e55 -d /tmp/dl https://mirror/file.iso
 
@@ -117,6 +121,10 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 | `-j, --max-concurrent-downloads=<N>` | 4 | URLs downloaded at the same time |
 | `-i, --input-file=<FILE\|->` | — | read URIs from a file (`-` = stdin) |
 | `--checksum=<TYPE=HEX>` | — | verify the finished file: `sha-1`, `sha-256` or `md5` |
+| `--max-overall-download-limit=<SPEED>` | 0 (off) | cap on total download throughput |
+| `--max-download-limit=<SPEED>` | 0 (off) | cap on one download |
+| `--max-overall-upload-limit=<SPEED>` | 0 (off) | cap on total upload throughput |
+| `--max-upload-limit=<SPEED>` | 0 (off) | cap on one torrent's upload |
 | `--min-split-size=<BYTES>` | 524288 | do not split files smaller than this |
 | `--ca-certificate=<FILE>` | system roots | trust this PEM bundle instead |
 | `--max-peers=<N>` | 20 | simultaneous BitTorrent peers |
@@ -166,6 +174,12 @@ Checksums follow aria2's syntax (`--checksum=sha-256=…`) and apply per downloa
 file each entry can carry its own `checksum=` line. The digest is computed over the finished
 file in 1 MiB chunks (constant memory), and a mismatch deletes the payload — a wrong file left
 on disk is worse than no file.
+
+Rate limits are token buckets (aria2's four flags, values like `5M` or `800K`, 1024-based).
+Each bucket starts full, so the first second runs at twice the nominal rate before settling —
+the same burst behaviour aria2 has, and the reason a test asserts a lower bound on elapsed
+time rather than an average. The aggregate and per-download buckets both apply, and the same
+gates cover BitTorrent pieces in and out.
 
 Design points worth calling out:
 
@@ -233,7 +247,7 @@ missing.
 
 ## Roadmap
 
-- `--max-overall-download-limit` and per-peer upload limits.
+- `--input-file` entries carrying their own rate limits (the flags are global today).
 - UDP trackers (BEP 15) and `announce_peer`, so the DHT node can contribute.
 - Rarest-first piece picking and an endgame mode.
 - Rate limits (`--max-overall-download-limit`) and a JSON-RPC surface.

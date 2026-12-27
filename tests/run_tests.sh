@@ -245,6 +245,36 @@ $BIN -q -i "$WORK/ckc.txt" >/dev/null 2>&1
 expect_code "batch entry checksum fails (32)" 32 $?
 if [ -e "$WORK/ck6/bad.bin" ]; then bad "batch mismatch left the file"; else ok "batch mismatch removed the file"; fi
 
+say "== rate limits =="
+# Only assert the lower bound: if the limit is not applied the download finishes too fast,
+# which is exactly the failure this test is for. Upper bounds would be flaky on CI.
+timed() { python3 -c 'import subprocess,sys,time
+t=time.time(); r=subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print("%d %.2f" % (r.returncode, time.time()-t))' "$@"; }
+
+read rc secs <<< "$(timed "$BIN" -q -d "$WORK/rl1" --max-overall-download-limit=2M "$BASE/file.bin")"
+expect_code "overall download limit accepted" 0 "$rc"
+if awk -v s="$secs" 'BEGIN{exit !(s >= 1.5)}'; then
+  ok "overall limit slowed the download (${secs}s for $((BODY_SIZE/1048576)) MiB at 2M)"
+else
+  bad "download finished in ${secs}s — limit not applied"
+fi
+
+read rc secs <<< "$(timed "$BIN" -q -d "$WORK/rl2" --max-download-limit=1M "$BASE/file.bin")"
+if awk -v s="$secs" 'BEGIN{exit !(s >= 3.0)}'; then
+  ok "per-download limit slowed the download (${secs}s at 1M)"
+else
+  bad "per-download limit not applied (${secs}s)"
+fi
+
+read rc secs <<< "$(timed "$BIN" -q -d "$WORK/rl3" --max-download-limit=8M "$BASE/file.bin")"
+expect_code "a generous limit does not block" 0 "$rc"
+
+$BIN -q --max-download-limit=abc "$BASE/file.bin" >/dev/null 2>&1
+expect_code "malformed download rate" 2 $?
+$BIN -q --max-overall-upload-limit=1Z "$BASE/file.bin" >/dev/null 2>&1
+expect_code "malformed upload rate" 2 $?
+
 say "== BitTorrent =="
 # Local seeder + HTTP tracker: deterministic swarm, no internet needed.
 TOR=$WORK/tor; mkdir -p "$TOR"
@@ -335,6 +365,33 @@ SEEDJOB=$!
 sleep 3
 BACK2=$(python3 tests/torrent_leech.py --torrent "$TOR/sw.torrent" --port 49371 --out "$TOR/leech2.bin" 2>/dev/null)
 if [ "$BACK2" = "$SW_SRC" ]; then ok "seeds a torrent already complete on disk"; else bad "already-complete seeding failed"; fi
+kill "$SEEDJOB" 2>/dev/null; wait "$SEEDJOB" 2>/dev/null
+
+# a limited torrent download must take longer than an unlimited one
+read rc secs <<< "$(timed "$BIN" -q -d "$TOR/swl" --max-overall-download-limit=128K "$TOR/sw.torrent")"
+expect_code "torrent download with an overall limit" 0 "$rc"
+if awk -v s="$secs" 'BEGIN{exit !(s >= 1.0)}'; then
+  ok "torrent download respected the limit (${secs}s)"
+else
+  bad "torrent limit not applied (${secs}s)"
+fi
+if [ "$(shasum -a 256 "$TOR/swl/sw.bin" 2>/dev/null | cut -d' ' -f1)" = "$SW_SRC" ]; then
+  ok "limited torrent download is byte-exact"
+else
+  bad "limited torrent download differs"
+fi
+
+# and the same on the upload side, measured through the independent leecher
+$BIN -q -d "$TOR/seedonly" --seed-time 1 --listen-port 49372 --max-overall-upload-limit=128K "$TOR/sw.torrent" &
+SEEDJOB=$!
+sleep 2
+read rc secs <<< "$(timed python3 tests/torrent_leech.py --torrent "$TOR/sw.torrent" --port 49372 --out "$TOR/leech3.bin")"
+expect_code "seeded upload with a limit" 0 "$rc"
+if awk -v s="$secs" 'BEGIN{exit !(s >= 1.0)}'; then
+  ok "upload respected the limit (${secs}s for the leecher)"
+else
+  bad "upload limit not applied (${secs}s)"
+fi
 kill "$SEEDJOB" 2>/dev/null; wait "$SEEDJOB" 2>/dev/null
 stop_seed
 

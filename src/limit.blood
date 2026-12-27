@@ -1,0 +1,150 @@
+namespace baria2.limit
+
+/// Token bucket: `rate` bytes per second, with a one-second burst so a download does not
+/// stutter at the very start.
+pub struct Bucket {
+    pub rate: u64,
+    pub tokens: u64,
+    pub last_ns: u64,
+}
+
+pub struct Gate {
+    pub bucket: std.sync.Shared<std.sync.Mutex<Bucket>>,
+}
+
+/// `5M`, `1024K`, `800`, `0` (off). Suffixes are 1024-based, as in aria2.
+pub fn parse_rate(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.len() == 0 { return .None }
+    let last = t.byte(t.len() - 1)
+    let shift: u64 = if last == 75 || last == 107 {
+        1024
+    } else if last == 77 || last == 109 {
+        1048576
+    } else if last == 71 || last == 103 {
+        1073741824
+    } else {
+        1
+    }
+    let digits = if shift == 1 { t.clone() } else { t[0..t.len() - 1].clone() }
+    let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(digits.trim())?) } catch { _ => .Err(()) }
+    let n = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    .Some(n * shift)
+}
+
+pub fn make(rate: u64) -> Gate {
+    Gate { bucket: std.sync.Shared.new_mutex(Bucket { rate, tokens: rate, last_ns: 0 }) }
+}
+
+/// A handle a worker can hold; release it with `release`.
+pub fn share(g: Gate) -> Gate {
+    Gate { bucket: g.bucket.share() }
+}
+
+pub fn release(move g: Gate) {
+    std.sync.Shared.release_mutex(move g.bucket)
+}
+
+pub fn rate_of(g: Gate) -> u64 {
+    std.sync.Shared.with_mutex(g.bucket, { b => b.rate })
+}
+
+fn refill(mut b: Bucket, now: u64) -> Bucket {
+    if b.rate == 0 { return b }
+    if b.last_ns == 0 {
+        b.last_ns = now
+        b.tokens = b.rate
+        return b
+    }
+    if now <= b.last_ns { return b }
+    let elapsed = now - b.last_ns
+    b.last_ns = now
+    let add = elapsed * b.rate / 1000000000
+    b.tokens = std.num.min(b.rate, b.tokens + add)
+    b
+}
+
+/// Blocks until `want` bytes have been paid for (or the gate is off).
+pub fn consume(g: Gate, want: u64) -> () needs { std.sys.Clock, std.tasks.Tasks } {
+    let rate = rate_of(g)
+    if rate == 0 || want == 0 { return () }
+    let mut_left = want
+    let spin: u64 = 0
+    while mut_left > 0 && spin < 100000 {
+        let now = std.sys.Clock.now()
+        let granted = std.sync.Shared.with_mutex(g.bucket, { mut b => {
+            b = refill(mut b, now)
+            let cap = std.num.min(rate, mut_left)
+            let take = std.num.min(b.tokens, cap)
+            b.tokens -= take
+            take
+        } })
+        if granted > 0 {
+            mut_left -= granted
+            continue
+        }
+        // Empty bucket: wait for one byte's worth, capped so the loop stays responsive.
+        let per_byte_ns = 1000000000 / rate
+        let pause_ns = std.num.min(per_byte_ns * std.num.min(mut_left, 4096), 50000000)
+        let pause = if pause_ns < 1000000 { 1000000 } else { pause_ns }
+        let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.nanos(pause))?) } catch { _ => .Err(()) }
+        let _ = spin
+    }
+}
+
+/// Convenience for callers holding an optional gate.
+pub fn consume_opt(g: Option<Gate>, want: u64) -> () needs { std.sys.Clock, std.tasks.Tasks } {
+    match g {
+        .Some(inner) => consume(inner, want),
+        .None => (),
+    }
+}
+
+/// The four gates a run can carry: overall and per-download, for each direction.
+pub struct Limits {
+    pub dl_overall: Option<Gate>,
+    pub dl_local: Option<Gate>,
+    pub ul_overall: Option<Gate>,
+    pub ul_local: Option<Gate>,
+}
+
+pub fn none() -> Limits {
+    Limits { dl_overall: Option.None, dl_local: Option.None, ul_overall: Option.None, ul_local: Option.None }
+}
+
+/// One handle a worker owns; the parent keeps its own.
+pub fn take(g: Option<Gate>) -> Option<Gate> {
+    match g {
+        .Some(inner) => Option.Some(share(inner)),
+        .None => Option.None,
+    }
+}
+
+pub fn drop_opt(move g: Option<Gate>) {
+    match g {
+        .Some(inner) => release(move inner),
+        .None => (),
+    }
+}
+
+/// Worker side: pay for `n` downloaded bytes against both download gates.
+pub fn paid_download(l: Limits, n: u64) -> () needs { std.sys.Clock, std.tasks.Tasks } {
+    consume_opt(l.dl_overall, n)
+    consume_opt(l.dl_local, n)
+}
+
+/// Worker side: pay for `n` uploaded bytes against both upload gates.
+pub fn paid_upload(l: Limits, n: u64) -> () needs { std.sys.Clock, std.tasks.Tasks } {
+    consume_opt(l.ul_overall, n)
+    consume_opt(l.ul_local, n)
+}
+
+pub fn close(move l: Limits) {
+    drop_opt(move l.dl_overall)
+    drop_opt(move l.dl_local)
+    drop_opt(move l.ul_overall)
+    drop_opt(move l.ul_local)
+}
