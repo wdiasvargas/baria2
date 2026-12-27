@@ -40,6 +40,13 @@ pub struct Config {
     pub dht_announce: bool,
     /// UDP port for answering DHT queries; 0 means "the same number as --listen-port".
     pub dht_listen_port: u16,
+    /// Chunked upload: target URL, source file and layout.
+    pub upload_url: Option<str>,
+    pub upload_file: Option<str>,
+    pub chunk_size: u64,
+    pub upload_concurrency: u64,
+    pub upload_retries: u64,
+    pub upload_session: Option<str>,
     /// SOCKS5 proxy (`host:port`) every HTTP(S) connection tunnels through.
     pub socks: Option<str>,
     pub socks_user: Option<str>,
@@ -80,6 +87,12 @@ usage: baria2 [options] <url...>
       --no-default-trackers            keep only the torrent's own trackers
       --no-dht-announce                do not publish the torrent to the DHT
       --dht-listen-port=<PORT>         udp port for answering DHT queries (default: --listen-port)
+      --upload=<URL>                   chunked upload to URL (needs --file)
+      --file=<PATH>                    file to upload
+      --chunk-size=<BYTES|NM>          upload chunk size (default: the whole file)
+      --upload-concurrency=<N>         chunks in flight at once (default 2)
+      --upload-retries=<N>             retries per chunk on a transient failure (default 3)
+      --upload-session=<ID>            resume a specific server-side session
       --socks=<HOST:PORT>              tunnel HTTP(S) through a SOCKS5 proxy (DNS at the proxy)
       --socks-user=<USER>              username for SOCKS5 authentication
       --socks-password=<PASS>          password for SOCKS5 authentication
@@ -122,6 +135,12 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
         tracker_list: Option<str>.None,
         dht_announce: true,
         dht_listen_port: 0,
+        upload_url: Option<str>.None,
+        upload_file: Option<str>.None,
+        chunk_size: 0,
+        upload_concurrency: 2,
+        upload_retries: 3,
+        upload_session: Option<str>.None,
         socks: Option<str>.None,
         socks_user: Option<str>.None,
         socks_pass: Option<str>.None,
@@ -216,6 +235,27 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
                         _ => { return .Err(bad_value("--listen-port", value)) }
                     }
                 }
+                .Some(.UploadUrl) => { cfg.upload_url = Option.Some(value.clone()) }
+                .Some(.UploadFile) => { cfg.upload_file = Option.Some(value.clone()) }
+                .Some(.UploadSession) => { cfg.upload_session = Option.Some(value.clone()) }
+                .Some(.ChunkSize) => {
+                    match parse_size(value) {
+                        .Some(n) => cfg.chunk_size = n,
+                        .None => { return .Err(bad_value("--chunk-size", value)) }
+                    }
+                }
+                .Some(.UploadConcurrency) => {
+                    match parse_positive(value) {
+                        .Some(n) => cfg.upload_concurrency = std.num.min(32, n),
+                        .None => { return .Err(bad_value("--upload-concurrency", value)) }
+                    }
+                }
+                .Some(.UploadRetries) => {
+                    match parse_non_negative(value) {
+                        .Some(n) => cfg.upload_retries = std.num.min(20, n),
+                        .None => { return .Err(bad_value("--upload-retries", value)) }
+                    }
+                }
                 .Some(.Socks) => { cfg.socks = Option.Some(value.clone()) }
                 .Some(.SocksUser) => { cfg.socks_user = Option.Some(value.clone()) }
                 .Some(.SocksPass) => { cfg.socks_pass = Option.Some(value.clone()) }
@@ -264,7 +304,7 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
         i += 1
     }
     if cfg.help || cfg.version { return .Ok(cfg) }
-    if cfg.urls.len() == 0 && cfg.input_file.is_none() {
+    if cfg.urls.len() == 0 && cfg.input_file.is_none() && cfg.upload_url.is_none() {
         return .Err("baria2: no URL given (try --help)")
     }
     .Ok(cfg)
@@ -289,6 +329,12 @@ pub enum Target {
     TrackerList,
     ListenPort,
     DhtPort,
+    UploadUrl,
+    UploadFile,
+    ChunkSize,
+    UploadConcurrency,
+    UploadRetries,
+    UploadSession,
     Socks,
     SocksUser,
     SocksPass,
@@ -316,6 +362,12 @@ fn flag_target(name: str) -> Option<Target> {
         "--tracker-list" => .Some(.TrackerList),
         "--listen-port" => .Some(.ListenPort),
         "--dht-listen-port" => .Some(.DhtPort),
+        "--upload" => .Some(.UploadUrl),
+        "--file" => .Some(.UploadFile),
+        "--chunk-size" => .Some(.ChunkSize),
+        "--upload-concurrency" => .Some(.UploadConcurrency),
+        "--upload-retries" => .Some(.UploadRetries),
+        "--upload-session" => .Some(.UploadSession),
         "--socks" => .Some(.Socks),
         "--socks-user" => .Some(.SocksUser),
         "--socks-password" => .Some(.SocksPass),
@@ -360,6 +412,29 @@ fn parse_non_negative(text: str) -> Option<u64> {
         .Ok(v) => .Some(v),
         .Err(_) => .None,
     }
+}
+
+/// `8388608`, `8M`, `512K` — same suffixes the rate flags use.
+fn parse_size(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.len() == 0 { return .None }
+    let last = t.byte(t.len() - 1)
+    let shift: u64 = if last == 75 || last == 107 {
+        1024
+    } else if last == 77 || last == 109 {
+        1048576
+    } else if last == 71 || last == 103 {
+        1073741824
+    } else {
+        1
+    }
+    let digits = if shift == 1 { t.clone() } else { t[0..t.len() - 1].clone() }
+    let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(digits.trim())?) } catch { _ => .Err(()) }
+    let n = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    .Some(n * shift)
 }
 
 fn parse_positive(text: str) -> Option<u64> {

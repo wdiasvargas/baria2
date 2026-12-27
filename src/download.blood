@@ -608,12 +608,12 @@ fn segment_at(segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>
     } })
 }
 
-fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+pub fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
     std.Vec.drain_with(move tasks, { move t => { let _ = std.tasks.Task.join_ok(move t) } })
 }
 
 /// Progress output: a failing stdout must never fail the download itself.
-fn out(s: str) needs { std.sys.Stdio } {
+pub fn out(s: str) needs { std.sys.Stdio } {
     let r: Result<(), ()> = try { .Ok(std.sys.Stdio.write_out(s)?) } catch { _ => .Err(()) }
     match r {
         .Ok(_) => {}

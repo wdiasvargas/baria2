@@ -3,6 +3,22 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [0.16.0] - 2026-12-27
+
+### Added
+- **Chunked upload**: `--upload=<URL> --file=<PATH>` splits the file and POSTs each piece as
+  multipart/form-data (`session`, `chunk_index`, `chunk_offset`, `chunk_count`, `filename`, `file`)
+  with `--chunk-size`, `--upload-concurrency` chunks in flight and `--upload-retries`.
+- **Resume**: `<file>.baria2-upload` records the finished chunks; a rerun with the same command
+  sends only the missing ones. 4xx is treated as permanent (exit 3, no retry burn), 5xx is retried
+  with backoff, and the sidecar is removed once every chunk is accepted, so a completed upload
+  reruns as a no-op.
+- **Integrity**: a server that reports `X-File-SHA256` is trusted only after the local file hashes
+  to the same value; a mismatch is exit 32.
+- `tests/upload_server.py` reassembles chunks, hashes the result and can inject failures
+  (`fail_once`, `reject`, `reject_once`, `corrupt`). Suite: 13 new cases, including "the rerun
+  sent exactly one chunk".
+
 ## [0.15.0] - 2026-12-27
 
 ### Changed

@@ -245,6 +245,74 @@ $BIN -q -i "$WORK/ckc.txt" >/dev/null 2>&1
 expect_code "batch entry checksum fails (32)" 32 $?
 if [ -e "$WORK/ck6/bad.bin" ]; then bad "batch mismatch left the file"; else ok "batch mismatch removed the file"; fi
 
+say "== chunked upload =="
+python3 tests/upload_server.py --port 49360 > "$WORK/up.log" 2>&1 &
+UPJOB=$!
+for _ in $(seq 1 30); do grep -q "upload server" "$WORK/up.log" 2>/dev/null && break; sleep 0.2; done
+UPURL="http://127.0.0.1:49360/upload"
+head -c 524288 /dev/urandom > "$WORK/up.bin"
+UP_SHA=$(shasum -a 256 "$WORK/up.txt.tmp" 2>/dev/null | cut -d' ' -f1)
+UP_SHA=$(python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$WORK/up.bin")
+up_json() { curl -s "http://127.0.0.1:49360/status?session=$1"; }
+up_field() { up_json "$1" | python3 -c "import json,sys;print(json.load(sys.stdin)['$2'])"; }
+
+$BIN -q --upload="$UPURL" --file="$WORK/up.bin" --chunk-size=128K --upload-session=basic
+expect_code "upload in four chunks" 0 $?
+if [ "$(up_field basic chunks)" = "4" ] && [ "$(up_field basic complete)" = "True" ]; then
+  ok "the server reassembled all four chunks"
+else
+  bad "server saw $(up_field basic chunks) chunk(s), complete=$(up_field basic complete)"
+fi
+if [ "$(up_field basic sha256)" = "$UP_SHA" ]; then
+  ok "the reassembled file matches the source digest"
+else
+  bad "the server assembled different bytes"
+fi
+
+# a refused chunk stops immediately and records what did land
+$BIN -q --upload="$UPURL?reject_once=2" --file="$WORK/up.bin" --chunk-size=128K --upload-session=resume
+expect_code "a refused chunk stops with exit 3" 3 $?
+if grep -q "^done=0,1,3" "$WORK/up.bin.baria2-upload" 2>/dev/null; then
+  ok "the sidecar records the chunks that landed"
+else
+  bad "sidecar missing or wrong: $(tail -1 "$WORK/up.bin.baria2-upload" 2>/dev/null)"
+fi
+BEFORE=$(up_field resume requests)
+$BIN -q --upload="$UPURL?reject_once=2" --file="$WORK/up.bin" --chunk-size=128K --upload-session=resume
+expect_code "resuming finishes the upload" 0 $?
+AFTER=$(up_field resume requests)
+if [ "$((AFTER - BEFORE))" = "1" ]; then
+  ok "the rerun sent exactly one chunk, the missing one"
+else
+  bad "the rerun sent $((AFTER - BEFORE)) chunk(s) instead of 1"
+fi
+if [ ! -f "$WORK/up.bin.baria2-upload" ]; then
+  ok "the sidecar is removed once everything is up"
+else
+  bad "the sidecar survived a completed upload"
+fi
+
+# a 500 is transient: it is retried inside the same run
+$BIN -q --upload="$UPURL?fail_once=1" --file="$WORK/up.bin" --chunk-size=128K --upload-session=retry
+expect_code "a transient 500 is retried in the same run" 0 $?
+if [ "$(up_field retry complete)" = "True" ]; then
+  ok "the retried upload is complete"
+else
+  bad "the retry did not complete the upload"
+fi
+
+# the server's own digest is the authority: a mismatch fails the run
+$BIN -q --upload="$UPURL?corrupt=1" --file="$WORK/up.bin" --chunk-size=128K --upload-session=bad >/dev/null 2>&1
+expect_code "a wrong server digest is exit 32" 32 $?
+
+# usage errors
+$BIN -q --upload="$UPURL" --file="$WORK/up.bin" --chunk-size=abc >/dev/null 2>&1
+expect_code "a malformed --chunk-size" 2 $?
+$BIN -q --upload="$UPURL" --file="$WORK/does-not-exist.bin" --chunk-size=1K >/dev/null 2>&1
+expect_code "a missing source file" 9 $?
+
+kill "$UPJOB" 2>/dev/null; wait "$UPJOB" 2>/dev/null
+
 say "== socks5 proxy =="
 python3 tests/proxy.py --port 49330 > "$WORK/proxy.log" 2>&1 &
 PROXYJOB=$!

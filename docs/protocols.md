@@ -88,3 +88,27 @@ to the caller's address). Announcements are held in memory for 30 minutes. Anyth
 - TLS verification is by SAN only — a CN-only certificate is rejected, by design.
 - Blood's TLS stack is pre-alpha and unaudited; this is a laboratory client, not a
   production downloader.
+
+## Chunked upload
+
+`--upload` posts each chunk as `multipart/form-data` over the same HTTP/1.1 client the downloader
+uses (so TLS, redirects and `--socks` all apply). The server contract is six fields:
+
+| field | meaning |
+|---|---|
+| `session` | stable id, derived from the target plus the file's name and size, or set with `--upload-session` |
+| `chunk_index` | zero-based chunk number |
+| `chunk_offset` | byte offset of this chunk in the file |
+| `chunk_count` | total number of chunks, so the server knows when it is complete |
+| `filename` | original name |
+| `file` | the bytes |
+
+Anything `2xx` counts as accepted. A `4xx` is treated as permanent (exit 3, no retries) because
+re-sending the same bytes will not change the server's mind; `5xx` and connection failures are
+retried with a quadratic backoff up to `--upload-retries`. If the response carries
+`X-File-SHA256`, that digest of the reassembled file is compared with the local file: a mismatch
+is exit 32.
+
+Resume state lives in `<file>.baria2-upload` and records the URL, size, chunk size and the list of
+finished indices. It is only honoured when the layout matches exactly, and it is deleted once every
+chunk is accepted, so rerunning a completed upload is a no-op rather than a second transfer.

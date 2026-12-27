@@ -1,0 +1,539 @@
+namespace baria2.upload
+
+// Chunked upload: the file is cut into fixed pieces, each POSTed as multipart/form-data carrying
+// its session, index and offset so the server can reassemble or resume. Several chunks are in
+// flight at once and progress is written to a sidecar file, so a rerun continues where the last
+// one stopped instead of re-sending everything.
+
+const STATE_SUFFIX: str = ".baria2-upload"
+const STATE_HEADER: str = "baria2-upload 1"
+const BOUNDARY: str = "----baria2Boundary7f3a"
+
+pub struct Plan {
+    pub url: str,
+    pub path: str,
+    pub name: str,
+    pub size: u64,
+    pub chunk: u64,
+    pub session: str,
+    pub concurrency: u64,
+    pub retries: u64,
+}
+
+pub struct Fail {
+    pub why: str,
+    pub code: u16,
+}
+
+fn oops(why: str, code: u16) -> Fail {
+    Fail { why: why.clone(), code }
+}
+
+pub fn chunk_count(size: u64, chunk: u64) -> u64 {
+    if chunk == 0 { return 0 }
+    let n = size / chunk
+    let rest = size % chunk
+    if rest == 0 { n } else { n + 1 }
+}
+
+pub fn chunk_len(size: u64, chunk: u64, index: u64) -> u64 {
+    let start = index * chunk
+    if start >= size { return 0 }
+    std.num.min(chunk, size - start)
+}
+
+pub fn state_path(source: str) -> str {
+    "${source}.baria2-upload"
+}
+
+/// Multipart body for one chunk. The field names are the contract with the server:
+/// `session`, `chunk_index`, `chunk_offset`, `chunk_count`, `filename`, then the bytes.
+pub fn multipart(plan: Plan, index: u64, move bytes: Vec<u8>) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(bytes.len() + 640)
+    body.push_str("--")
+    body.push_str(BOUNDARY)
+    body.push_str("\r\nContent-Disposition: form-data; name=\"session\"\r\n\r\n")
+    body.push_str(plan.session.clone())
+    body.push_str("\r\n--")
+    body.push_str(BOUNDARY)
+    body.push_str("\r\nContent-Disposition: form-data; name=\"chunk_index\"\r\n\r\n")
+    body.push_u64(index)
+    body.push_str("\r\n--")
+    body.push_str(BOUNDARY)
+    body.push_str("\r\nContent-Disposition: form-data; name=\"chunk_offset\"\r\n\r\n")
+    body.push_u64(index * plan.chunk)
+    body.push_str("\r\n--")
+    body.push_str(BOUNDARY)
+    body.push_str("\r\nContent-Disposition: form-data; name=\"chunk_count\"\r\n\r\n")
+    body.push_u64(chunk_count(plan.size, plan.chunk))
+    body.push_str("\r\n--")
+    body.push_str(BOUNDARY)
+    body.push_str("\r\nContent-Disposition: form-data; name=\"filename\"\r\n\r\n")
+    body.push_str(plan.name.clone())
+    body.push_str("\r\n--")
+    body.push_str(BOUNDARY)
+    body.push_str("\r\nContent-Disposition: form-data; name=\"file\"; filename=\"")
+    body.push_str(plan.name.clone())
+    body.push_str("\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    body.push_bytes(bytes.view_of())
+    body.push_str("\r\n--")
+    body.push_str(BOUNDARY)
+    body.push_str("--\r\n")
+    body.into_vec()
+}
+
+/// True when the sidecar matches this exact upload (same target, size and chunk size); anything
+/// else means the layout changed and the recorded progress cannot be trusted.
+pub fn same_layout(body: str, plan: Plan) -> bool {
+    let lines = body.split("\n")
+    let url_ok = false
+    let size_ok = false
+    let chunk_ok = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.starts_with("url=") && line[4..].clone() == plan.url { url_ok = true }
+        if line.starts_with("size=") && line[5..].clone() == "${plan.size}" { size_ok = true }
+        if line.starts_with("chunk=") && line[6..].clone() == "${plan.chunk}" { chunk_ok = true }
+        i += 1
+    }
+    url_ok && size_ok && chunk_ok
+}
+
+/// One flag per chunk. A missing or mismatched sidecar means "nothing uploaded yet", never an
+/// error: resuming is an optimisation, not a requirement.
+pub fn read_done(path: str, plan: Plan) -> Vec<bool> needs { std.sys.Fs } {
+    let total = chunk_count(plan.size, plan.chunk)
+    let flags: Vec<bool> = Vec.with_capacity(total)
+    let i: u64 = 0
+    while i < total {
+        flags.push(false)
+        i += 1
+    }
+    let text: Result<str, ()> = try { .Ok(std.sys.Fs.read_text(path)?) } catch { _ => .Err(()) }
+    let body = match text {
+        .Ok(t) => t,
+        .Err(_) => return flags,
+    }
+    if !body.starts_with(STATE_HEADER) { return flags }
+    if !same_layout(body.clone(), plan) { return flags }
+    let lines = body.split("\n")
+    let n: u64 = 0
+    while n < lines.len() {
+        let line = lines[n].clone()
+        n += 1
+        if !line.starts_with("done=") { continue }
+        let list = line[5..].clone().split(",")
+        let k: u64 = 0
+        while k < list.len() {
+            let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(list[k].clone().trim())?) } catch { _ => .Err(()) }
+            match parsed {
+                .Ok(v) => {
+                    if v < flags.len() { flags[v] = true }
+                }
+                .Err(_) => {}
+            }
+            k += 1
+        }
+    }
+    flags
+}
+
+/// Writes the sidecar with the chunks that are finished.
+pub fn write_done(path: str, plan: Plan, done: Vec<bool>) -> bool needs { std.sys.Fs } {
+    let body = std.bytes.Bytes.with_capacity(256)
+    body.push_str(STATE_HEADER)
+    body.push_str("\nurl=")
+    body.push_str(plan.url)
+    body.push_str("\nchunk=")
+    body.push_u64(plan.chunk)
+    body.push_str("\nsize=")
+    body.push_u64(plan.size)
+    body.push_str("\nsession=")
+    body.push_str(plan.session)
+    body.push_str("\ndone=")
+    let written_any = false
+    let i: u64 = 0
+    while i < done.len() {
+        if done[i] {
+            if written_any { body.push_str(",") }
+            body.push_u64(i)
+            written_any = true
+        }
+        i += 1
+    }
+    body.push_str("\n")
+    let payload = body.into_vec()
+    let written: Result<(), ()> = try { .Ok(std.sys.Fs.write(path, payload)?) } catch { _ => .Err(()) }
+    match written {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn read_chunk(path: str, at: u64, want: u64) -> Result<Vec<u8>, Fail> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)?) } catch { _ => .Err(()) }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(_) => return .Err(oops("cannot open ${path}", 2)),
+    }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let got: Result<u64, ()> = try { .Ok(std.sys.Fs.read_at(fd, at, want, mut buf)?) } catch { _ => .Err(()) }
+    std.sys.Fs.close_quiet(move fd)
+    match got {
+        .Ok(_) => .Ok(buf.into_vec()),
+        .Err(_) => .Err(oops("cannot read ${path} at ${at}", 9)),
+    }
+}
+
+/// POSTs one multipart chunk. `Ok(Some(sha))` carries the server's whole-file digest when it
+/// reports one; `Err(code)` is 3 for a refusal (4xx, do not retry) and 7 otherwise.
+pub fn post_chunk(plan: Plan, index: u64, move body: Vec<u8>, policy: baria2.net.TlsPolicy) -> Result<Option<str>, Fail> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(plan.url.clone())?) } catch { _ => .Err(()) }
+    let u = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return .Err(oops("bad upload URL ${plan.url}", 2)),
+    }
+    let opened = baria2.net.open(u.clone(), policy)
+    let sock = match opened {
+        .Ok(s) => s,
+        .Err(_) => return .Err(oops("cannot connect to ${u.host}", 7)),
+    }
+    let extra: Vec<(str, str)> = Vec.with_capacity(1)
+    extra.push(("Content-Type", "multipart/form-data; boundary=----baria2Boundary7f3a"))
+    let head = baria2.http.request_head_length("POST", baria2.url.request_target(u.clone()), baria2.url.host_header(u.clone()), extra, body.len())
+    let sent_head: Result<(), std.sys.IoError> = try { .Ok(baria2.net.write_all(mut sock, head)?) } catch { e => .Err(e) }
+    match sent_head {
+        .Ok(_) => {}
+        .Err(_) => {
+            http.Socket.close(move sock)
+            return .Err(oops("cannot send the request head", 7))
+        }
+    }
+    let sent_body: Result<(), std.sys.IoError> = try { .Ok(baria2.net.write_all(mut sock, body.view_of())?) } catch { e => .Err(e) }
+    match sent_body {
+        .Ok(_) => {}
+        .Err(_) => {
+            http.Socket.close(move sock)
+            return .Err(oops("chunk ${index} was cut off while sending", 7))
+        }
+    }
+
+    let r = baria2.net.reader(move sock)
+    let read = try { baria2.net.read_head_bytes(mut r, 65536)? }
+    let raw = match read {
+        .Ok(b) => b,
+        .Err(_) => {
+            baria2.net.close_reader(move r)
+            return .Err(oops("no reply for chunk ${index}", 7))
+        }
+    }
+    baria2.net.close_reader(move r)
+    let parsed_head: Result<baria2.http.Head, ()> = try { .Ok(baria2.http.parse_head(raw)?) } catch { _ => .Err(()) }
+    let hd = match parsed_head {
+        .Ok(h) => h,
+        .Err(_) => return .Err(oops("unreadable reply for chunk ${index}", 7)),
+    }
+    let status = hd.status
+    if status >= 200 && status <= 299 {
+        let sha: Option<str> = match baria2.http.header(hd, "x-file-sha256") {
+            .Some(v) => Option.Some(v),
+            .None => Option.None,
+        }
+        return .Ok(sha)
+    }
+    if status >= 400 && status < 500 {
+        return .Err(oops("server refused chunk ${index} with HTTP ${status}", 3))
+    }
+    .Err(oops("server answered HTTP ${status} for chunk ${index}", 7))
+}
+
+pub struct Shared {
+    pub done: Vec<bool>,
+    pub next: u64,
+    pub finished: u64,
+    pub bytes: u64,
+    pub failed: u16,
+    pub server_sha: Option<str>,
+}
+
+fn sha256_hex(path: str, size: u64) -> Option<str> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)?) } catch { _ => .Err(()) }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let h = std.crypto.Sha256.new()
+    let at: u64 = 0
+    while at < size {
+        let want = std.num.min(1048576, size - at)
+        let chunk = std.bytes.Bytes.with_capacity(want)
+        let got: Result<u64, ()> = try { .Ok(std.sys.Fs.read_at(fd, at, want, mut chunk)?) } catch { _ => .Err(()) }
+        match got {
+            .Ok(_) => std.crypto.Sha256.update(mut h, chunk.view_of()),
+            .Err(_) => {
+                std.sys.Fs.close_quiet(move fd)
+                return .None
+            }
+        }
+        at += want
+    }
+    std.sys.Fs.close_quiet(move fd)
+    .Some(baria2.checksum.hex_of(std.crypto.Sha256.finish(mut h)))
+}
+
+/// One worker: pulls indices from the shared counter until the plan is exhausted.
+fn worker(plan: Plan, policy: baria2.net.TlsPolicy, state: std.sync.Shared<std.sync.Mutex<Shared>>, total: u64, move gate: Option<baria2.limit.Gate>) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    defer baria2.limit.drop_opt(move gate)
+    let running = true
+    while running {
+        let idx = std.sync.Shared.with_mutex(state, { mut s => {
+            let v = s.next
+            s.next += 1
+            v
+        } })
+        if idx >= total {
+            running = false
+            continue
+        }
+        let already = std.sync.Shared.with_mutex(state, { s => s.done[idx] })
+        if already { continue }
+        let want = chunk_len(plan.size, plan.chunk, idx)
+        let bytes = match read_chunk(plan.path.clone(), idx * plan.chunk, want) {
+            .Ok(v) => v,
+            .Err(f) => {
+                std.sync.Shared.with_mutex(state, { mut s => {
+                    s.failed = f.code
+                } })
+                return ()
+            }
+        }
+        baria2.limit.consume_opt(gate, want)
+        let body = multipart(plan.clone(), idx, bytes)
+        let attempt: u64 = 0
+        let sent = false
+        while !sent {
+            match post_chunk(plan.clone(), idx, body.clone(), policy.clone()) {
+                .Ok(sha) => {
+                    std.sync.Shared.with_mutex(state, { mut s => {
+                        s.done[idx] = true
+                        s.finished += 1
+                        s.bytes += want
+                        match sha {
+                            .Some(v) => { s.server_sha = Option.Some(v) }
+                            .None => {}
+                        }
+                    } })
+                    sent = true
+                }
+                .Err(f) => {
+                    if f.code == 3 || attempt >= plan.retries {
+                        std.sync.Shared.with_mutex(state, { mut s => {
+                            s.failed = f.code
+                        } })
+                        return ()
+                    }
+                    attempt += 1
+                    let wait = std.num.min(30000, 250 * attempt * attempt)
+                    let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(wait.to_i64()))?) } catch { _ => .Err(()) }
+                }
+            }
+        }
+    }
+}
+
+/// Session id derived from the target and the file, so a rerun with the same inputs resumes the
+/// same server-side session instead of starting a parallel one.
+pub fn derive_session(url: str, size: u64, name: str) -> str {
+    let material = std.bytes.Bytes.with_capacity(256)
+    material.push_str(url)
+    material.push_str("|")
+    material.push_u64(size)
+    material.push_str("|")
+    material.push_str(name)
+    let h = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut h, material.view_of())
+    let hex = baria2.checksum.hex_of(std.crypto.Sha256.finish(mut h))
+    hex[0..16].clone()
+}
+
+fn base_name(path: str) -> str {
+    let slash: Result<u64, ()> = try { .Ok(path.rfind("/")?) } catch { _ => .Err(()) }
+    match slash {
+        .Ok(i) => path[i + 1..].clone(),
+        .Err(_) => path.clone(),
+    }
+}
+
+pub fn run(cfg: baria2.cli.Config) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let url = match cfg.upload_url.clone() {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("baria2: --upload=<URL> is required for uploading")
+            return 2
+        }
+    }
+    let path = match cfg.upload_file.clone() {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("baria2: --file=<PATH> is required with --upload")
+            return 2
+        }
+    }
+    let statr: Result<std.sys.Stat, ()> = try { .Ok(std.sys.Fs.stat(path.clone())?) } catch { _ => .Err(()) }
+    let st = match statr {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("baria2: cannot read ${path}")
+            return 9
+        }
+    }
+    if st.len == 0 {
+        std.sys.Stdio.eprintln("baria2: ${path} is empty, nothing to upload")
+        return 2
+    }
+    let chunk = if cfg.chunk_size == 0 { st.len } else { std.num.min(cfg.chunk_size, st.len) }
+    let name = base_name(path.clone())
+    let session = match cfg.upload_session.clone() {
+        .Some(v) => v,
+        .None => derive_session(url.clone(), st.len, name.clone()),
+    }
+    let plan = Plan {
+        url,
+        path: path.clone(),
+        name,
+        size: st.len,
+        chunk,
+        session,
+        concurrency: cfg.upload_concurrency,
+        retries: cfg.upload_retries,
+    }
+    let total = chunk_count(plan.size, plan.chunk)
+    let sidecar = state_path(path.clone())
+    let flags = read_done(sidecar.clone(), plan.clone())
+    let already: u64 = 0
+    let i: u64 = 0
+    while i < flags.len() {
+        if flags[i] { already += 1 }
+        i += 1
+    }
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: uploading ${plan.name} (${plan.size} bytes in ${total} chunk(s) of ${plan.chunk})")
+        if already > 0 { std.sys.Stdio.eprintln("baria2: ${already} chunk(s) already done, resuming") }
+    }
+    if already >= total {
+        if !cfg.quiet {
+            std.sys.Stdio.eprintln("baria2: nothing to do, every chunk is already uploaded")
+        }
+        return 0
+    }
+
+    let policy = match baria2.download.policy_from(cfg.clone()) {
+        .Ok(p) => p,
+        .Err(_) => return 2,
+    }
+    let shared = std.sync.Shared.new_mutex(Shared {
+        done: flags,
+        next: 0,
+        finished: already,
+        bytes: already * plan.chunk,
+        failed: 0,
+        server_sha: Option.None,
+    })
+    let gate: Option<baria2.limit.Gate> = if cfg.max_overall_upload > 0 {
+        Option.Some(baria2.limit.make(cfg.max_overall_upload))
+    } else {
+        Option.None
+    }
+    let workers = std.num.min(std.num.max(1, plan.concurrency), total)
+    let ticks: u64 = 0
+    let last_ns = std.perf.now_ns()
+    let last_render: u64 = 0
+    let total_bytes = plan.size
+
+    let outcome = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let w: u64 = 0
+        while w < workers {
+            tasks.push_linear(fork {
+                let st_handle = shared.share()
+                let g = baria2.limit.take(gate)
+                worker(plan.clone(), policy.clone(), st_handle, total, g)
+                std.sync.Shared.release_mutex(move st_handle)
+            })
+            w += 1
+        }
+        let running = true
+        while running {
+            let snap = std.sync.Shared.with_mutex(shared, { s => (s.finished, s.bytes, s.failed) })
+            let done_n = snap.0
+            let moved = snap.1
+            let failed = snap.2
+            if failed != 0 || done_n >= total {
+                running = false
+                continue
+            }
+            let now = std.perf.now_ns()
+            let due = last_render == 0 || now - last_render >= 120000000
+            if due {
+                let elapsed = if now > last_ns { now - last_ns } else { 1 }
+                let speed = moved * 1000000000 / elapsed
+                if !cfg.quiet {
+                    baria2.download.out("\r${baria2.progress.render(moved, total_bytes, speed, workers)}")
+                }
+                last_render = now
+                ticks += 1
+                if ticks == 1 || ticks % 8 == 0 {
+                    let picture = std.sync.Shared.with_mutex(shared, { s => s.done.clone() })
+                    let _ = write_done(sidecar.clone(), plan.clone(), picture)
+                }
+            }
+            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(15))?) } catch { _ => .Ok(()) }
+        }
+        baria2.download.join_all(tasks)
+    }
+    let _ = outcome
+    if !cfg.quiet {
+        let landed = std.sync.Shared.with_mutex(shared, { s => s.bytes })
+        baria2.download.out("\r${baria2.progress.render(landed, total_bytes, 0, 0)}\n")
+    }
+
+    let final = std.sync.Shared.with_mutex(shared, { s => (s.failed, s.done.clone(), s.server_sha.clone()) })
+    std.sync.Shared.release_mutex(move shared)
+    baria2.limit.drop_opt(move gate)
+    let failed_code = final.0
+    let picture = final.1
+    if failed_code != 0 {
+        let _ = write_done(sidecar.clone(), plan.clone(), picture)
+        if !cfg.quiet {
+            std.sys.Stdio.eprintln("")
+            std.sys.Stdio.eprintln("baria2: upload stopped with ${failed_code}; rerun the same command to resume")
+        }
+        return failed_code.to_u8()
+    }
+
+    // Everything landed: the sidecar is no longer true of the world, and the server may report a
+    // digest of what it assembled — the only check that proves the bytes survived the trip.
+    let _: Result<(), ()> = try { .Ok(std.sys.Fs.remove(sidecar.clone())?) } catch { _ => .Err(()) }
+    let reported = final.2
+    match reported {
+        .Some(expected) => {
+            match sha256_hex(path.clone(), plan.size) {
+                .Some(local) => {
+                    if local != expected {
+                        std.sys.Stdio.eprintln("baria2: the server assembled ${expected} but the file is ${local}")
+                        return 32
+                    }
+                    if !cfg.quiet { std.sys.Stdio.eprintln("baria2: uploaded ${plan.name}, server digest matches") }
+                }
+                .None => {
+                    if !cfg.quiet { std.sys.Stdio.eprintln("baria2: uploaded ${plan.name} (could not hash locally)") }
+                }
+            }
+        }
+        .None => {
+            if !cfg.quiet { std.sys.Stdio.eprintln("baria2: uploaded ${plan.name}") }
+        }
+    }
+    0u8
+}

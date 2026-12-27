@@ -16,7 +16,7 @@ pub fn main() -> u8 {
                     return 0u8
                 }
                 if cfg.version {
-                    write("baria2 0.15.0 (Blood)\n")
+                    write("baria2 0.16.0 (Blood)\n")
                     return 0u8
                 }
                 run(mut cfg)
@@ -36,6 +36,10 @@ fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Net, std
             std.sys.Stdio.eprintln("baria2: --max-connection-per-server=${cfg.max_conn_per_server} clamped to ${baria2.cli.MAX_CONNECTION_CEILING}")
         }
         cfg.max_conn_per_server = baria2.cli.MAX_CONNECTION_CEILING
+    }
+    // Upload mode: no URL on the command line, a target and a source file instead.
+    if cfg.upload_url.is_some() {
+        return baria2.upload.run(cfg)
     }
     // Batch mode: URIs come from a file (or stdin) instead of the command line.
     match cfg.input_file.clone() {

@@ -22,7 +22,7 @@ for by hand.
 - ~5.1k lines of Blood across 19 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
-- 106 black-box tests that assert on bytes and exit codes, against local servers.
+- 119 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -57,12 +57,13 @@ for by hand.
 | 13 | 0.13.0 | The DHT node answers `ping`, `find_node`, `get_peers` and `announce_peer` |
 | 14 | 0.14.0 | SOCKS5 transport: HTTP(S) through a proxy, DNS resolved at the proxy |
 | 15 | 0.15.0 | Benchmarked against aria2c; the benchmark found and fixed a 134 ms floor |
+| 16 | 0.16.0 | Chunked multipart upload with resume and server-side digest verification |
 
 Working on macOS (arm64) with Blood `0.0.25`. The suite is green:
 
 ```
 $ make test
-passed: 106   failed: 0
+passed: 119   failed: 0
 ```
 
 ## Build
@@ -142,6 +143,12 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 | `--no-default-trackers` | off | keep only the torrent's own trackers |
 | `--no-dht-announce` | off | do not publish a seeded torrent to the DHT |
 | `--dht-listen-port=<PORT>` | = `--listen-port` | UDP port that answers DHT queries |
+| `--upload=<URL>` | — | upload a file in chunks instead of downloading |
+| `--file=<PATH>` | — | source file for `--upload` |
+| `--chunk-size=<BYTES\|NM>` | whole file | upload chunk size |
+| `--upload-concurrency=<N>` | 2 | chunks in flight at once |
+| `--upload-retries=<N>` | 3 | retries per chunk on a transient failure |
+| `--upload-session=<ID>` | derived | resume a specific server-side session |
 | `--socks=<HOST:PORT>` | off | tunnel HTTP(S) through a SOCKS5 proxy |
 | `--socks-user=<USER>` / `--socks-password=<PASS>` | none | SOCKS5 username/password (RFC 1929) |
 | `-q, --quiet` | off | no progress output |
