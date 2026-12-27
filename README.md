@@ -185,7 +185,21 @@ file each entry can carry its own `checksum=` line. The digest is computed over 
 file in 1 MiB chunks (constant memory), and a mismatch deletes the payload — a wrong file left
 on disk is worse than no file.
 
-`--socks=host:port` sends every HTTP(S) connection through a SOCKS5 proxy. Hostnames are handed
+### Tor and `.onion`
+
+With a Tor daemon running (`brew install tor`, `tor` listening on 127.0.0.1:9050):
+
+```
+baria2 --socks=127.0.0.1:9050 http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/
+```
+
+Verified end to end: a 512 KiB file served from a hidden service came down through Tor and
+matched `curl --socks5-hostname` byte for byte (same SHA-256), and the same URL without
+`--socks` fails at DNS, as it must. Tor is slow and multi-hop, so expect tens of seconds for
+a few hundred kilobytes; the control channel of this feature is not throughput.
+
+`--socks=host:port` in general tunnels any HTTP/HTTPS request:
+ Hostnames are handed
 to the proxy as `ATYP=domain`, so resolution happens there — that is what makes `.onion` addresses
 possible and what stops DNS from leaking to the local resolver. TLS still runs end to end on top
 of the tunnel, verified by SNI and SAN as usual. A dead proxy is a hard error (exit 6), never a
