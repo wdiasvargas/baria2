@@ -77,7 +77,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 make            # release build + strip -> bin/baria2
 make check      # type and effect checking
 make test       # black-box suite
-make bench      # parametrized, repeated comparison against aria2c and curl (optional)
+make bench      # parametrized, repeated download comparison against aria2c and curl
+make bench-upload  # chunked upload against curl (aria2c has no HTTP upload)
 ```
 
 ## Usage

@@ -88,6 +88,50 @@ exists.
 All three produced the published SHA-256. On a 100 ms link the eight connections hide the
 round-trip cost that curl pays eight times in sequence.
 
+## Upload (chunked) vs curl
+
+**aria2c is not in this comparison because it cannot upload over HTTP.** Every "upload" option it
+documents is BitTorrent seeding, and `--upload-file` is an unrecognised flag:
+
+```
+$ aria2c --upload-file=/tmp/demo.bin http://127.0.0.1:9/up
+aria2c: unrecognized option `--upload-file=/tmp/demo.bin'
+```
+
+The honest baseline for an HTTP upload is `curl -F` (one multipart POST, no chunking), plus baria2
+against itself across concurrency. `make bench-upload` runs it with the same protocol as the
+download benchmark: interleaved rounds, discarded warm-up, medians with 95% bootstrap intervals,
+and the server's reassembled SHA-256 checked on every run.
+
+32 MiB, loopback, in-memory receiver, 5 runs per cell:
+
+| config | median | 95% interval | throughput |
+|---|---|---|---|
+| baria2, chunk 4 MiB, concurrency 1 | 0.059 s | [0.059, 0.059] | 543 MiB/s |
+| baria2, chunk 4 MiB, concurrency 2 | 0.041 s | [0.041, 0.041] | 774 MiB/s |
+| baria2, chunk 4 MiB, concurrency 4 | 0.041 s | [0.040, 0.059] | 774 MiB/s |
+| baria2, chunk 4 MiB, concurrency 8 | 0.058 s | [0.041, 0.059] | 550 MiB/s |
+| baria2, chunk 1 MiB, concurrency 4 | 0.058 s | [0.041, 0.058] | 556 MiB/s |
+| **curl, one POST** | **0.035 s** | [0.035, 0.036] | **905 MiB/s** |
+
+**curl wins by 1.2–1.7x and the intervals say so.** That is the price of the features: every chunk
+opens its own connection (`Connection: close`), builds its multipart body in memory and waits for
+a separate HTTP response, while curl streams the whole file down one connection. Chunking buys
+resumability, per-chunk retry and the ability to isolate a rejected chunk; on a loopback with an
+in-memory receiver there is nothing to resume, so only the cost shows.
+
+Two things worth noting from the run:
+
+- concurrency 2–4 is genuinely better than 1 (543 → 774 MiB/s) and better than 8, which overshoots
+  the receiver's thread-per-request handling. A second run put concurrency 4 at 793 MiB/s against
+  curl's 900 (1.13× gap), so the ordering of 2 and 4 wobbles while both stay well ahead of 1;
+- shrinking the chunk from 4 MiB to 1 MiB (8 → 32 requests) changed nothing, so the per-request
+  overhead is small next to the per-byte cost. The gap against curl is buffering and connection
+  reuse, not request count.
+
+The obvious next optimisation is keeping the connection alive per worker instead of closing it
+after every chunk; it is not done because correctness here (resume, digest) was the priority.
+
 ## BitTorrent
 
 - Local swarm, 512 KiB payload, 32 KiB pieces: download plus SHA-1 verification is dominated by

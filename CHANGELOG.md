@@ -3,6 +3,21 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [0.17.0] - 2026-12-27
+
+### Added
+- `tests/bench_upload.py` and `make bench-upload`: the upload path measured against `curl -F`
+  with the same protocol as the download benchmark (interleaved rounds, warm-up, medians with
+  bootstrap intervals, server-reassembled SHA-256 checked every run).
+
+### Notes
+- `aria2c` is deliberately absent from that comparison: it has no HTTP upload at all, only
+  BitTorrent seeding (`--upload-file` is an unrecognised flag), which the docs now state with the
+  command that shows it.
+- Measured on loopback (32 MiB, in-memory receiver): curl's single POST is 1.2–1.7x faster than
+  the chunked path, and concurrency 2–4 beats both 1 and 8. The gap is per-chunk connections and
+  body buffering — the cost of resume, per-chunk retry and rejection isolation.
+
 ## [0.16.0] - 2026-12-27
 
 ### Added

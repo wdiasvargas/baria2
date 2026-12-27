@@ -60,6 +60,17 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path.startswith("/reset"):
+            with LOCK:
+                SESSIONS.clear()
+                REQUESTS.clear()
+                SEEN_FAIL.clear()
+            body = b"reset"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.startswith("/status"):
             session = self.path.split("session=")[-1].split("&")[0]
             with LOCK:
