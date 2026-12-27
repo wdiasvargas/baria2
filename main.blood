@@ -16,7 +16,7 @@ pub fn main() -> u8 {
                     return 0u8
                 }
                 if cfg.version {
-                    write("baria2 0.14.0 (Blood)\n")
+                    write("baria2 0.15.0 (Blood)\n")
                     return 0u8
                 }
                 run(mut cfg)

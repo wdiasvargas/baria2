@@ -371,22 +371,29 @@ fn segmented(
         let last_ns = started
         let last_bytes = 0
         let ticks: u64 = 0
+        let last_render: u64 = 0
         while true {
             let snap = baria2.progress.read(base)
             if snap.failed != 0 || snap.segs >= nseg { break }
             let now = std.perf.now_ns()
-            let elapsed = if now > last_ns { now - last_ns } else { 1 }
-            let speed = (snap.bytes - last_bytes) * 1000000000 / elapsed
-            if !cfg.quiet {
-                out("\r${baria2.progress.render(snap.bytes, total, speed, snap.conns)}")
+            // Poll fast so a short download does not pay for the render cadence; only the
+            // progress line and the checkpoint are throttled to ~120 ms (8 ticks of 15 ms).
+            let due = last_render == 0 || now - last_render >= 120000000
+            if due {
+                let elapsed = if now > last_ns { now - last_ns } else { 1 }
+                let speed = (snap.bytes - last_bytes) * 1000000000 / elapsed
+                if !cfg.quiet {
+                    out("\r${baria2.progress.render(snap.bytes, total, speed, snap.conns)}")
+                }
+                last_ns = now
+                last_render = now
+                last_bytes = snap.bytes
+                ticks += 1
+                // Persist the control file about once per second so even `kill -9`
+                // leaves a resumable state, like aria2c does.
+                if ticks == 1 || ticks % 8 == 0 { checkpoint(p, total, meta, seg_base) }
             }
-            last_ns = now
-            last_bytes = snap.bytes
-            ticks += 1
-            // Persist the control file about once per second so even `kill -9`
-            // leaves a resumable state, like aria2c does.
-            if ticks == 1 || ticks % 8 == 0 { checkpoint(p, total, meta, seg_base) }
-            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(120))?) } catch { _ => .Ok(()) }
+            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(15))?) } catch { _ => .Ok(()) }
         }
         join_all(tasks)
         (baria2.progress.read(base), read_errors(err_base))
@@ -483,6 +490,7 @@ fn streamed(
         let last_ns = started
         let last_bytes = 0
         let ticks: u64 = 0
+        let last_render: u64 = 0
         while true {
             let snap = baria2.progress.read(base)
             if snap.failed != 0 || snap.segs >= 1 { break }
@@ -492,13 +500,17 @@ fn streamed(
             if !cfg.quiet && have_length {
                 out("\r${baria2.progress.render(start_at + snap.bytes, total, speed, 1)}")
             }
-            last_ns = now
-            last_bytes = snap.bytes
-            ticks += 1
-            if have_length && (ticks == 1 || ticks % 8 == 0) {
-                write_stream_state(p, total, meta, start_at + snap.bytes)
+            let due = last_render == 0 || now - last_render >= 120000000
+            if due {
+                last_ns = now
+                last_render = now
+                last_bytes = snap.bytes
+                ticks += 1
+                if have_length && (ticks == 1 || ticks % 8 == 0) {
+                    write_stream_state(p, total, meta, start_at + snap.bytes)
+                }
             }
-            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(120))?) } catch { _ => .Ok(()) }
+            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(15))?) } catch { _ => .Ok(()) }
         }
         join_all(tasks)
         (baria2.progress.read(base), read_errors(err_base))

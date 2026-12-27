@@ -56,6 +56,7 @@ for by hand.
 | 12 | 0.12.0 | DHT `announce_peer` and a node table persisted between runs |
 | 13 | 0.13.0 | The DHT node answers `ping`, `find_node`, `get_peers` and `announce_peer` |
 | 14 | 0.14.0 | SOCKS5 transport: HTTP(S) through a proxy, DNS resolved at the proxy |
+| 15 | 0.15.0 | Benchmarked against aria2c; the benchmark found and fixed a 134 ms floor |
 
 Working on macOS (arm64) with Blood `0.0.25`. The suite is green:
 
@@ -75,7 +76,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 make            # release build + strip -> bin/baria2
 make check      # type and effect checking
 make test       # black-box suite
-make bench      # 100 MiB comparison against aria2c and curl (optional)
+make bench      # parametrized, repeated comparison against aria2c and curl (optional)
 ```
 
 ## Usage

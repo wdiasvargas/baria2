@@ -1,42 +1,95 @@
 # Performance
 
-Numbers below were measured on a Mac Studio (M4 Max, 36 GiB) over a home link, comparing
-against `aria2c` and `curl` on the same URL with the same output directory. Treat them as
-indicative: a single run per configuration, no warm-up, and WAN throughput moves.
+Two kinds of numbers live here: the WAN comparison that motivated the design, and the local
+harness that can be repeated on any machine. The harness is the one to trust — the WAN table is
+history, kept because it shows why parallel ranges help at all.
 
-## HTTP vs the alternatives
+## How the harness measures
 
-| Case | baria2 | aria2c `-x 8 -s 8` | curl (single stream) |
+`tests/bench.py` (driven by `make bench`) runs every tool `--runs` times per configuration in
+**interleaved rounds**, rotating the order each round so a first-run page-cache effect cannot
+favour whichever tool happens to go first. One warm-up round is discarded. It reports:
+
+- **median** wall time, with a **95% bootstrap interval** (2000 resamples, no distribution
+  assumption);
+- mean ± stdev, min/max, throughput in MiB/s and CPU seconds (user+sys of the child);
+- **integrity**: every download is SHA-256 checked against a reference fetched once up front.
+
+Two rules make the output meaningful:
+
+1. A difference is called out **only when the 95% intervals do not overlap**; otherwise the run
+   prints `inconclusive`. Replication is what turns a number into a claim.
+2. A tool that produced the wrong bytes is reported as broken, never as fast.
+
+```sh
+./tests/bench.sh                                  # 256 MiB, 1 and 8 connections, 7 runs
+./tests/bench.sh --size 512 --conns 1,4,16 --runs 10
+./tests/bench.sh --url https://mirror/file.iso --conns 1,8   # against a real host
+```
+
+Results land in `bench.csv` and `bench.json` (`--out DIR`), with one row per run and per cell.
+`make bench` is manual on purpose: a shared CI runner measures the runner. `.github/workflows/bench.yml`
+can be dispatched by hand and keeps the CSV as an artifact so runs can be compared over time.
+
+## Local baseline (loopback, 4 connections, 3 runs)
+
+Same machine, local server, every download hash-checked.
+
+| payload | baria2 | aria2c | verdict |
+|---|---|---|---|
+| 1 MiB | 0.027 s `[0.027, 0.029]` | 0.021 s `[0.021, 0.024]` | aria2c faster 1.27x |
+| 8 MiB | 0.028 s `[0.027, 0.028]` | 0.024 s `[0.024, 0.025]` | aria2c faster 1.14x |
+| 32 MiB | 0.042 s `[0.028, 0.045]` | 0.136 s `[0.058, 0.138]` | baria2 3.23x faster |
+| 128 MiB | 0.102 s `[0.101, 0.105]` | 0.318 s `[0.313, 0.326]` | baria2 3.11x faster |
+
+### What the first version of this table found
+
+On the unmodified binary the curve was flat: **baria2 took ~0.134 s for 1 MiB and ~0.135 s for
+128 MiB**. A fixed cost was dominating everything small, while aria2c scaled with size and won
+every cell below ~16 MiB.
+
+The cause was the progress loop: it rendered, then slept 120 ms per iteration, and completion was
+only noticed on the next wake-up — so every download paid up to 120 ms of dead time. Splitting
+detection (15 ms) from rendering (15 pulses = ~120 ms, so the on-screen cadence is unchanged)
+dropped the floor to ~27 ms:
+
+| payload | before | after |
+|---|---|---|
+| 1 MiB | 0.140 s | 0.027 s |
+| 8 MiB | 0.132 s | 0.028 s |
+| 32 MiB | 0.134 s | 0.042 s |
+| 128 MiB | 0.135 s | 0.102 s |
+
+A benchmark that only averaged one large payload would never have shown this: at 256 MiB the old
+code was still "faster than aria2c", and the defect lived entirely in the cells nobody runs.
+
+## WAN, where the parallelism actually pays
+
+Single run per cell, no warm-up, home link — indicative only, kept as the reason the engine
+exists.
+
+| Case | baria2 `-x 8 -s 8` | aria2c `-x 8 -s 8` | curl (single stream) |
 |---|---|---|---|
 | kernel.org, 141 MB, HTTPS | 14.8 s | 16.3 s | 24.4 s |
-| loopback, 100 MiB, HTTP | 10.5 s | — | — |
 
-All three produced the same SHA-256 as the published checksum. The gap over `curl` is the
-expected effect of eight range connections; the gap over `aria2c` comes from a smaller
-bookkeeping path (no RPC, no segment file rewrite beyond checkpoints).
+All three produced the published SHA-256. On a 100 ms link the eight connections hide the
+round-trip cost that curl pays eight times in sequence.
 
 ## BitTorrent
 
-- Local swarm, 512 KiB payload, 32 KiB pieces: download plus SHA-1 verification is dominated
-  by process start-up; not a meaningful throughput number.
+- Local swarm, 512 KiB payload, 32 KiB pieces: download plus SHA-1 verification is dominated by
+  process start-up; not a meaningful throughput number.
 - The interesting measurement is behavioural: seeding the same payload to a second peer served
   16/16 pieces with a SHA-256 identical to the source.
-- DHT `get_peers` against the public network returned 103 peers for a popular torrent in a
-  single lookup (24 queries), which is the number that matters for magnet resolution.
+- DHT `get_peers` against the public network returned 103 peers for a popular torrent in a single
+  lookup (24 queries), which is the number that matters for magnet resolution.
 
 ## Where the time goes
 
-1. **TLS handshake per connection.** There is no session resumption, so `-x` connections pay
-   `-x` handshakes. On a high-latency link `-x 4` often beats `-x 16`; on a low-latency LAN the
-   opposite holds.
-2. **One buffer per piece.** Pieces are assembled in memory before hashing, which keeps the
-   code simple and costs one copy per piece (16 KiB blocks into a `piece_length` buffer).
-3. **Startup verification** reads the whole payload once. It is what makes resume and
-   seed-only runs correct; it is skipped when the payload file does not exist.
-
-## Reproducing
-
-```sh
-./tests/bench.sh            # 100 MiB, baria2 vs aria2c vs curl
-./bin/baria2 -x 8 -s 8 -d /tmp/x https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.12.4.tar.xz
-```
+1. **TLS handshake per connection.** There is no session resumption, so `-x` connections pay `-x`
+   handshakes. On a high-latency link `-x 4` often beats `-x 16`; on a low-latency LAN the
+   opposite holds — the harness is how you find out which side you are on.
+2. **One buffer per piece** (BitTorrent): pieces are assembled in memory before hashing, one copy
+   per piece.
+3. **Startup verification** reads the whole payload once. It is what makes resume and seed-only
+   runs correct; it is skipped when the payload file does not exist.

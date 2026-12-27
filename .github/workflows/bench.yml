@@ -1,0 +1,62 @@
+name: bench
+
+# Manual only: a benchmark on a shared CI runner measures the runner, not the downloader.
+# The numbers are useful for spotting a regression against a previous run on the same runner,
+# which is why the CSV is kept as an artifact.
+on:
+  workflow_dispatch:
+    inputs:
+      size:
+        description: "payload size in MiB"
+        default: "256"
+      conns:
+        description: "connection counts, comma separated"
+        default: "1,8"
+      runs:
+        description: "measured runs per cell"
+        default: "7"
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install aria2c
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2
+
+      - name: Install the Blood toolchain
+        run: |
+          set -euo pipefail
+          url="https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh"
+          for attempt in 1 2 3 4 5; do
+            if curl -fsSL --retry 3 --retry-delay 2 "$url" -o /tmp/install-blood.sh; then
+              break
+            fi
+            echo "installer fetch failed (attempt $attempt), waiting"
+            sleep $((attempt * 3))
+          done
+          test -s /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: make
+
+      # The runner is noisy, so this only reports: regressions are read by comparing against
+      # the previous artifact of this workflow, not by a threshold in CI.
+      - name: Benchmark
+        run: |
+          ./tests/bench.sh --size "${{ inputs.size }}" --conns "${{ inputs.conns }}" \
+                           --runs "${{ inputs.runs }}" --out bench-out | tee bench.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-results
+          path: |
+            bench-out/bench.csv
+            bench-out/bench.json
+            bench.txt

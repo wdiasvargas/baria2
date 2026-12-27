@@ -3,6 +3,23 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [0.15.0] - 2026-12-27
+
+### Changed
+- **A download no longer pays for the progress refresh.** The loop rendered and then slept 120 ms,
+  noticing completion only on the next wake-up, which put a ~134 ms floor under every download
+  regardless of size (1 MiB and 128 MiB both took ~0.135 s). Detection now polls every 15 ms while
+  the on-screen cadence and the checkpoint interval stay the same: the floor dropped to ~27 ms,
+  and baria2 went from losing to aria2c below 16 MiB to winning from 32 MiB up.
+
+### Added
+- `tests/bench.py` + `tests/bench.sh`: a parametrized, interleaved benchmark against `aria2c`
+  (and `curl`) with a warm-up round, medians, bootstrap confidence intervals, CPU time and a
+  SHA-256 check on every run. A difference is only reported when the intervals do not overlap;
+  a tool that produces the wrong bytes is reported as broken, not as fast.
+- `.github/workflows/bench.yml` (manual dispatch) so a run can be repeated on a stable runner and
+  the CSV kept as an artifact.
+
 ## [0.14.0] - 2026-12-27
 
 ### Added
