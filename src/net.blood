@@ -213,6 +213,8 @@ pub fn close_reader(move r: Reader) needs { std.sys.Net, std.sys.Poll, std.sys.C
 /// CA — or a test server's self-signed certificate — gets trusted.
 pub struct TlsPolicy {
     pub ca_pem: Option<Vec<u8>>,
+    /// When set, every outbound connection goes through this SOCKS5 proxy.
+    pub socks: Option<baria2.socks.Proxy>,
 }
 
 pub enum OpenError {
@@ -225,10 +227,22 @@ pub enum OpenError {
 
 /// Dials `u` and, for `https`, completes a TLS 1.3 handshake, returning a buffered socket
 /// that the HTTP layer drives exactly like a plain one.
-pub fn open(u: baria2.url.Url, policy: TlsPolicy) -> Result<http.Socket, OpenError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots } {
-    let dialed: Result<std.os.Fd, OpenError> = try { .Ok(dial(u.host, u.port)?) } catch {
-        std.sys.IoError { .. } => .Err(OpenError.Transport),
-        _ => .Err(OpenError.Dns),
+pub fn open(u: baria2.url.Url, policy: TlsPolicy) -> Result<http.Socket, OpenError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let dialed: Result<std.os.Fd, OpenError> = match policy.socks {
+        .Some(proxy) => {
+            // The hostname goes to the proxy unresolved: that is what makes .onion reachable.
+            match baria2.socks.connect(proxy, u.host.clone(), u.port) {
+                .Ok(fd) => .Ok(fd),
+                .Err(_) => .Err(OpenError.Transport)
+            }
+        }
+        .None => {
+            let direct: Result<std.os.Fd, OpenError> = try { .Ok(dial(u.host.clone(), u.port)?) } catch {
+                std.sys.IoError { .. } => .Err(OpenError.Transport),
+                _ => .Err(OpenError.Dns),
+            }
+            direct
+        }
     }
     let fd = match dialed {
         .Ok(f) => f,

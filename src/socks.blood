@@ -1,0 +1,320 @@
+namespace baria2.socks
+
+// SOCKS5 (RFC 1928) with optional username/password auth (RFC 1929), inserted as a transport in
+// front of the existing layers: the handshake runs on the raw fd and everything after it — plain
+// HTTP or the TLS handshake — is untouched.
+//
+// Hostnames always travel as ATYP=domain, so the proxy resolves them. That is what makes .onion
+// addresses possible at all, and what keeps DNS from leaking to the local resolver.
+
+const VERSION: u8 = 5
+const AUTH_NONE: u8 = 0
+const AUTH_USERPASS: u8 = 2
+const AUTH_FAILED: u8 = 255
+const CMD_CONNECT: u8 = 1
+const ATYP_IPV4: u8 = 1
+const ATYP_DOMAIN: u8 = 3
+
+const HANDSHAKE_TIMEOUT_MS: u64 = 20000
+
+pub struct Proxy {
+    pub host: str,
+    pub port: u16,
+    pub user: Option<str>,
+    pub pass: Option<str>,
+}
+
+/// `host:port`, or `socks5://host:port` like aria2's `--all-proxy`.
+pub fn parse_spec(text: str) -> Option<Proxy> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 { return .None }
+    let body = if trimmed.starts_with("socks5://") { trimmed[9..].clone() } else { trimmed.clone() }
+    let colon: Result<u64, ()> = try { .Ok(body.rfind(":")?) } catch { _ => .Err(()) }
+    let at = match colon {
+        .Ok(i) => i,
+        .Err(_) => return .None,
+    }
+    let host = body[0..at].clone()
+    if host.len() == 0 { return .None }
+    let port_text = body[at + 1..].clone()
+    let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(port_text)?) } catch { _ => .Err(()) }
+    let port = match parsed {
+        .Ok(v) if v > 0 && v < 65536 => v.to_u16(),
+        .Ok(_) => return .None,
+        .Err(_) => return .None,
+    }
+    .Some(Proxy { host, port, user: Option.None, pass: Option.None })
+}
+
+pub struct SocksError {
+    pub message: str,
+}
+
+fn oops(why: str) -> SocksError {
+    SocksError { message: why.clone() }
+}
+
+/// A SOCKS5 handshake reads in small steps, but `recv` hands back whole datagram-sized chunks.
+/// Keeping the surplus matters: the CONNECT reply arrives as one write (10 bytes), and throwing
+/// away the tail would leave the next read waiting for bytes that already arrived.
+pub struct Wire {
+    pub pending: Vec<u8>,
+}
+
+fn wire() -> Wire {
+    Wire { pending: Vec.with_capacity(64) }
+}
+
+fn take(mut w: Wire, fd: std.os.Fd, count: u64, deadline: u64) -> Result<Vec<u8>, SocksError> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    while w.pending.len() < count {
+        if std.sys.Clock.now() >= deadline {
+            return .Err(oops("the proxy did not answer the SOCKS5 handshake in time"))
+        }
+        let chunk = std.bytes.Bytes.with_capacity(1024)
+        let got: Result<u64, ()> = try { .Ok(std.sys.Net.recv(fd, mut chunk)?) } catch { _ => .Err(()) }
+        let n = match got {
+            .Ok(v) => v,
+            .Err(_) => 0,
+        }
+        if n == 0 {
+            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(2))?) } catch { _ => .Err(()) }
+            continue
+        }
+        let view = chunk.view_of()
+        let i: u64 = 0
+        while i < view.len() {
+            w.pending.push(view[i])
+            i += 1
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        out.push(w.pending[i])
+        i += 1
+    }
+    let rest: Vec<u8> = Vec.with_capacity(w.pending.len() - count)
+    let j = count
+    while j < w.pending.len() {
+        rest.push(w.pending[j])
+        j += 1
+    }
+    w.pending = rest
+    .Ok(out)
+}
+
+fn send_all(fd: std.os.Fd, payload: Vec<u8>, deadline: u64) -> Result<(), SocksError> needs { std.sys.Net, std.sys.Clock } {
+    let _ = deadline
+    let sent: Result<(), ()> = try { .Ok(std.sys.Net.send(fd, payload.view_of())?) } catch { _ => .Err(()) }
+    match sent {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err(oops("cannot write to the proxy")),
+    }
+}
+
+fn reply_text(code: u8) -> str {
+    if code == 1 { return "general SOCKS5 failure" }
+    if code == 2 { return "the proxy refused the connection rule" }
+    if code == 3 { return "network unreachable through the proxy" }
+    if code == 4 { return "host unreachable through the proxy" }
+    if code == 5 { return "the proxy refused the connection" }
+    if code == 6 { return "TTL expired" }
+    if code == 7 { return "command not supported by the proxy" }
+    if code == 8 { return "address type not supported by the proxy" }
+    "unknown SOCKS5 error"
+}
+
+/// Dials `host:port` through `proxy` and returns the established fd, ready to be wrapped by the
+/// HTTP or TLS layer.
+pub fn connect(p: Proxy, host: str, port: u16) -> Result<std.os.Fd, SocksError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    let resolved: Result<std.sys.SocketAddr, ()> = try { .Ok(std.sys.SocketAddr.parse_ip(p.host.clone(), p.port)?) } catch { _ => .Err(()) }
+    let address = match resolved {
+        .Ok(a) => a,
+        .Err(_) => {
+            let hosts: Result<Vec<str>, ()> = try { .Ok(std.sys.Dns.resolve(p.host.clone())?) } catch { _ => .Err(()) }
+            let list = match hosts {
+                .Ok(l) => l,
+                .Err(_) => return .Err(oops("cannot resolve the proxy host ${p.host}")),
+            }
+            let addrs: Result<Vec<std.sys.SocketAddr>, ()> = try { .Ok(std.sys.SocketAddr.from_dns(list, p.port)?) } catch { _ => .Err(()) }
+            let found = match addrs {
+                .Ok(v) => v,
+                .Err(_) => return .Err(oops("cannot resolve the proxy host ${p.host}")),
+            }
+            found[0]
+        }
+    }
+
+    let dialed: Result<std.os.Fd, ()> = try { .Ok(std.sys.Net.connect(address, Option<std.os.Timespec>.None)?) } catch { _ => .Err(()) }
+    let fd = match dialed {
+        .Ok(f) => f,
+        .Err(_) => return .Err(oops("cannot reach the proxy at ${p.host}:${p.port}")),
+    }
+    let _: Result<(), ()> = try { .Ok(std.sys.Net.set_nonblocking(fd, true)?) } catch { _ => .Err(()) }
+    let deadline = std.sys.Clock.now() + HANDSHAKE_TIMEOUT_MS * 1000000
+
+    // 1. methods
+    let with_auth = match p.user {
+        .Some(_) => true,
+        .None => false,
+    }
+    let greeting = std.bytes.Bytes.with_capacity(8)
+    greeting.push_byte(VERSION)
+    greeting.push_byte(if with_auth { 2 } else { 1 })
+    greeting.push_byte(AUTH_NONE)
+    if with_auth { greeting.push_byte(AUTH_USERPASS) }
+    let greet = send_all(fd, greeting.into_vec(), deadline)
+    match greet {
+        .Ok(_) => {}
+        .Err(why) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(why)
+        }
+    }
+    let w = wire()
+    let chosen = match take(mut w, fd, 2, deadline) {
+        .Ok(v) => v,
+        .Err(why) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(why)
+        }
+    }
+    if chosen[0] != VERSION {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(oops("the proxy does not speak SOCKS5"))
+    }
+    if chosen[1] == AUTH_FAILED {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(oops("the proxy accepted none of our authentication methods"))
+    }
+
+    // 2. username/password, when the proxy picked it
+    if chosen[1] == AUTH_USERPASS {
+        let user = match p.user.clone() {
+            .Some(v) => v,
+            .None => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(oops("the proxy wants a username and password"))
+            }
+        }
+        let pass = match p.pass.clone() {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        let auth = std.bytes.Bytes.with_capacity(512)
+        auth.push_byte(1)
+        auth.push_byte(user.len().to_u8())
+        auth.push_str(user)
+        auth.push_byte(pass.len().to_u8())
+        auth.push_str(pass)
+        match send_all(fd, auth.into_vec(), deadline) {
+            .Ok(_) => {}
+            .Err(why) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(why)
+            }
+        }
+        let verdict = match take(mut w, fd, 2, deadline) {
+            .Ok(v) => v,
+            .Err(why) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(why)
+            }
+        }
+        if verdict[1] != 0 {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(oops("the proxy rejected the username or password"))
+        }
+    }
+
+    // 3. CONNECT, with the hostname kept as a domain so DNS happens at the proxy
+    let request = std.bytes.Bytes.with_capacity(300)
+    request.push_byte(VERSION)
+    request.push_byte(CMD_CONNECT)
+    request.push_byte(0)
+    let literal: Result<std.sys.IpAddr, ()> = try { .Ok(std.sys.IpAddr.parse(host.clone())?) } catch { _ => .Err(()) }
+    match literal {
+        .Ok(ip) => {
+            let text = std.sys.IpAddr.text(ip)
+            let octets = text.split(".")
+            if octets.len() == 4 {
+                request.push_byte(ATYP_IPV4)
+                let i: u64 = 0
+                while i < 4 {
+                    let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(octets[i].clone())?) } catch { _ => .Err(()) }
+                    match parsed {
+                        .Ok(v) => request.push_byte(v.to_u8()),
+                        .Err(_) => {
+                            std.sys.Net.close_quiet(move fd)
+                            return .Err(oops("cannot encode the address ${host}"))
+                        }
+                    }
+                    i += 1
+                }
+            } else {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(oops("IPv6 targets through SOCKS5 are not supported yet"))
+            }
+        }
+        .Err(_) => {
+            if host.len() > 255 {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(oops("the hostname is too long for SOCKS5"))
+            }
+            request.push_byte(ATYP_DOMAIN)
+            request.push_byte(host.len().to_u8())
+            request.push_str(host.clone())
+        }
+    }
+    request.push_byte((port / 256).to_u8())
+    request.push_byte((port % 256).to_u8())
+    match send_all(fd, request.into_vec(), deadline) {
+        .Ok(_) => {}
+        .Err(why) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(why)
+        }
+    }
+
+    // 4. reply: 4 bytes, then the bound address, whose length depends on its type
+    let head = match take(mut w, fd, 4, deadline) {
+        .Ok(v) => v,
+        .Err(why) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(why)
+        }
+    }
+    if head[0] != VERSION {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(oops("the proxy answered with a bad SOCKS5 version"))
+    }
+    if head[1] != 0 {
+        let why = reply_text(head[1])
+        std.sys.Net.close_quiet(move fd)
+        return .Err(oops("SOCKS5 CONNECT refused: ${why}"))
+    }
+    let rest = if head[3] == ATYP_IPV4 {
+        6
+    } else if head[3] == ATYP_DOMAIN {
+        let size = match take(mut w, fd, 1, deadline) {
+            .Ok(v) => v[0].to_u64(),
+            .Err(why) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(why)
+            }
+        }
+        size + 2
+    } else {
+        18
+    }
+    match take(mut w, fd, rest, deadline) {
+        .Ok(_) => {}
+        .Err(why) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(why)
+        }
+    }
+
+    let _: Result<(), ()> = try { .Ok(std.sys.Net.set_nonblocking(fd, false)?) } catch { _ => .Err(()) }
+    .Ok(fd)
+}

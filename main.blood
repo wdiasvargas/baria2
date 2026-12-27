@@ -16,7 +16,7 @@ pub fn main() -> u8 {
                     return 0u8
                 }
                 if cfg.version {
-                    write("baria2 0.13.0 (Blood)\n")
+                    write("baria2 0.14.0 (Blood)\n")
                     return 0u8
                 }
                 run(mut cfg)
@@ -26,6 +26,10 @@ pub fn main() -> u8 {
 }
 
 fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    // A SOCKS proxy carries TCP only: say so once, instead of letting BitTorrent quietly leak.
+    if cfg.socks.is_some() && !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: --socks tunnels HTTP(S) only; DHT and udp:// trackers still use the direct network")
+    }
     // `-x` above the ceiling is clamped, never rejected: warn on stderr unless quiet.
     if cfg.max_conn_per_server > baria2.cli.MAX_CONNECTION_CEILING {
         if !cfg.quiet {

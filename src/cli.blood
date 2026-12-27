@@ -40,6 +40,10 @@ pub struct Config {
     pub dht_announce: bool,
     /// UDP port for answering DHT queries; 0 means "the same number as --listen-port".
     pub dht_listen_port: u16,
+    /// SOCKS5 proxy (`host:port`) every HTTP(S) connection tunnels through.
+    pub socks: Option<str>,
+    pub socks_user: Option<str>,
+    pub socks_pass: Option<str>,
     pub quiet: bool,
     pub help: bool,
     pub version: bool,
@@ -76,6 +80,9 @@ usage: baria2 [options] <url...>
       --no-default-trackers            keep only the torrent's own trackers
       --no-dht-announce                do not publish the torrent to the DHT
       --dht-listen-port=<PORT>         udp port for answering DHT queries (default: --listen-port)
+      --socks=<HOST:PORT>              tunnel HTTP(S) through a SOCKS5 proxy (DNS at the proxy)
+      --socks-user=<USER>              username for SOCKS5 authentication
+      --socks-password=<PASS>          password for SOCKS5 authentication
       --checksum=<TYPE=HEX>            verify the finished file (sha-1, sha-256, md5)
       --max-overall-download-limit=<SPEED>  total download cap, e.g. 5M, 800K (0 = off)
       --max-download-limit=<SPEED>     cap for one download (0 = off)
@@ -115,6 +122,9 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
         tracker_list: Option<str>.None,
         dht_announce: true,
         dht_listen_port: 0,
+        socks: Option<str>.None,
+        socks_user: Option<str>.None,
+        socks_pass: Option<str>.None,
         quiet: false,
         help: false,
         version: false,
@@ -206,6 +216,9 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
                         _ => { return .Err(bad_value("--listen-port", value)) }
                     }
                 }
+                .Some(.Socks) => { cfg.socks = Option.Some(value.clone()) }
+                .Some(.SocksUser) => { cfg.socks_user = Option.Some(value.clone()) }
+                .Some(.SocksPass) => { cfg.socks_pass = Option.Some(value.clone()) }
                 .Some(.DhtPort) => {
                     match parse_positive(value) {
                         .Some(port) => {
@@ -276,6 +289,9 @@ pub enum Target {
     TrackerList,
     ListenPort,
     DhtPort,
+    Socks,
+    SocksUser,
+    SocksPass,
     SeedTime,
     MaxUploads,
 }
@@ -300,6 +316,9 @@ fn flag_target(name: str) -> Option<Target> {
         "--tracker-list" => .Some(.TrackerList),
         "--listen-port" => .Some(.ListenPort),
         "--dht-listen-port" => .Some(.DhtPort),
+        "--socks" => .Some(.Socks),
+        "--socks-user" => .Some(.SocksUser),
+        "--socks-password" => .Some(.SocksPass),
         "--seed-time" => .Some(.SeedTime),
         "--max-uploads" => .Some(.MaxUploads),
         _ => .None,

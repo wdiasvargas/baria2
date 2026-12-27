@@ -245,6 +245,50 @@ $BIN -q -i "$WORK/ckc.txt" >/dev/null 2>&1
 expect_code "batch entry checksum fails (32)" 32 $?
 if [ -e "$WORK/ck6/bad.bin" ]; then bad "batch mismatch left the file"; else ok "batch mismatch removed the file"; fi
 
+say "== socks5 proxy =="
+python3 tests/proxy.py --port 49330 > "$WORK/proxy.log" 2>&1 &
+PROXYJOB=$!
+for _ in $(seq 1 20); do grep -q "listening" "$WORK/proxy.log" 2>/dev/null && break; sleep 0.2; done
+
+$BIN -q -d "$WORK/socks1" --socks=127.0.0.1:49330 "http://localhost:$PORT/file.bin"
+expect_code "http download through a SOCKS5 proxy" 0 $?
+cmp_hash "proxied download matches the server" "$WORK/socks1/file.bin"
+
+# the hostname has to travel inside the SOCKS request: that is the whole point of ATYP=domain
+if grep -q "CONNECT atyp=3(domain) host=localhost" "$WORK/proxy.log"; then
+  ok "the proxy resolved the hostname itself (ATYP=domain)"
+else
+  bad "the hostname was not sent as a domain (DNS would leak)"
+fi
+
+# an IP literal must go as ATYP=ipv4, not as a fake domain
+$BIN -q -d "$WORK/socks2" --socks=127.0.0.1:49330 "http://127.0.0.1:$PORT/file.bin"
+if grep -q "CONNECT atyp=1(ipv4) host=127.0.0.1" "$WORK/proxy.log"; then
+  ok "an IP literal is sent as ATYP=ipv4"
+else
+  bad "IP literals are not encoded as ipv4"
+fi
+
+# a dead proxy must fail loudly instead of falling back to a direct connection
+$BIN -q -d "$WORK/socks3" --socks=127.0.0.1:1 "$BASE/file.bin" >/dev/null 2>&1
+expect_code "an unreachable proxy fails instead of going direct" 6 $?
+if [ ! -f "$WORK/socks3/file.bin" ]; then
+  ok "nothing was downloaded when the proxy was down"
+else
+  bad "the download bypassed a dead proxy"
+fi
+
+# username/password auth (RFC 1929)
+python3 tests/proxy.py --port 49331 --auth user:secret > "$WORK/proxy-auth.log" 2>&1 &
+AUTHJOB=$!
+for _ in $(seq 1 20); do grep -q "listening" "$WORK/proxy-auth.log" 2>/dev/null && break; sleep 0.2; done
+$BIN -q -d "$WORK/socks4" --socks=127.0.0.1:49331 --socks-user=user --socks-password=secret "http://localhost:$PORT/file.bin"
+expect_code "SOCKS5 with username/password" 0 $?
+$BIN -q -d "$WORK/socks5" --socks=127.0.0.1:49331 --socks-user=user --socks-password=wrong "http://localhost:$PORT/file.bin" >/dev/null 2>&1
+expect_code "a wrong password is refused" 6 $?
+kill "$AUTHJOB" 2>/dev/null; wait "$AUTHJOB" 2>/dev/null
+kill "$PROXYJOB" 2>/dev/null; wait "$PROXYJOB" 2>/dev/null
+
 say "== rate limits =="
 # Only assert the lower bound: if the limit is not applied the download finishes too fast,
 # which is exactly the failure this test is for. Upper bounds would be flaky on CI.

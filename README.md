@@ -22,7 +22,7 @@ for by hand.
 - ~5.1k lines of Blood across 19 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
-- 98 black-box tests that assert on bytes and exit codes, against local servers.
+- 106 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -55,12 +55,13 @@ for by hand.
 | 11 | 0.11.0 | UDP trackers (BEP 15), unlocking the 84 `udp://` entries of the community list |
 | 12 | 0.12.0 | DHT `announce_peer` and a node table persisted between runs |
 | 13 | 0.13.0 | The DHT node answers `ping`, `find_node`, `get_peers` and `announce_peer` |
+| 14 | 0.14.0 | SOCKS5 transport: HTTP(S) through a proxy, DNS resolved at the proxy |
 
 Working on macOS (arm64) with Blood `0.0.25`. The suite is green:
 
 ```
 $ make test
-passed: 98   failed: 0
+passed: 106   failed: 0
 ```
 
 ## Build
@@ -140,6 +141,8 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 | `--no-default-trackers` | off | keep only the torrent's own trackers |
 | `--no-dht-announce` | off | do not publish a seeded torrent to the DHT |
 | `--dht-listen-port=<PORT>` | = `--listen-port` | UDP port that answers DHT queries |
+| `--socks=<HOST:PORT>` | off | tunnel HTTP(S) through a SOCKS5 proxy |
+| `--socks-user=<USER>` / `--socks-password=<PASS>` | none | SOCKS5 username/password (RFC 1929) |
 | `-q, --quiet` | off | no progress output |
 
 Both `--flag=value` and `--flag value` are accepted, as are glued short forms (`-x8`, `-s4`).
@@ -181,6 +184,12 @@ Checksums follow aria2's syntax (`--checksum=sha-256=…`) and apply per downloa
 file each entry can carry its own `checksum=` line. The digest is computed over the finished
 file in 1 MiB chunks (constant memory), and a mismatch deletes the payload — a wrong file left
 on disk is worse than no file.
+
+`--socks=host:port` sends every HTTP(S) connection through a SOCKS5 proxy. Hostnames are handed
+to the proxy as `ATYP=domain`, so resolution happens there — that is what makes `.onion` addresses
+possible and what stops DNS from leaking to the local resolver. TLS still runs end to end on top
+of the tunnel, verified by SNI and SAN as usual. A dead proxy is a hard error (exit 6), never a
+silent fallback to a direct connection.
 
 Rate limits are token buckets (aria2's four flags, values like `5M` or `800K`, 1024-based).
 Each bucket starts full, so the first second runs at twice the nominal rate before settling —

@@ -32,15 +32,30 @@ pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, 
 
 /// Reads `--ca-certificate` once; every request clones this policy.
 pub fn policy_from(cfg: baria2.cli.Config) -> Result<baria2.net.TlsPolicy, ()> needs { std.sys.Fs } {
+    let proxy: Option<baria2.socks.Proxy> = match cfg.socks.clone() {
+        .Some(spec) => {
+            let parsed = baria2.socks.parse_spec(spec)
+            match parsed {
+                .Some(base) => Option.Some(baria2.socks.Proxy {
+                    host: base.host,
+                    port: base.port,
+                    user: cfg.socks_user.clone(),
+                    pass: cfg.socks_pass.clone(),
+                }),
+                .None => return .Err(()),
+            }
+        }
+        .None => Option.None,
+    }
     match cfg.ca_certificate {
         .Some(path) => {
             let loaded: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(path)?) } catch { _ => .Err(()) }
             match loaded {
-                .Ok(bytes) => .Ok(baria2.net.TlsPolicy { ca_pem: Option.Some(bytes) }),
+                .Ok(bytes) => .Ok(baria2.net.TlsPolicy { ca_pem: Option.Some(bytes), socks: proxy }),
                 .Err(_) => .Err(()),
             }
         }
-        .None => .Ok(baria2.net.TlsPolicy { ca_pem: Option<Vec<u8>>.None }),
+        .None => .Ok(baria2.net.TlsPolicy { ca_pem: Option<Vec<u8>>.None, socks: proxy }),
     }
 }
 

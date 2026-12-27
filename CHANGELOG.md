@@ -3,6 +3,22 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [0.14.0] - 2026-12-27
+
+### Added
+- **SOCKS5 transport** (`--socks=host:port`, `--socks-user`, `--socks-password`): every HTTP(S)
+  connection is tunnelled, with the hostname sent as `ATYP=domain` so the proxy resolves it.
+  TLS is layered on top of the tunnel unchanged.
+- Username/password authentication (RFC 1929), and IPv4 literals sent as `ATYP=ipv4`.
+- Failures are explicit: a proxy that refuses or dies yields exit 6, and never a direct
+  connection behind the user's back.
+- A startup warning when `--socks` is combined with BitTorrent: the proxy carries TCP only, so
+  DHT and `udp://` trackers still use the direct network.
+
+### Fixed
+- The handshake keeps surplus bytes from `recv`: the CONNECT reply arrives in one write and
+  discarding the tail made the next read wait for bytes that had already come.
+
 ## [0.13.0] - 2026-12-27
 
 ### Added

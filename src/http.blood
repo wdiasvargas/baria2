@@ -198,7 +198,7 @@ pub fn is_success(status: u16) -> bool {
 
 /// Follows up to `max_hops` redirects and returns the final reply. Each hop opens its own
 /// connection, so a redirect never leaves a half-consumed body behind.
-pub fn fetch(move u: baria2.url.Url, method: str, extra: Vec<(str, str)>, max_hops: u64, policy: baria2.net.TlsPolicy) -> Reply needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots } fails { std.sys.IoError, std.sys.DnsError, std.Malformed, HttpError, baria2.net.OpenError } {
+pub fn fetch(move u: baria2.url.Url, method: str, extra: Vec<(str, str)>, max_hops: u64, policy: baria2.net.TlsPolicy) -> Reply needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError, std.sys.DnsError, std.Malformed, HttpError, baria2.net.OpenError } {
     let reply = loop (target: baria2.url.Url = u, hops: u64 = 0) {
         let base = target.clone()
         let sock = baria2.net.open(target.clone(), policy.clone())?
