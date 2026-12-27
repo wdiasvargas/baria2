@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BARIA — Block-Aware Resumable Internet Accelerator</title>
+<meta name="description" content="BARIA is a parallel, resumable downloader and chunked uploader written in Blood: HTTP/1.1 ranges, TLS 1.3, BitTorrent with DHT, SOCKS5 and Tor, rate limits and verified checksums.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23090909'/><path d='M50 12 L78 58 a28 28 0 1 1-56 0 Z' fill='%23dc1f3a'/></svg>">
+<style>
+/* ---------------------------------------------------------------------------
+   Design system borrowed from blood-lang.org: black ground, one red, monospace
+   everywhere, heavy condensed display caps, and "stamps" — red ink blocks with
+   white bold uppercase text. Type scale, band rhythm and rail widths follow the
+   same tokens; the fonts fall back to the stacks that site itself declares.
+   --------------------------------------------------------------------------- */
+:root {
+  --ground: #090909;
+  --ground-2: #0e0e0e;
+  --panel: #141414;
+  --line: #232323;
+  --ink: #f2f2f2;
+  --ink-soft: #e3e1dd;
+  --muted: #a9a9a9;
+  --muted-2: #6f6f6f;
+  --red: #dc1f3a;
+  --red-soft: #f4475f;
+
+  --text: "OpenMono Kinky", "Open Mono", "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --brand: "Anton", "OpenMono Cond", Impact, "Arial Narrow Bold", sans-serif;
+
+  --fs: clamp(15px, 14px + 0.1vw, 16px);
+  --lh: 1.65;
+  --gutter: clamp(16px, 4vw, 48px);
+  --page: 1200px;
+  --band: clamp(72px, 7vw, 136px);
+  --rail: clamp(216px, 28vw - 70px, 260px);
+  --tilt: -0.6deg;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font: var(--fs)/var(--lh) var(--text);
+  font-variant-ligatures: contextual common-ligatures;
+  -webkit-font-smoothing: antialiased;
+}
+body::before {
+  /* the same soft light the reference site lays under its hero */
+  content: "";
+  position: fixed;
+  inset: 0;
+  background:
+    radial-gradient(105% 75% at 10% -6%, #6a6a6a 0%, #2b2b2b 34%, transparent 66%),
+    radial-gradient(70% 55% at 96% 4%, #3a3a3a 0%, transparent 58%);
+  opacity: .7;
+  pointer-events: none;
+  z-index: 0;
+}
+a { color: var(--red-soft); text-decoration: none; }
+a:hover { text-decoration: underline; text-underline-offset: 3px; }
+h1, h2, h3 { font-weight: 500; letter-spacing: .04em; margin: 0; }
+p { margin: 0 0 1em; }
+code, kbd { font-family: var(--text); }
+
+.wrap { position: relative; z-index: 1; max-width: calc(var(--page) + 2 * var(--gutter)); margin: 0 auto; padding: 0 var(--gutter); }
+
+/* nav --------------------------------------------------------------------- */
+.nav { display: flex; justify-content: space-between; align-items: center; gap: 1.5ch; padding: 1.2rem 0 0; color: var(--muted); }
+.nav a { color: var(--muted); }
+.nav .links { display: flex; gap: 1.6ch; flex-wrap: wrap; }
+
+/* hero -------------------------------------------------------------------- */
+.hero { padding: clamp(40px, 9vw, 96px) 0 clamp(24px, 4vw, 48px); }
+.lockup { display: flex; align-items: center; gap: .5ch; margin-bottom: 1.4rem; }
+.lockup svg { width: clamp(34px, 5vw, 52px); height: auto; display: block; }
+.lockup .word {
+  font-family: var(--brand);
+  font-size: clamp(44px, 11vw, 108px);
+  line-height: .86;
+  letter-spacing: .01em;
+  color: var(--red);
+  text-transform: uppercase;
+}
+.hero-lead { font-size: calc(var(--fs) * 1.06); max-width: 62ch; }
+.hero-lead .dim { color: var(--muted); }
+.expand { color: var(--muted); font-size: calc(var(--fs) * .92); letter-spacing: .02em; margin-bottom: 1.6rem; }
+.warn { color: var(--muted); max-width: 70ch; }
+.warn strong { color: var(--red-soft); font-weight: 700; }
+
+/* stamps ------------------------------------------------------------------ */
+.stamps { display: flex; flex-wrap: wrap; gap: 1.1ch 1.3ch; margin: 1.6rem 0 1.8rem; max-width: 78ch; }
+.stamp {
+  display: inline-block;
+  background: var(--red);
+  color: #090909;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  font-size: calc(var(--fs) * .82);
+  padding: .18em .55em .22em;
+  border-radius: 2px;
+  transform: rotate(var(--tilt));
+  box-shadow: 0 0 0 1px rgba(0,0,0,.4) inset;
+}
+.stamp:nth-child(even) { transform: rotate(calc(var(--tilt) * -1.4)); }
+.stamp.flat { transform: none; background: transparent; color: var(--ink-soft); box-shadow: none; border: 1px solid var(--line); font-weight: 500; }
+
+/* install bar ------------------------------------------------------------- */
+.tabs { display: flex; gap: 2.4ch; border-bottom: 1px solid var(--line); margin-bottom: 0; }
+.tabs button {
+  appearance: none; background: none; border: 0; border-bottom: 2px solid transparent;
+  color: var(--muted-2); font: inherit; text-transform: uppercase; letter-spacing: .08em;
+  padding: .5rem 0 .55rem; cursor: pointer;
+}
+.tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--red); }
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  padding: 1.05rem 1.2rem;
+  display: flex; gap: 1.4ch; align-items: center; justify-content: space-between;
+  overflow-x: auto;
+}
+.panel pre { margin: 0; white-space: pre; font-size: calc(var(--fs) * .95); }
+.panel .copy { background: none; border: 0; color: var(--muted-2); font: inherit; cursor: pointer; white-space: nowrap; }
+.panel .copy:hover { color: var(--ink); }
+.actions { display: flex; flex-wrap: wrap; gap: 1.4ch; align-items: center; margin-top: 1.5rem; }
+.chip {
+  display: inline-flex; align-items: center; gap: .8ch;
+  background: var(--panel); border: 1px solid var(--line);
+  padding: .55rem 1rem; color: var(--ink);
+}
+.chip:hover { text-decoration: none; border-color: var(--red); }
+.chip .count { color: var(--red-soft); }
+
+/* bands ------------------------------------------------------------------- */
+.band { padding: var(--band) 0; border-top: 1px solid var(--line); }
+.band h2 { font-family: var(--brand); font-size: clamp(26px, 4.4vw, 44px); text-transform: uppercase; color: var(--ink); margin-bottom: 1.6rem; }
+.band h2 .num { color: var(--red); margin-right: .6ch; }
+.lede { max-width: 68ch; color: var(--ink-soft); }
+.grid { display: grid; gap: 2.4rem 3.2rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); }
+.card { border-left: 2px solid var(--red); padding-left: 1.4rem; }
+.card h3 { font-size: calc(var(--fs) * 1.02); text-transform: uppercase; letter-spacing: .08em; margin-bottom: .5rem; }
+.card p { color: var(--muted); margin: 0; }
+.card p + p { margin-top: .6rem; }
+
+table { width: 100%; border-collapse: collapse; font-size: calc(var(--fs) * .93); }
+th, td { text-align: left; padding: .55rem .8rem .55rem 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted-2); font-weight: 500; text-transform: uppercase; letter-spacing: .07em; font-size: calc(var(--fs) * .84); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.win { color: var(--red-soft); }
+.miss { color: var(--muted-2); }
+
+pre.block {
+  background: var(--panel); border: 1px solid var(--line);
+  padding: 1rem 1.2rem; overflow-x: auto; margin: 0 0 1.2rem;
+  color: var(--ink-soft); font-size: calc(var(--fs) * .94);
+}
+.note { color: var(--muted); font-size: calc(var(--fs) * .92); max-width: 74ch; }
+.kv { display: grid; grid-template-columns: var(--rail) 1fr; gap: .6rem 2ch; }
+.kv dt { color: var(--muted-2); text-transform: uppercase; letter-spacing: .06em; font-size: calc(var(--fs) * .84); }
+.kv dd { margin: 0; color: var(--ink-soft); }
+
+footer { padding: var(--band) 0 calc(var(--band) / 2); border-top: 1px solid var(--line); color: var(--muted); display: flex; flex-wrap: wrap; gap: 1.6ch; justify-content: space-between; }
+
+@media (max-width: 700px) {
+  .kv { grid-template-columns: 1fr; }
+  .panel { flex-direction: column; align-items: flex-start; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <nav class="nav">
+    <span>BARIA <span style="color:var(--muted-2)">·</span> 0.17.0</span>
+    <span class="links">
+      <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/performance.md">benchmarks</a>
+      <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/protocols.md">protocols</a>
+      <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">backlog</a>
+      <a href="https://github.com/wdiasvargas/baria2">github</a>
+    </span>
+  </nav>
+
+  <header class="hero">
+    <div class="lockup">
+      <svg viewBox="0 0 100 100" aria-hidden="true">
+        <path d="M50 8 L80 58 a30 30 0 1 1-60 0 Z" fill="#dc1f3a"/>
+      </svg>
+      <span class="word">BARIA</span>
+    </div>
+    <p class="expand">Block-Aware &nbsp;·&nbsp; Resumable &nbsp;·&nbsp; Internet &nbsp;·&nbsp; Accelerator</p>
+
+    <p class="hero-lead">
+      a <span class="stamp">parallel</span> downloader and uploader that splits a file into blocks,
+      fetches them at once, and remembers what already landed.<br>
+      <span class="dim">http/1.1 ranges and tls 1.3, bittorrent with a dht that answers queries,</span>
+      <span class="dim">socks5 — including tor — rate limits, and checksums that actually fail the run.</span><br>
+      written in <a href="https://blood-lang.org/">Blood</a>. no runtime, no c dependencies.
+    </p>
+
+    <p class="warn"><strong>early software.</strong> the tls library it links against is unaudited, and
+    md5 is read-whole above 512 MiB. don't ship this where correctness is someone's safety.</p>
+
+    <div class="tabs" role="tablist" aria-label="How to get it">
+      <button role="tab" aria-selected="true" data-panel="src">from source</button>
+      <button role="tab" aria-selected="false" data-panel="use">download</button>
+      <button role="tab" aria-selected="false" data-panel="up">upload</button>
+    </div>
+
+    <div class="panel">
+      <pre id="cmd-src">git clone https://github.com/wdiasvargas/baria2 &amp;&amp; cd baria2 &amp;&amp; make</pre>
+      <pre id="cmd-use" hidden>baria2 -x 8 -s 8 -d /tmp/dl --checksum=sha-256=&lt;hex&gt; https://mirror/file.iso</pre>
+      <pre id="cmd-up" hidden>baria2 --upload=https://ingest/api --file=big.tar.zst --chunk-size=8M</pre>
+      <button class="copy" data-copy>copy</button>
+    </div>
+
+    <div class="actions">
+      <a class="chip" href="https://github.com/wdiasvargas/baria2">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="#dc1f3a" aria-hidden="true"><path d="M8 .25l2.4 4.86 5.36.78-3.88 3.78.92 5.34L8 12.5l-4.8 2.52.92-5.34L.24 5.9l5.36-.78z"/></svg>
+        star on github <span class="count">—</span>
+      </a>
+      <a class="chip" href="https://github.com/wdiasvargas/baria2/releases">releases →</a>
+      <a class="chip" href="https://github.com/wdiasvargas/baria2/issues/2">backlog →</a>
+    </div>
+  </header>
+
+  <section class="band">
+    <h2><span class="num">01</span>what it does</h2>
+    <p class="lede">A block-aware engine sits under every transfer. For HTTP it plans ranges from the
+      <code>Content-Length</code> and <code>Accept-Ranges</code> it discovered in a pre-flight HEAD,
+      runs them across as many connections as you allow, writes each block at its own offset into a
+      pre-allocated file, and keeps a control file so a rerun fetches only the gaps. The same
+      bookkeeping carries over to BitTorrent pieces and to uploads, which is where the name comes from.</p>
+    <div class="grid" style="margin-top:2.4rem">
+      <div class="card"><h3>Blocks, not prayers</h3><p>Range requests with resume from a control file that records finished offsets. Checksums (<code>sha-1</code>, <code>sha-256</code>, <code>md5</code>) run in 1 MiB chunks and remove a file that fails, like aria2c does.</p></div>
+      <div class="card"><h3>Two networks</h3><p>HTTP/1.1 over TLS 1.3 with its own parser, and BitTorrent v1 — <code>.torrent</code>, magnet, DHT, seeding, and the 139 usable trackers of the community list, HTTP and <code>udp://</code> alike.</p></div>
+      <div class="card"><h3>A DHT that gives back</h3><p>It looks torrents up, announces itself while seeding, persists its node table between runs, and answers <code>ping</code>, <code>find_node</code>, <code>get_peers</code> and <code>announce_peer</code> on its own port.</p></div>
+      <div class="card"><h3>Anonymity as a transport</h3><p><code>--socks</code> tunnels HTTP(S) through SOCKS5 and sends hostnames as <code>ATYP=domain</code>, so DNS resolves at the proxy. That is what makes <code>.onion</code> work; a dead proxy is a hard error, never a silent direct connection.</p></div>
+      <div class="card"><h3>Uploads that resume</h3><p>The file is cut into chunks and POSTed as multipart. A refused chunk stops with exit 3, a 5xx retries, and a rerun sends only what is missing. If the server reports <code>X-File-SHA256</code>, that digest is compared against the local file.</p></div>
+      <div class="card"><h3>Bandwidth you can shape</h3><p>Global and per-download caps for download and upload, overridable per entry in a batch file, enforced by token buckets shared across all connections instead of per socket.</p></div>
+    </div>
+  </section>
+
+  <section class="band">
+    <h2><span class="num">02</span>measured, not claimed</h2>
+    <p class="lede">Every number below comes from the harness in this repository, which runs the tools
+      in interleaved rounds, discards a warm-up, reports medians with 95% bootstrap intervals, and
+      hashes each download. A difference is only printed when the intervals do not overlap.</p>
+
+    <h3 style="margin:2.6rem 0 .6rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted-2);font-size:calc(var(--fs)*.84)">download, loopback, 4 connections, 3 runs each</h3>
+    <table>
+      <thead><tr><th>payload</th><th class="num">baria2</th><th class="num">aria2c</th><th>verdict</th></tr></thead>
+      <tbody>
+        <tr><td>1 MiB</td><td class="num">0.027 s</td><td class="num win">0.021 s</td><td>aria2c 1.27× faster</td></tr>
+        <tr><td>8 MiB</td><td class="num">0.028 s</td><td class="num win">0.024 s</td><td>aria2c 1.14× faster</td></tr>
+        <tr><td>32 MiB</td><td class="num win">0.042 s</td><td class="num">0.136 s</td><td>baria2 3.23× faster</td></tr>
+        <tr><td>128 MiB</td><td class="num win">0.102 s</td><td class="num">0.318 s</td><td>baria2 3.11× faster</td></tr>
+      </tbody>
+    </table>
+    <p class="note" style="margin-top:1rem">On a zero-latency link, splitting into ranges is pure
+      overhead — which is why the small payloads lose. The parallel advantage is a latency property, and
+      it shows where it should: over the wire, 141 MB from kernel.org took <span class="win">14.8 s</span>
+      against aria2c's 16.3 s and curl's 24.4 s. The uncomfortable half of the same picture, from the
+      256 MiB cell that compared all three at 4 connections: plain <code>curl</code> did it in
+      <span class="win">0.151 s</span>, ahead of both downloaders (baria2 0.254 s, aria2c 0.612 s),
+      because one cached sequential stream has nothing to hide and no bookkeeping to pay for.</p>
+
+    <h3 style="margin:2.6rem 0 .6rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted-2);font-size:calc(var(--fs)*.84)">upload, 32 MiB, loopback</h3>
+    <table>
+      <thead><tr><th>config</th><th class="num">median</th><th class="num">throughput</th></tr></thead>
+      <tbody>
+        <tr><td>baria2, 4 MiB chunks, concurrency 1</td><td class="num">0.059 s</td><td class="num">543 MiB/s</td></tr>
+        <tr><td>baria2, 4 MiB chunks, concurrency 4</td><td class="num">0.041 s</td><td class="num">774 MiB/s</td></tr>
+        <tr><td>curl, one multipart POST</td><td class="num win">0.035 s</td><td class="num win">905 MiB/s</td></tr>
+      </tbody>
+    </table>
+    <p class="note" style="margin-top:1rem">aria2c is absent here for a reason worth stating plainly: it cannot
+      upload over HTTP at all. <code>--upload-file</code> is an unrecognised flag and everything it calls
+      upload is BitTorrent seeding. The 1.1–1.6× gap against curl is the price of per-chunk connections and
+      buffering — the cost of resume, of retrying one chunk, and of not re-sending a rejected one.
+      <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">B-01</a> is the fix.</p>
+
+    <dl class="kv" style="margin-top:2.6rem">
+      <dt>tests</dt><dd>119 black-box cases that assert on bytes and exit codes, run on every push</dd>
+      <dt>comparisons</dt><dd><code>make bench</code> · <code>make bench-upload</code> — parametrized, replicated, integrity-checked</dd>
+      <dt>tor</dt><dd>a 512 KiB file fetched from a hidden service, byte-identical to <code>curl --socks5-hostname</code></dd>
+      <dt>dht</dt><dd>103 peers for a popular torrent in one lookup; node table persisted across runs</dd>
+      <dt>size</dt><dd>26 modules, ~7 900 lines of Blood, no C dependencies, no toolchain shims</dd>
+    </dl>
+  </section>
+
+  <section class="band">
+    <h2><span class="num">03</span>using it</h2>
+    <pre class="block">$ baria2 -x 8 -s 8 -d /tmp/dl https://mirror/linux.tar.xz        # 8 connections, 8 segments
+$ baria2 -c -d /tmp/dl https://mirror/linux.tar.xz               # resume where it stopped
+$ baria2 --checksum=sha-256=9f2c… https://mirror/image.iso       # fail the run on a bad hash
+$ baria2 --max-overall-download-limit=5M -j 4 -i list.txt        # keep the link usable
+$ baria2 --socks=127.0.0.1:9050 http://example.onion/            # through Tor
+$ baria2 magnet:?xt=urn:btih:…                                    # DHT, no tracker needed
+$ baria2 --seed-time 30 /path/thing.torrent                      # download, verify, seed
+$ baria2 --upload=https://ingest/api --file=big.tar.zst --chunk-size=8M</pre>
+    <p class="note">Exit codes follow aria2: <code>0</code> ok, <code>2</code> bad flags,
+      <code>3</code> bad URL or 404, <code>6</code> network or DNS or TLS, <code>7</code> incomplete,
+      <code>9</code> disk, <code>18</code> size mismatch, <code>32</code> checksum mismatch.
+      Nothing is reported as success that did not verify.</p>
+  </section>
+
+  <section class="band">
+    <h2><span class="num">04</span>the honest limits</h2>
+    <div class="grid">
+      <div class="card"><h3>What it is not</h3><p>No RPC interface, no JSON-RPC client, no Metalink, no WebSocket trackers, no <code>ut_pex</code>, no endgame, no rarest-first picking, no MSE/PE encryption. BitTorrent is v1 only.</p></div>
+      <div class="card"><h3>Where it leaks</h3><p><code>--socks</code> carries TCP only. DHT and <code>udp://</code> trackers still use the direct network, and BitTorrent peers are dialled directly. The binary warns; <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">B-15</a> and <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">B-16</a> are the fixes.</p></div>
+      <div class="card"><h3>Where it is slow</h3><p>No connection reuse: every range request and every upload chunk opens its own connection, which is visible against curl on loopback (<a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">B-01</a>, <a href="backlog.md">B-02</a>).</p></div>
+      <div class="card"><h3>What is unproven</h3><p>The TLS library is not audited, DHT lookup is bounded breadth-first rather than iterative Kademlia, and the upload contract is our own rather than S3's.</p></div>
+    </div>
+    <p class="note" style="margin-top:2rem">Twenty-one open items with their evidence live in
+      <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">docs/backlog.md</a>. Bugs that were found and fixed stay there too, so the
+      symptom is not forgotten with the ticket.</p>
+  </section>
+
+  <footer>
+    <span>MIT · built in <a href="https://blood-lang.org/">Blood</a> · blocks all the way down</span>
+    <span><a href="https://github.com/wdiasvargas/baria2">github.com/wdiasvargas/baria2</a></span>
+  </footer>
+</div>
+
+<script>
+// Live star count: it is a small number right now, and honesty beats a fake one.
+fetch('https://api.github.com/repos/wdiasvargas/baria2')
+  .then(r => r.ok ? r.json() : Promise.reject(r.status))
+  .then(d => { document.querySelector('.chip .count').textContent = d.stargazers_count; })
+  .catch(() => { document.querySelector('.chip .count').remove(); });
+
+// Tabs: one install bar, three commands.
+const tabs = [...document.querySelectorAll('.tabs button')];
+const panels = { src: document.getElementById('cmd-src'), use: document.getElementById('cmd-use'), up: document.getElementById('cmd-up') };
+tabs.forEach(btn => btn.addEventListener('click', () => {
+  tabs.forEach(b => b.setAttribute('aria-selected', String(b === btn)));
+  Object.entries(panels).forEach(([k, el]) => { el.hidden = k !== btn.dataset.panel; });
+}));
+// Copy the visible command.
+document.querySelector('[data-copy]').addEventListener('click', async (ev) => {
+  const visible = Object.values(panels).find(el => !el.hidden);
+  try { await navigator.clipboard.writeText(visible.textContent); ev.target.textContent = 'copied'; }
+  catch { ev.target.textContent = 'select it'; }
+  setTimeout(() => { ev.target.textContent = 'copy'; }, 1400);
+});
+</script>
+</body>
+</html>

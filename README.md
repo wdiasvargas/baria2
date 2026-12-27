@@ -1,11 +1,17 @@
-# baria2
+# BARIA
+
+**B**lock-**A**ware **R**esumable **I**nternet **A**ccelerator
 
 [![ci](https://github.com/wdiasvargas/baria2/actions/workflows/ci.yml/badge.svg)](https://github.com/wdiasvargas/baria2/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A small, fast `aria2c` work-alike for **HTTP/1.1 multi-connection downloads** and
-**BitTorrent** — `.torrent` files, magnet links, DHT and seeding — written in
-[Blood](https://github.com/anomalyco/blood), a pre-alpha systems language.
+**BitTorrent** — `.torrent` files, magnet links, DHT and seeding — plus **chunked uploads**,
+written in [Blood](https://github.com/anomalyco/blood), a pre-alpha systems language. The name is
+the design: files are cut into *blocks*, every transfer is *resumable*, and the *internet* half
+covers HTTP/1.1, TLS, BitTorrent, DHT, SOCKS5 and Tor.
+
+Project page: **<https://wdiasvargas.github.io/baria2/>** (source: [`docs/index.html`](docs/index.html)).
 
 ```
 $ baria2 -x 8 -s 8 -d /tmp/dl https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.12.4.tar.xz
