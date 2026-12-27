@@ -214,7 +214,7 @@ missing.
   endgame, no rarest-first picking, no encryption (MSE/PE).
 - The DHT is per-run and read-only: no node-table persistence, no `announce_peer`.
 - Choking is a fixed slot count (`--max-uploads`), not tit-for-tat.
-- No HTTP proxy support, no credential handling, no `--input-file` batch mode.
+- No HTTP proxy support and no credential handling; batch mode has no per-entry checksums yet.
 - Real-swarm behaviour depends on peers actually being reachable; a lookup can return dozens
   of peers that are all behind NAT.
 
