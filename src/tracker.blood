@@ -142,8 +142,20 @@ pub fn discover(trackers: Vec<str>, info_hash: [u8; 20], peer_id: [u8; 20], port
     while i < trackers.len() {
         let entry = trackers[i].clone()
         i += 1
-        // UDP / WebSocket / DNS trackers are not implemented; skipping them keeps the
-        // deadline for the ones we can actually talk to.
+        if baria2.udptracker.handles(entry.clone()) {
+            let udp = baria2.udptracker.announce(entry.clone(), info_hash, peer_id, port, left, 3000)
+            match udp {
+                .Ok(list) => {
+                    if list.len() > 0 { return .Ok(list) }
+                }
+                .Err(e) => {
+                    last = bad("${entry}: ${e.why}")
+                }
+            }
+            continue
+        }
+        // WebSocket and DNS trackers are not implemented; skipping them keeps the deadline
+        // for the ones we can actually talk to.
         if !entry.starts_with("http://") && !entry.starts_with("https://") { continue }
         let attempt = announce(entry.clone(), info_hash, peer_id, port, left, policy.clone())
         match attempt {

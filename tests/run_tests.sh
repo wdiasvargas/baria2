@@ -343,6 +343,33 @@ $BIN -q -d "$TOR/out3" "$TOR/bad.torrent" >/dev/null 2>&1
 expect_code "corrupted piece is rejected (incomplete)" 7 $?
 stop_seed
 
+say "== udp tracker (BEP 15) =="
+start_seed "$TOR/udp.bin" "$TOR/udp.torrent" --size 262144 --piece 32768 --tracker-port 49380 --peer-port 49381 --udp-tracker-port 49382 --announce-udp
+UDP_SRC=$(shasum -a 256 "$TOR/udp.bin" | cut -d' ' -f1)
+
+$BIN -q -d "$TOR/udpout" "$TOR/udp.torrent"
+expect_code "torrent announced to a udp:// tracker" 0 $?
+if [ "$(shasum -a 256 "$TOR/udpout/udp.bin" 2>/dev/null | cut -d' ' -f1)" = "$UDP_SRC" ]; then
+  ok "udp-tracker download matches the seeder"
+else
+  bad "udp-tracker download differs"
+fi
+
+UDP_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)
+$BIN -q -d "$TOR/udpmag" "magnet:?xt=urn:btih:${UDP_HASH}&dn=udp.bin&tr=udp://127.0.0.1:49382"
+expect_code "magnet through a udp:// tracker" 0 $?
+if [ "$(shasum -a 256 "$TOR/udpmag/udp.bin" 2>/dev/null | cut -d' ' -f1)" = "$UDP_SRC" ]; then
+  ok "udp-tracker magnet resolves and downloads"
+else
+  bad "udp-tracker magnet differs"
+fi
+
+# a tracker entry that cannot be parsed must not abort the list
+printf 'udp://%s/file.bin\n  dir=%s\n  out=x.bin\n' "127.0.0.1:$PORT" "$TOR/badu" > "$TOR/badudp.txt"
+$BIN -q -i "$TOR/badudp.txt" >/dev/null 2>&1
+expect_code "plain http URL under udp:// is rejected cleanly" 3 $?
+stop_seed
+
 say "== magnet + DHT =="
 # The seeder also speaks ut_metadata (BEP 9/10) and answers DHT get_peers (BEP 5),
 # so both discovery paths can be exercised without touching the internet.

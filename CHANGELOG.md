@@ -3,6 +3,21 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [0.11.0] - 2026-12-27
+
+### Added
+- **UDP trackers (BEP 15)**: the 16-byte connect handshake, the 98-byte announce, and compact
+  peer replies. `tracker.discover` now dispatches by scheme, so a `udp://` entry in a torrent or
+  in a magnet works exactly like an HTTP one.
+- The community tracker list keeps `udp://` entries now: the merged set went from 55 to 139
+  usable trackers.
+- The test seeder speaks the protocol (connect/announce responder), and the suite covers a
+  torrent and a magnet that only have a `udp://` tracker.
+
+### Changed
+- `udp://` is a tracker scheme, not a download scheme: passing one as a URL still fails with
+  exit 3.
+
 ## [0.10.0] - 2026-12-27
 
 ### Added

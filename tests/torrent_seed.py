@@ -29,6 +29,8 @@ PEER_ID = b"-PY0001-012345678901"
 INFO_BYTES = b""
 INFO_HASH = b""
 DHT_ID = b"\x11" * 20
+PROTOCOL_ID = 0x41727101980
+CONNECTION_ID = 0x1122334455667788
 
 
 def bencode(v):
@@ -107,6 +109,26 @@ def dht_responder(sock):
             sock.sendto(body, addr)
         except OSError:
             pass
+
+
+def udp_tracker_responder(sock):
+    """BEP 15: answer connect with a connection id, then announce with the seeder's address."""
+    compact_peer = socket.inet_aton("127.0.0.1") + struct.pack(">H", ARGS.peer_port)
+    while True:
+        try:
+            data, addr = sock.recvfrom(2048)
+        except OSError:
+            return
+        if len(data) >= 16 and struct.unpack(">Q", data[0:8])[0] == PROTOCOL_ID:
+            action, tx = struct.unpack(">II", data[8:16])
+            if action == 0:
+                sock.sendto(struct.pack(">IIQ", 0, tx, CONNECTION_ID), addr)
+            continue
+        if len(data) >= 98:
+            conn, action, tx = struct.unpack(">QII", data[0:16])
+            if action == 1 and conn == CONNECTION_ID:
+                body = struct.pack(">IIIII", 1, tx, 60, 0, 1) + compact_peer
+                sock.sendto(body, addr)
 
 
 def make_torrent(name, data, piece_len, announce, multi=False):
@@ -238,6 +260,8 @@ def main():
     ap.add_argument("--multi", action="store_true", help="publish a 3-file torrent")
     ap.add_argument("--corrupt", type=int, default=-1, help="serve this piece index corrupted")
     ap.add_argument("--dht-port", type=int, default=0, help="answer DHT get_peers on this UDP port")
+    ap.add_argument("--udp-tracker-port", type=int, default=0, help="answer BEP 15 announces on this UDP port")
+    ap.add_argument("--announce-udp", action="store_true", help="publish a udp:// announce URL")
     ARGS = ap.parse_args()
     PIECE_LEN = ARGS.piece
 
@@ -250,7 +274,10 @@ def main():
     with open(ARGS.payload, "wb") as f:
         f.write(PAYLOAD)
 
-    announce = f"http://127.0.0.1:{ARGS.tracker_port}/announce"
+    if ARGS.announce_udp:
+        announce = f"udp://127.0.0.1:{ARGS.udp_tracker_port}"
+    else:
+        announce = f"http://127.0.0.1:{ARGS.tracker_port}/announce"
     blob, info_hash = make_torrent(os.path.basename(ARGS.payload), PAYLOAD, PIECE_LEN,
                                     announce, ARGS.multi)
     global INFO_BYTES, INFO_HASH
@@ -270,6 +297,12 @@ def main():
     psock.bind(("127.0.0.1", ARGS.peer_port))
     psock.listen(16)
     threading.Thread(target=peer_listener, args=(psock,), daemon=True).start()
+
+    if ARGS.udp_tracker_port:
+        usock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        usock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        usock.bind(("127.0.0.1", ARGS.udp_tracker_port))
+        threading.Thread(target=udp_tracker_responder, args=(usock,), daemon=True).start()
 
     if ARGS.dht_port:
         dsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

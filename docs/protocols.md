@@ -23,6 +23,10 @@ Redirects `301/302/303/307/308` are followed up to 10 hops; every hop re-validat
 and the file table is flattened into absolute offsets so a piece can be written across files.
 
 ### Trackers
+
+Two transports: `http(s)://` (query string in, bencoded body out) and `udp://` (BEP 15: a
+16-byte connect carrying `0x41727101980`, a connection id that lasts two minutes, then a
+98-byte announce whose reply lists peers from byte 20 onward).
 `GET <announce>?info_hash=…&peer_id=…&port=…&uploaded=0&downloaded=0&left=…&compact=1`
 Answer parsed as bencode; `5:failure reason` is surfaced as an error, `peers` is read as
 compact 6-byte records. `announce-list` tiers are tried in order. `udp://`, `wss://` and
@@ -62,7 +66,7 @@ the `t` transaction id, because `DatagramInfo` does not expose the sender addres
 | Feature | Why |
 |---|---|
 | BitTorrent v2 / hybrid torrents | v1 covers the fixtures and the public swarms used for testing |
-| UDP / WebSocket trackers | needs BEP 15 or a WebSocket client; HTTP(S) covers the same job |
+| WebSocket trackers | needs a WebSocket client; HTTP(S) and UDP cover the same job |
 | DHT persistence, `announce_peer` | the node is read-only and per-run by design |
 | PEX, endgame, rarest-first | quality-of-service features; the piece picker is intentionally simple |
 | TLS 1.2 | the stdlib TLS implementation is TLS 1.3 only |

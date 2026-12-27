@@ -21,7 +21,7 @@ pub fn parse(text: str) -> Vec<str> {
         while j < parts.len() {
             let url = parts[j].clone().trim()
             j += 1
-            if url.starts_with("http://") || url.starts_with("https://") {
+            if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("udp://") {
                 if !out.contains(url.clone()) { out.push(url) }
             }
         }

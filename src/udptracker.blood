@@ -1,0 +1,236 @@
+namespace baria2.udptracker
+
+/// BEP 15: trackers over UDP. The handshake is a magic constant, then a connection id that
+/// is only valid for a couple of minutes, then the announce itself.
+const PROTOCOL_ID: u64 = 0x41727101980
+const ACTION_CONNECT: u32 = 0
+const ACTION_ANNOUNCE: u32 = 1
+const ACTION_ERROR: u32 = 3
+
+pub struct UdpError {
+    pub why: str,
+}
+
+fn bad(why: str) -> UdpError {
+    UdpError { why: why.clone() }
+}
+
+struct Target {
+    host: str,
+    port: u16,
+}
+
+/// `udp://host:port/announce` — the scheme is not something `url.parse` accepts, so it is
+/// split here.
+fn parse(text: str) -> Result<Target, UdpError> {
+    if !text.starts_with("udp://") { return .Err(bad("not a udp tracker: ${text}")) }
+    let rest = text[6..].clone()
+    let slash_found: Result<u64, ()> = try { .Ok(rest.find("/")?) } catch { _ => .Err(()) }
+    let slash = match slash_found {
+        .Ok(i) => i,
+        .Err(_) => rest.len(),
+    }
+    let authority = rest[0..slash].clone()
+    if authority.len() == 0 { return .Err(bad("udp tracker has no host: ${text}")) }
+    let colon_found: Result<u64, ()> = try { .Ok(authority.find(":")?) } catch { _ => .Err(()) }
+    let colon = match colon_found {
+        .Ok(i) => i,
+        .Err(_) => return .Err(bad("udp tracker has no port: ${text}")),
+    }
+    let host = authority[0..colon].clone()
+    let port_text = authority[colon + 1..].clone()
+    let port: Result<u16, ()> = try { .Ok(std.num.parse_u64(port_text)?.to_u16()) } catch { _ => .Err(()) }
+    let p = match port {
+        .Ok(v) if v > 0 => v,
+        .Ok(_) => return .Err(bad("udp tracker port is zero: ${text}")),
+        .Err(_) => return .Err(bad("udp tracker port is not a number: ${text}")),
+    }
+    .Ok(Target { host, port: p })
+}
+
+fn open() -> Result<std.os.Fd, UdpError> needs { std.sys.Net } {
+    let made: Result<std.os.Fd, ()> = try { .Ok(std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?) } catch {
+        _ => .Err(()),
+    }
+    let fd = match made {
+        .Ok(f) => f,
+        .Err(_) => return .Err(bad("cannot open a UDP socket")),
+    }
+    let bound: Result<(), ()> = try { .Ok(std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(0))?) } catch { _ => .Err(()) }
+    match bound {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(bad("cannot bind the UDP socket"))
+        }
+    }
+    let _: Result<(), ()> = try { .Ok(std.sys.Net.set_nonblocking(fd, true)?) } catch { _ => .Err(()) }
+    .Ok(fd)
+}
+
+fn resolve(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let literal: Result<std.sys.SocketAddr, ()> = try { .Ok(std.sys.SocketAddr.parse_ip(host, port)?) } catch { _ => .Err(()) }
+    match literal {
+        .Ok(a) => return .Some(a),
+        .Err(_) => {}
+    }
+    let hosts: Result<Vec<str>, ()> = try { .Ok(std.sys.Dns.resolve(host)?) } catch { _ => .Err(()) }
+    let list = match hosts {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    let addrs: Result<Vec<std.sys.SocketAddr>, ()> = try { .Ok(std.sys.SocketAddr.from_dns(list, port)?) } catch { _ => .Err(()) }
+    let found = match addrs {
+        .Ok(a) => a,
+        .Err(_) => return .None,
+    }
+    let i: u64 = 0
+    while i < found.len() {
+        if std.sys.SocketAddr.is_v4(found[i]) { return .Some(found[i]) }
+        i += 1
+    }
+    .None
+}
+
+fn be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u64() * 16777216 + b[at + 1].to_u64() * 65536 + b[at + 2].to_u64() * 256 + b[at + 3].to_u64()).to_u32()
+}
+
+fn be64(b: [u8], at: u64) -> u64 {
+    let hi = b[at].to_u64() * 16777216 + b[at + 1].to_u64() * 65536 + b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+    let lo = b[at + 4].to_u64() * 16777216 + b[at + 5].to_u64() * 65536 + b[at + 6].to_u64() * 256 + b[at + 7].to_u64()
+    hi * 4294967296 + lo
+}
+
+fn put32(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((v / 16777216 % 256).to_u8())
+    out.push_byte((v / 65536 % 256).to_u8())
+    out.push_byte((v / 256 % 256).to_u8())
+    out.push_byte((v % 256).to_u8())
+}
+
+fn put64(mut out: std.bytes.Bytes, v: u64) {
+    put32(mut out, v / 4294967296)
+    put32(mut out, v % 4294967296)
+}
+
+/// Sends one datagram and waits for a reply whose action and transaction id match.
+fn exchange(fd: std.os.Fd, to: std.sys.SocketAddr, payload: Vec<u8>, want_action: u32, tx: u32, wait_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let sent: Result<u64, ()> = try { .Ok(std.sys.Net.send_to(fd, to, payload.view_of())?) } catch { _ => .Err(()) }
+    match sent {
+        .Ok(_) => {}
+        .Err(_) => return .None,
+    }
+    let deadline = std.sys.Clock.now() + wait_ms * 1000000
+    while std.sys.Clock.now() < deadline {
+        let buf = std.bytes.Bytes.with_capacity(2048)
+        let step: Result<(), ()> = try {
+            std.sys.Net.recv_from(fd, mut buf, 2048)?
+            .Ok(())
+        } catch { _ => .Err(()) }
+        match step {
+            .Ok(_) => {
+                let view = buf.view_of()
+                if view.len() < 8 { continue }
+                if be32(view, 0) != want_action { continue }
+                if be32(view, 4) != tx { continue }
+                return .Some(buf.into_vec())
+            }
+            .Err(_) => {
+                let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(20))?) } catch { _ => .Err(()) }
+            }
+        }
+    }
+    .None
+}
+
+fn random_u32() -> u32 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) ?? { Vec.filled(4, 0u8) }
+    if bytes.len() < 4 { return 1u32 }
+    (bytes[0].to_u64() * 16777216 + bytes[1].to_u64() * 65536 + bytes[2].to_u64() * 256 + bytes[3].to_u64()).to_u32()
+}
+
+/// Announces and returns the compact peer list, BEP 15 style.
+pub fn announce(url: str, info_hash: [u8; 20], peer_id: [u8; 20], port: u16, left: u64, wait_ms: u64) -> Result<Vec<baria2.tracker.Peer>, UdpError> needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let target = match parse(url) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let address = match resolve(target.host.clone(), target.port) {
+        .Some(a) => a,
+        .None => return .Err(bad("cannot resolve ${target.host}")),
+    }
+    let fd = match open() {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+
+    // 1. connect
+    let tx = random_u32()
+    let hello = std.bytes.Bytes.with_capacity(16)
+    put64(mut hello, PROTOCOL_ID)
+    put32(mut hello, ACTION_CONNECT.to_u64())
+    put32(mut hello, tx.to_u64())
+    let reply = exchange(fd, address, hello.into_vec(), ACTION_CONNECT, tx, wait_ms)
+    let connect = match reply {
+        .Some(r) => r,
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(bad("no connect reply from ${target.host}:${target.port}"))
+        }
+    }
+    if connect.len() < 16 {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(bad("short connect reply from ${target.host}"))
+    }
+    let connection_id = be64(connect.view_of(), 8)
+
+    // 2. announce
+    let tx2 = random_u32()
+    let key = random_u32()
+    let packet = std.bytes.Bytes.with_capacity(98)
+    put64(mut packet, connection_id)
+    put32(mut packet, ACTION_ANNOUNCE.to_u64())
+    put32(mut packet, tx2.to_u64())
+    packet.push_bytes(info_hash)
+    packet.push_bytes(peer_id)
+    put64(mut packet, 0)
+    put64(mut packet, left)
+    put64(mut packet, 0)
+    put32(mut packet, 2) // event: started
+    put32(mut packet, 0) // ip: let the tracker use the source address
+    put32(mut packet, key.to_u64())
+    put32(mut packet, 18446744073709551615) // num_want: -1 as a 32-bit value
+    packet.push_byte((port / 256).to_u8())
+    packet.push_byte((port % 256).to_u8())
+
+    let answer = exchange(fd, address, packet.into_vec(), ACTION_ANNOUNCE, tx2, wait_ms)
+    let body = match answer {
+        .Some(r) => r,
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(bad("no announce reply from ${target.host}:${target.port}"))
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+
+    let view = body.view_of()
+    if view.len() < 20 { return .Err(bad("short announce reply from ${target.host}")) }
+    let peers: Vec<baria2.tracker.Peer> = Vec.new()
+    let i: u64 = 0
+    while 20 + i * 6 + 6 <= view.len() {
+        let at = 20 + i * 6
+        let host = "${view[at]}.${view[at + 1]}.${view[at + 2]}.${view[at + 3]}"
+        let p = view[at + 4].to_u64() * 256 + view[at + 5].to_u64()
+        if p > 0 && view[at] != 0 {
+            peers.push(baria2.tracker.Peer { host, port: p.to_u16() })
+        }
+        i += 1
+    }
+    .Ok(peers)
+}
+
+/// True when the URL is an `udp://` tracker this module can talk to.
+pub fn handles(url: str) -> bool {
+    url.starts_with("udp://")
+}

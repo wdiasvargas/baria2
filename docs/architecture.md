@@ -33,12 +33,13 @@ torrent path can reuse the same transport, progress and exit-code rules.
 | `worker.blood` | One HTTP segment/stream downloader, `pwrite` at the right offset |
 | `progress.blood` | Shared counters, throttled single-line progress renderer |
 | `batch.blood` | Input-file dialect: entries, mirrors, per-entry options |
+| `udptracker.blood` | BEP 15: connect handshake, announce, peer decoding |
 | `checksum.blood` | `--checksum` spec parsing and chunked digest verification |
 | `limit.blood` | Token buckets for the four aria2 rate-limit flags |
 | `download.blood` | Queue with `-j` concurrency over entries, checkpointing, rename and cleanup |
 | `bencode.blood` | Bencode decoder that keeps byte spans, plus a minimal encoder |
 | `torrent.blood` | Metainfo: info hash, piece hashes, file layout with absolute offsets |
-| `tracker.blood` | HTTP(S) announce, compact peer lists, tracker tiers |
+| `tracker.blood` | Tracker dispatch (HTTP/S and UDP), compact peer lists, tiers |
 | `peer.blood` | Peer wire protocol: handshake, framing, request/piece, bitfield |
 | `torrent_engine.blood` | Piece claiming, SHA-1 verification, writes across files, orchestration |
 | `magnet.blood` | `magnet:` URI parsing (hex and base32) |

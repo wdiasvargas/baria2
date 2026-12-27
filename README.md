@@ -22,7 +22,7 @@ for by hand.
 - ~5.1k lines of Blood across 19 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
-- 85 black-box tests that assert on bytes and exit codes, against local servers.
+- 90 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -52,12 +52,13 @@ for by hand.
 | 8 | 0.8.0 | Checksums: `--checksum=type=hex` (sha-1, sha-256, md5), per entry too |
 | 9 | 0.9.0 | Rate limits: overall and per-download, download and upload |
 | 10 | 0.10.0 | Per-entry overrides in batch mode, bandwidth limits included |
+| 11 | 0.11.0 | UDP trackers (BEP 15), unlocking the 84 `udp://` entries of the community list |
 
 Working on macOS (arm64) with Blood `0.0.25`. The suite is green:
 
 ```
 $ make test
-passed: 85   failed: 0
+passed: 90   failed: 0
 ```
 
 ## Build
@@ -225,7 +226,7 @@ checksums — no mocks, no assertions on log text.
 | Magnet with an invalid hash | rejected, exit 3 |
 | Seeding to a second peer | 16/16 pieces served, SHA-256 identical to the source |
 | Seeding a torrent already on disk | verified from disk and served, no re-download |
-| Community tracker list | 140 entries parsed, 55 usable HTTP(S) trackers merged, 37 peers on a live torrent |
+| Community tracker list | 140 entries parsed, 139 usable (HTTP + UDP) trackers merged, 37 peers on a live torrent |
 | DHT against the live network | 103 peers for a popular hash in one lookup |
 
 `make bench` and the TLS fixtures skip gracefully when `aria2c` or a TLS 1.3-capable Python is
@@ -237,7 +238,7 @@ missing.
   and protocol code is careful, the crypto underneath is not something to trust with secrets.
 - TLS 1.3 only (no 1.2 fallback), no session resumption, so each segment connection pays a
   handshake; RSA trust anchors only.
-- BitTorrent is v1 only: no v2/hybrid torrents, no UDP or WebSocket trackers, no PEX, no
+- BitTorrent is v1 only: no v2/hybrid torrents, no WebSocket trackers, no `ut_pex`, no
   endgame, no rarest-first picking, no encryption (MSE/PE).
 - The DHT is per-run and read-only: no node-table persistence, no `announce_peer`.
 - Choking is a fixed slot count (`--max-uploads`), not tit-for-tat.
@@ -249,7 +250,7 @@ missing.
 
 ## Roadmap
 
-- UDP trackers (BEP 15) and `announce_peer`, so the DHT node can contribute.
+- `announce_peer` and a persisted DHT node table, so the node can contribute back.
 - Rarest-first piece picking and an endgame mode.
 - Rate limits (`--max-overall-download-limit`) and a JSON-RPC surface.
 - Windows/ARM Linux CI once the toolchain supports those targets reliably.
