@@ -1,0 +1,480 @@
+namespace baria2.dhtserver
+
+// A DHT node that answers queries: ping, find_node, get_peers and announce_peer.
+// Peers live in memory only: other nodes re-announce, so persisting them buys nothing.
+
+const MAX_NODES: u64 = 200
+const MAX_ANNOUNCES: u64 = 512
+const ANNOUNCE_TTL_NS: u64 = 1800000000000
+
+pub struct Node {
+    pub id: [u8; 20],
+    pub host: str,
+    pub port: u16,
+    pub seen: u64,
+}
+
+pub struct Announce {
+    pub info_hash: [u8; 20],
+    pub host: str,
+    pub port: u16,
+    pub at: u64,
+}
+
+pub struct Store {
+    pub id: [u8; 20],
+    pub secret: Vec<u8>,
+    pub nodes: Vec<Node>,
+    pub announces: Vec<Announce>,
+}
+
+pub fn fresh(id: [u8; 20], move secret: Vec<u8>) -> Store {
+    Store { id, secret, nodes: Vec.new(), announces: Vec.new() }
+}
+
+pub fn make_state(id: [u8; 20], move secret: Vec<u8>) -> std.sync.Shared<std.sync.Mutex<Store>> {
+    std.sync.Shared.new_mutex(fresh(id, move secret))
+}
+
+/// One query loop for the lifetime of the process.
+pub fn serve(port: u16, state: std.sync.Shared<std.sync.Mutex<Store>>, stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool) -> () needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let made: Result<std.os.Fd, ()> = try { .Ok(std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?) } catch { _ => .Err(()) }
+    let fd = match made {
+        .Ok(f) => f,
+        .Err(_) => {
+            if !quiet { std.sys.Stdio.eprintln("baria2: cannot open a DHT socket for udp/${port}") }
+            return ()
+        }
+    }
+    let setup: Result<(), ()> = try {
+        std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(port))?
+        .Ok(())
+    } catch { _ => .Err(()) }
+    match setup {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            if !quiet { std.sys.Stdio.eprintln("baria2: cannot answer DHT queries on udp/${port}") }
+            return ()
+        }
+    }
+    if !quiet {
+        std.sys.Stdio.eprintln("baria2: answering DHT queries on udp/${port}")
+    }
+
+    let running = true
+    while running {
+        let halted = std.sync.Shared.with_mutex(stop, { s => s })
+        if halted { running = false; continue }
+        // Same pattern as the client: an empty Bytes gets filled by recv_from, and view_of()
+        // is what carries the datagram afterwards.
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        let step: Result<std.sys.DatagramInfo, ()> = try { .Ok(std.sys.Net.recv_from(fd, mut buf, 4096)?) } catch { _ => .Err(()) }
+        match step {
+            .Ok(info) => {
+                if buf.len() > 0 {
+                    let raw = bytes_to_vec(buf.view_of())
+                    answer(fd, info.addr, raw, state)
+                }
+            }
+            .Err(_) => {
+                let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(20))?) } catch { _ => .Err(()) }
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn take_bytes(b: std.bytes.Bytes, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let view = b.view_of()
+    let i: u64 = 0
+    while i < len && i < view.len() {
+        out.push(view[i])
+        i += 1
+    }
+    out
+}
+
+fn bytes_to_vec(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        out.push(b[i])
+        i += 1
+    }
+    out
+}
+
+fn twenty(b: [u8]) -> [u8; 20] {
+    let out = [0u8; 20]
+    let i: u64 = 0
+    while i < 20 && i < b.len() {
+        out[i] = b[i]
+        i += 1
+    }
+    out
+}
+
+fn id_of(state: std.sync.Shared<std.sync.Mutex<Store>>) -> [u8; 20] {
+    std.sync.Shared.with_mutex(state, { s => s.id })
+}
+
+/// Everything after the `r` dict: `1:t<len>:<tx>1:y1:r` plus the closing `e`.
+fn put_tail(mut body: std.bytes.Bytes, tx: Vec<u8>) {
+    body.push_str("1:t")
+    body.push_u64(tx.len())
+    body.push_byte(58)
+    body.push_bytes(tx.view_of())
+    body.push_str("1:y1:r")
+    body.push_byte(101)
+}
+
+fn answer(fd: std.os.Fd, from: std.sys.SocketAddr, raw: Vec<u8>, state: std.sync.Shared<std.sync.Mutex<Store>>) -> () needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let parsed = baria2.bencode.parse(raw.clone())
+    let doc = match parsed {
+        .Ok(d) => d,
+        .Err(_) => {
+            return ()
+        }
+    }
+    let root = doc.root.clone()
+    let y = match baria2.bencode.dict_get_str(doc, root, "y") {
+        .Some(span) => baria2.bencode.text_of(doc, span) ?? "",
+        .None => return (),
+    }
+    if y != "q" { return () }
+    let q = match baria2.bencode.dict_get_str(doc, root, "q") {
+        .Some(span) => baria2.bencode.text_of(doc, span) ?? "",
+        .None => return (),
+    }
+    let args = match baria2.bencode.dict_get(doc, root, "a") {
+        .Some(value) => value,
+        .None => return (),
+    }
+    let tx = match baria2.bencode.dict_get_str(doc, root, "t") {
+        .Some(span) => bytes_to_vec(baria2.bencode.bytes_of(doc, span)),
+        .None => Vec.new(),
+    }
+
+    if q == "ping" {
+        let body = std.bytes.Bytes.with_capacity(64)
+        body.push_str("d1:rd2:id20:")
+        body.push_bytes(id_of(state))
+        body.push_byte(101)
+        put_tail(mut body, tx)
+        let sent: Result<(), ()> = try {
+            let _wrote = std.sys.Net.send_to(fd, from, body.view_of())?
+            .Ok(())
+        } catch { _ => .Err(()) }
+        let _ = sent
+        return ()
+    }
+    if q == "find_node" {
+        let target = match baria2.bencode.dict_get_str(doc, args, "target") {
+            .Some(span) => twenty(baria2.bencode.bytes_of(doc, span)),
+            .None => return (),
+        }
+        let compact = closest_compact(state, target, 8)
+        let body = std.bytes.Bytes.with_capacity(64 + compact.len())
+        body.push_str("d1:rd2:id20:")
+        body.push_bytes(id_of(state))
+        body.push_str("5:nodes")
+        body.push_u64(compact.len())
+        body.push_byte(58)
+        body.push_bytes(compact.view_of())
+        body.push_byte(101)
+        put_tail(mut body, tx)
+        let sent: Result<(), ()> = try {
+            let _wrote = std.sys.Net.send_to(fd, from, body.view_of())?
+            .Ok(())
+        } catch { _ => .Err(()) }
+        let _ = sent
+        return ()
+    }
+    if q == "get_peers" {
+        let info_hash = match baria2.bencode.dict_get_str(doc, args, "info_hash") {
+            .Some(span) => twenty(baria2.bencode.bytes_of(doc, span)),
+            .None => return (),
+        }
+        let token = token_for(state, from)
+        let peers = find_peers(state, info_hash)
+        let body = std.bytes.Bytes.with_capacity(256)
+        body.push_str("d1:rd2:id20:")
+        body.push_bytes(id_of(state))
+        if peers.len() > 0 {
+            body.push_str("5:token4:")
+            body.push_bytes(token.view_of())
+            body.push_str("6:valuesl")
+            let i: u64 = 0
+            while i < peers.len() {
+                body.push_str("6:")
+                body.push_bytes(peers[i].view_of())
+                i += 1
+            }
+            body.push_byte(101)
+        } else {
+            let compact = closest_compact(state, info_hash, 8)
+            body.push_str("5:nodes")
+            body.push_u64(compact.len())
+            body.push_byte(58)
+            body.push_bytes(compact.view_of())
+            body.push_str("5:token4:")
+            body.push_bytes(token.view_of())
+        }
+        body.push_byte(101)
+        put_tail(mut body, tx)
+        let sent: Result<(), ()> = try {
+            let _wrote = std.sys.Net.send_to(fd, from, body.view_of())?
+            .Ok(())
+        } catch { _ => .Err(()) }
+        let _ = sent
+        return ()
+    }
+    if q == "announce_peer" {
+        announce(fd, from, doc, args, tx, state)
+        return ()
+    }
+    // Anything else gets a generic error, as BEP 5 asks of unknown queries.
+    error_frame(fd, from, tx, "unknown method")
+}
+
+/// An error reply: `d1:eli201e<message>e1:t<len>:<tx>1:y1:ee`.
+fn error_frame(fd: std.os.Fd, from: std.sys.SocketAddr, tx: Vec<u8>, why: str) -> () needs { std.sys.Net } {
+    let body = std.bytes.Bytes.with_capacity(64)
+    body.push_str("d1:eli201e")
+    body.push_u64(why.len())
+    body.push_byte(58)
+    body.push_str(why)
+    body.push_byte(101)
+    body.push_str("1:t")
+    body.push_u64(tx.len())
+    body.push_byte(58)
+    body.push_bytes(tx.view_of())
+    body.push_str("1:y1:e")
+    body.push_byte(101)
+    let sent: Result<(), ()> = try {
+        let _wrote = std.sys.Net.send_to(fd, from, body.view_of())?
+        .Ok(())
+    } catch { _ => .Err(()) }
+    let _ = sent
+}
+
+fn ip_text(a: std.sys.SocketAddr) -> str {
+    let full = std.sys.SocketAddr.text(a)
+    let colon: Result<u64, ()> = try { .Ok(full.rfind(":")?) } catch { _ => .Err(()) }
+    match colon {
+        .Ok(i) => full[0..i].clone(),
+        .Err(_) => full,
+    }
+}
+
+/// Four bytes keyed to the caller's address: cheap, and useless to anyone else.
+fn token_for(state: std.sync.Shared<std.sync.Mutex<Store>>, from: std.sys.SocketAddr) -> Vec<u8> {
+    let ip = ip_text(from)
+    let material = std.bytes.Bytes.with_capacity(64)
+    let secret = std.sync.Shared.with_mutex(state, { s => s.secret.clone() })
+    material.push_bytes(secret.view_of())
+    material.push_str(ip)
+    let digest = std.crypto.sha1(material.view_of())
+    let out: Vec<u8> = Vec.with_capacity(4)
+    out.push(digest[0])
+    out.push(digest[1])
+    out.push(digest[2])
+    out.push(digest[3])
+    out
+}
+
+fn token_ok(state: std.sync.Shared<std.sync.Mutex<Store>>, from: std.sys.SocketAddr, given: Vec<u8>) -> bool {
+    if given.len() != 4 { return false }
+    let expected = token_for(state, from)
+    let same = true
+    let i: u64 = 0
+    while i < 4 {
+        if expected[i] != given[i] { same = false }
+        i += 1
+    }
+    same
+}
+
+fn announce(fd: std.os.Fd, from: std.sys.SocketAddr, doc: baria2.bencode.Doc, args: baria2.bencode.Value, tx: Vec<u8>, state: std.sync.Shared<std.sync.Mutex<Store>>) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+    let info_hash = match baria2.bencode.dict_get_str(doc, args, "info_hash") {
+        .Some(span) => twenty(baria2.bencode.bytes_of(doc, span)),
+        .None => return (),
+    }
+    let token = match baria2.bencode.dict_get_str(doc, args, "token") {
+        .Some(span) => bytes_to_vec(baria2.bencode.bytes_of(doc, span)),
+        .None => {
+            error_frame(fd, from, tx.clone(), "token required")
+            return ()
+        }
+    }
+    if !token_ok(state, from, token) {
+        error_frame(fd, from, tx.clone(), "bad token")
+        return ()
+    }
+    let implied = match baria2.bencode.dict_get_int(doc, args, "implied_port") {
+        .Some(v) => v,
+        .None => 0,
+    }
+    let port = if implied == 1 {
+        std.sys.SocketAddr.port(from)
+    } else {
+        match baria2.bencode.dict_get_int(doc, args, "port") {
+            .Some(v) if v > 0 && v < 65536 => v.to_u16(),
+            .Some(_) => return (),
+            .None => return (),
+        }
+    }
+    let now = std.sys.Clock.now()
+    let host = ip_text(from)
+    std.sync.Shared.with_mutex(state, { mut s => {
+        let kept: Vec<Announce> = Vec.new()
+        let i: u64 = 0
+        while i < s.announces.len() {
+            let a = s.announces[i].clone()
+            let same = a.host == host && a.port == port && a.info_hash == info_hash
+            let fresh = now - a.at < ANNOUNCE_TTL_NS
+            if fresh && !same { kept.push(a) }
+            i += 1
+        }
+        if kept.len() < MAX_ANNOUNCES {
+            kept.push(Announce { info_hash, host, port, at: now })
+        }
+        s.announces = kept
+    } })
+    let body = std.bytes.Bytes.with_capacity(64)
+    body.push_str("d1:rd2:id20:")
+    body.push_bytes(id_of(state))
+    body.push_byte(101)
+    put_tail(mut body, tx)
+    let sent: Result<(), ()> = try {
+        let _wrote = std.sys.Net.send_to(fd, from, body.view_of())?
+        .Ok(())
+    } catch { _ => .Err(()) }
+    let _ = sent
+}
+
+fn find_peers(state: std.sync.Shared<std.sync.Mutex<Store>>, info_hash: [u8; 20]) -> Vec<Vec<u8>> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let all = std.sync.Shared.with_mutex(state, { s => s.announces.clone() })
+    let out: Vec<Vec<u8>> = Vec.new()
+    let i: u64 = 0
+    while i < all.len() && out.len() < 50 {
+        let a = all[i].clone()
+        i += 1
+        if a.info_hash != info_hash { continue }
+        if now - a.at > ANNOUNCE_TTL_NS { continue }
+        match compact_peer(a.host.clone(), a.port) {
+            .Some(bytes) => out.push(bytes),
+            .None => {}
+        }
+    }
+    out
+}
+
+fn compact_peer(host: str, port: u16) -> Option<Vec<u8>> {
+    let parts = host.split(".")
+    if parts.len() != 4 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(6)
+    let i: u64 = 0
+    while i < 4 {
+        let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(parts[i].clone())?) } catch { _ => .Err(()) }
+        match parsed {
+            .Ok(v) if v < 256 => out.push(v.to_u8()),
+            .Ok(_) => return .None,
+            .Err(_) => return .None,
+        }
+        i += 1
+    }
+    out.push((port / 256).to_u8())
+    out.push((port % 256).to_u8())
+    .Some(out)
+}
+
+fn compact_node(n: Node) -> Option<Vec<u8>> {
+    let peer = match compact_peer(n.host.clone(), n.port) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let out: Vec<u8> = Vec.with_capacity(26)
+    let i: u64 = 0
+    while i < 20 {
+        out.push(n.id[i])
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 6 {
+        out.push(peer[j])
+        j += 1
+    }
+    .Some(out)
+}
+
+fn closer_than(a: [u8; 20], b: [u8; 20], target: [u8; 20]) -> bool {
+    let i: u64 = 0
+    while i < 20 {
+        let da = a[i] ^ target[i]
+        let db = b[i] ^ target[i]
+        if da != db { return da < db }
+        i += 1
+    }
+    false
+}
+
+/// Up to `want` nodes, closest first, already in the 26-byte compact form.
+fn closest_compact(state: std.sync.Shared<std.sync.Mutex<Store>>, target: [u8; 20], want: u64) -> Vec<u8> {
+    let nodes = std.sync.Shared.with_mutex(state, { s => s.nodes.clone() })
+    let chosen: Vec<Node> = Vec.new()
+    let i: u64 = 0
+    while i < nodes.len() {
+        let n = nodes[i].clone()
+        i += 1
+        let at: u64 = 0
+        let pos: u64 = chosen.len()
+        while at < chosen.len() {
+            if closer_than(n.id, chosen[at].id, target) {
+                pos = at
+                break
+            }
+            at += 1
+        }
+        if chosen.len() < want {
+            let placed: Result<(), ()> = try { .Ok(chosen.insert(pos, n)?) } catch { _ => .Err(()) }
+            let _ = placed
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(chosen.len() * 26)
+    let k: u64 = 0
+    while k < chosen.len() {
+        match compact_node(chosen[k].clone()) {
+            .Some(bytes) => {
+                let j: u64 = 0
+                while j < bytes.len() {
+                    out.push(bytes[j])
+                    j += 1
+                }
+            }
+            .None => {}
+        }
+        k += 1
+    }
+    out
+}
+
+/// Nudges a blocking receive loop so it can look at its stop flag and leave.
+pub fn wake(port: u16) -> () needs { std.sys.Net } {
+    if port == 0 { return () }
+    let made: Result<std.os.Fd, ()> = try { .Ok(std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?) } catch { _ => .Err(()) }
+    let fd = match made {
+        .Ok(f) => f,
+        .Err(_) => return (),
+    }
+    let byte = [0u8; 1]
+    let sent: Result<(), ()> = try {
+        std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(port), byte)?
+        .Ok(())
+    } catch { _ => .Err(()) }
+    let _ = sent
+    std.sys.Net.close_quiet(move fd)
+}

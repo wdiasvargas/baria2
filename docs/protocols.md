@@ -65,7 +65,10 @@ The client also contributes: `get_peers` replies carry a `token`, and while seed
 are used to `announce_peer` the torrent at the listening port, so other clients can find us. The
 node table is saved to `~/.cache/baria2/dht-nodes.txt` (`id host:port` per line, 200 entries) and
 loaded on the next run, which is what turns the first lookup from a cold bootstrap into a warm
-walk. We answer no queries ourselves — this is a contributor, not a DHT node.
+walk. We also answer queries on `--dht-listen-port`: `ping`, `find_node`, `get_peers` (with a token and
+either `nodes` or `values`) and `announce_peer` (token checked against a per-process secret keyed
+to the caller's address). Announcements are held in memory for 30 minutes. Anything else gets an
+`y:e` error frame, as BEP 5 requires.
 
 ## Deliberately out of scope
 

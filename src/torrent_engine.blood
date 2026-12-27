@@ -445,6 +445,15 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     let share = baria2.seeder.Share { meta: meta.clone(), dir: cfg.dir.clone() }
     let warm_path = baria2.dht.nodes_path()
     let uplink = listen_port > 0
+    let dht_port = if cfg.dht_listen_port > 0 { cfg.dht_listen_port } else { listen_port }
+    let entropy = std.sys.Random.bytes(20) ?? { Vec.filled(20, 0u8) }
+    let seed_id: [u8; 20] = [0u8; 20]
+    let i: u64 = 0
+    while i < 20 {
+        seed_id[i] = entropy[i]
+        i += 1
+    }
+    let dht_state = baria2.dhtserver.make_state(seed_id, std.sys.Random.bytes(8) ?? { Vec.filled(8, 0u8) })
     if !cfg.quiet && uplink {
         std.sys.Stdio.eprintln("baria2: seeding on port ${listen_port}")
     }
@@ -466,6 +475,17 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
                 std.sync.Shared.release_mutex(move sh)
                 std.sync.Shared.release_mutex(move sl)
                 std.sync.Shared.release_mutex(move sp)
+            })
+        }
+
+        // Answer queries while we are up: that is what makes us a node, not just a client.
+        if uplink && dht_port > 0 {
+            tasks.push_linear(fork {
+                let store = dht_state.share()
+                let halt = stop.share()
+                baria2.dhtserver.serve(dht_port, store, halt, cfg.quiet)
+                std.sync.Shared.release_mutex(move store)
+                std.sync.Shared.release_mutex(move halt)
             })
         }
 
@@ -531,6 +551,8 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
             }
         }
         std.sync.Shared.with_mutex(stop, { mut s => { s = true } })
+        // The query loop sleeps in a blocking receive; one byte makes it notice the flag.
+        if uplink && dht_port > 0 { baria2.dhtserver.wake(dht_port) }
         join_all(tasks)
         (done_count(shared), baria2.progress.snapshot(prog))
     }
@@ -539,6 +561,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     std.sync.Shared.release_mutex(move finish)
     std.sync.Shared.release_mutex(move stop)
     std.sync.Shared.release_mutex(move slots)
+    std.sync.Shared.release_mutex(move dht_state)
     baria2.limit.close(move limits)
 
     let finished = summary.0

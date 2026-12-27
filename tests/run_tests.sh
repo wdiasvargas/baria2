@@ -487,6 +487,39 @@ else
 fi
 stop_seed
 
+say "== dht server =="
+start_seed "$TOR/srv.bin" "$TOR/srv.torrent" --size 131072 --piece 32768 --tracker-port 49400 --peer-port 49401
+mkdir -p "$TOR/srvseed" && cp "$TOR/srv.bin" "$TOR/srvseed/srv.bin"
+$BIN -q -d "$TOR/srvseed" --seed-time 60 --listen-port 49402 --dht-listen-port 49403 --dht-bootstrap 127.0.0.1:1 --no-default-trackers "$TOR/srv.torrent" &
+DHTJOB=$!
+# wait until the node actually answers, instead of guessing with sleeps
+python3 - <<'PY' || true
+import socket, time, sys
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.settimeout(0.3)
+tx = b"zz"
+q = b"d1:ad2:id20:" + b"\x44" * 20 + b"e1:q4:ping1:t2:" + tx + b"1:y1:qe"
+for _ in range(60):
+    sock.sendto(q, ("127.0.0.1", 49403))
+    try:
+        sock.recvfrom(2048)
+        sys.exit(0)
+    except socket.timeout:
+        time.sleep(0.25)
+sys.exit(1)
+PY
+if python3 tests/dht_client.py 127.0.0.1 49403 > "$WORK/dht_client.log" 2>&1; then
+  ok "the DHT node answers ping/find_node/get_peers/announce_peer"
+else
+  bad "DHT protocol test failed"
+  sed -n '1,12p' "$WORK/dht_client.log" | sed 's/^/       /'
+fi
+if grep -q "the announced peer comes back in values" "$WORK/dht_client.log"; then
+  ok "an announced peer is served back to the next lookup"
+fi
+kill "$DHTJOB" 2>/dev/null; wait "$DHTJOB" 2>/dev/null
+stop_seed
+
 say "== community tracker list =="
 # A magnet with no tr= can only be resolved through the merged list, so a hit here
 # proves the list was parsed and used for the announce.

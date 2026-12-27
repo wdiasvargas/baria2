@@ -22,7 +22,7 @@ for by hand.
 - ~5.1k lines of Blood across 19 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
-- 96 black-box tests that assert on bytes and exit codes, against local servers.
+- 98 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -54,12 +54,13 @@ for by hand.
 | 10 | 0.10.0 | Per-entry overrides in batch mode, bandwidth limits included |
 | 11 | 0.11.0 | UDP trackers (BEP 15), unlocking the 84 `udp://` entries of the community list |
 | 12 | 0.12.0 | DHT `announce_peer` and a node table persisted between runs |
+| 13 | 0.13.0 | The DHT node answers `ping`, `find_node`, `get_peers` and `announce_peer` |
 
 Working on macOS (arm64) with Blood `0.0.25`. The suite is green:
 
 ```
 $ make test
-passed: 96   failed: 0
+passed: 98   failed: 0
 ```
 
 ## Build
@@ -138,6 +139,7 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 | `--tracker-list=<URL\|FILE>` | `cf.trackerslist.com` | extra trackers merged into every torrent |
 | `--no-default-trackers` | off | keep only the torrent's own trackers |
 | `--no-dht-announce` | off | do not publish a seeded torrent to the DHT |
+| `--dht-listen-port=<PORT>` | = `--listen-port` | UDP port that answers DHT queries |
 | `-q, --quiet` | off | no progress output |
 
 Both `--flag=value` and `--flag value` are accepted, as are glued short forms (`-x8`, `-s4`).
@@ -242,8 +244,9 @@ missing.
   handshake; RSA trust anchors only.
 - BitTorrent is v1 only: no v2/hybrid torrents, no WebSocket trackers, no `ut_pex`, no
   endgame, no rarest-first picking, no encryption (MSE/PE).
-- The DHT client announces but does not serve: it answers no `get_peers` queries, so it is a
-  contributor, not a full node. The saved node table is capped at 200 entries.
+- The DHT node answers queries but keeps no routing table of its own: it replies with the nodes
+  it learned this run, and stores announcements in memory only (30-minute TTL). The saved node
+  table is capped at 200 entries.
 - Choking is a fixed slot count (`--max-uploads`), not tit-for-tat.
 - No HTTP proxy support and no credential handling.
 - `md5` verification reads the file whole in this build (sha-1 and sha-256 stream in 1 MiB

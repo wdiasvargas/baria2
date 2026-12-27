@@ -3,6 +3,21 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [0.13.0] - 2026-12-27
+
+### Added
+- **The DHT node now serves**: `ping`, `find_node` (8 closest nodes), `get_peers` (token plus
+  `values` when peers are known, `nodes` otherwise) and `announce_peer`, on `--dht-listen-port`
+  (defaults to `--listen-port`). Unknown methods get a `y:e` error frame.
+- Tokens are `sha1(process secret + caller IP)[0..4]`, so a forged token is refused and stores
+  nothing; announcements expire after 30 minutes and are memory-only.
+- `tests/dht_client.py` speaks the protocol from scratch, and the suite runs it against a live
+  node: ping, find_node, token, announce, retrieval by lookup, forged token, unknown method.
+
+### Fixed
+- `recv_from` fills a buffer that starts *empty*; pre-sizing it with `resize` left every datagram
+  invisible, which looked exactly like "the packet never arrived".
+
 ## [0.12.0] - 2026-12-27
 
 ### Added

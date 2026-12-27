@@ -38,6 +38,8 @@ pub struct Config {
     pub tracker_list: Option<str>,
     /// Announce the torrent to the DHT while seeding.
     pub dht_announce: bool,
+    /// UDP port for answering DHT queries; 0 means "the same number as --listen-port".
+    pub dht_listen_port: u16,
     pub quiet: bool,
     pub help: bool,
     pub version: bool,
@@ -73,6 +75,7 @@ usage: baria2 [options] <url...>
                                        community list at cf.trackerslist.com)
       --no-default-trackers            keep only the torrent's own trackers
       --no-dht-announce                do not publish the torrent to the DHT
+      --dht-listen-port=<PORT>         udp port for answering DHT queries (default: --listen-port)
       --checksum=<TYPE=HEX>            verify the finished file (sha-1, sha-256, md5)
       --max-overall-download-limit=<SPEED>  total download cap, e.g. 5M, 800K (0 = off)
       --max-download-limit=<SPEED>     cap for one download (0 = off)
@@ -111,6 +114,7 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
         default_trackers: true,
         tracker_list: Option<str>.None,
         dht_announce: true,
+        dht_listen_port: 0,
         quiet: false,
         help: false,
         version: false,
@@ -202,6 +206,15 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
                         _ => { return .Err(bad_value("--listen-port", value)) }
                     }
                 }
+                .Some(.DhtPort) => {
+                    match parse_positive(value) {
+                        .Some(port) => {
+                            if port > 65535 { return .Err(bad_value("--dht-listen-port", value)) }
+                            cfg.dht_listen_port = port.to_u16()
+                        }
+                        .None => { return .Err(bad_value("--dht-listen-port", value)) }
+                    }
+                }
                 .Some(.SeedTime) => {
                     match parse_non_negative(value) {
                         .Some(n) => cfg.seed_time = n,
@@ -262,6 +275,7 @@ pub enum Target {
     DhtBootstrap,
     TrackerList,
     ListenPort,
+    DhtPort,
     SeedTime,
     MaxUploads,
 }
@@ -285,6 +299,7 @@ fn flag_target(name: str) -> Option<Target> {
         "--dht-bootstrap" => .Some(.DhtBootstrap),
         "--tracker-list" => .Some(.TrackerList),
         "--listen-port" => .Some(.ListenPort),
+        "--dht-listen-port" => .Some(.DhtPort),
         "--seed-time" => .Some(.SeedTime),
         "--max-uploads" => .Some(.MaxUploads),
         _ => .None,
