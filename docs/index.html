@@ -317,7 +317,7 @@ $ baria2 --upload=https://ingest/api --file=big.tar.zst --chunk-size=8M</pre>
       <div class="card"><h3>Where it is slow</h3><p>No connection reuse: every range request and every upload chunk opens its own connection, which is visible against curl on loopback (<a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">B-01</a>, <a href="backlog.md">B-02</a>).</p></div>
       <div class="card"><h3>What is unproven</h3><p>The TLS library is not audited, DHT lookup is bounded breadth-first rather than iterative Kademlia, and the upload contract is our own rather than S3's.</p></div>
     </div>
-    <p class="note" style="margin-top:2rem">Twenty-one open items with their evidence live in
+    <p class="note" style="margin-top:2rem">Thirty-seven open items with their evidence live in
       <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">docs/backlog.md</a>. Bugs that were found and fixed stay there too, so the
       symptom is not forgotten with the ticket.</p>
   </section>

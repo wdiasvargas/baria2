@@ -7,6 +7,10 @@ file; the GitHub issue `Backlog` is only a pointer to it.
 Legend — **P0**: user-visible gap or measured regression; **P1**: real gain, no urgency;
 **P2**: nice to have. Effort: **S** (hours), **M** (a day or two), **L** (a week or more).
 
+Items B-22 onwards came from a parity audit against aria2's manual (197 documented options
+against our 35 flags: 20 names identical, 5 semantic equivalents, 10 ours alone). Only what earns
+its place is listed; the rest is in *Not planned* with the reason, so the question stops coming up.
+
 ## Performance
 
 ### B-01 — Keep the connection alive during upload (P0, M)
@@ -116,6 +120,109 @@ resumable. The sidecars make it resumable; saying so costs one handler.
 ### B-21 — Streaming `md5` (P2, M)
 `--checksum=md5` reads the file whole and refuses anything over 512 MiB. `sha-1`/`sha-256` already
 stream in 1 MiB chunks; md5 needs the same treatment or should be dropped honestly.
+
+## Portable from aria2
+
+The audit found roughly thirty behaviours worth having that we do not have. They are grouped by
+theme, with the aria2 option names that would be honoured, so a port keeps the contract instead of
+inventing a second vocabulary.
+
+### B-22 — HTTP authentication (P0, S)
+`--http-user` / `--http-passwd` (Basic and Digest challenge), plus `.netrc` support with
+`--no-netrc` to opt out. Today the client can send neither credentials nor cookies, so every
+authenticated endpoint is closed to it. Pairs with B-07 (headers) and B-33 (client certificates);
+together they are the difference between a public-mirror downloader and a tool that works against
+private infrastructure.
+
+### B-23 — Retry and timeout knobs (P1, S)
+`--max-tries`, `--retry-wait`, `--timeout`, `--connect-timeout` and `--lowest-speed-limit`. All five
+are hardcoded today (four attempts, a 45 s read deadline, no connect timeout, no slow-transfer
+abort), which means a flaky mirror is either retried too little or for too long with no way to say
+which. Ties into B-04 (stall detection) and B-05 (jittered backoff).
+
+### B-24 — File policy (P1, S)
+`--allow-overwrite`, `--auto-file-renaming` and `--remote-time`, plus `--conditional-get` for
+`If-Modified-Since` and `--content-disposition-default-utf8` for non-ASCII names. aria2 refuses to
+clobber by default and renames; we overwrite. This is a correctness question before a convenience
+one: mirroring the same URL twice should not silently destroy the first copy.
+
+### B-25 — Machine-readable output (P1, S)
+`--log=<FILE>`, `--summary-interval` and a JSON progress line. The current output is a single
+rewritten status line for humans, and the sidecars are the only durable trace. Anything scheduled
+from cron or watched by a supervisor would rather parse a file than scrape a terminal.
+
+### B-26 — File allocation and cache policy (P2, S)
+`--file-allocation=none|prealloc|falloc` and `--disk-cache`. Preallocating 40 GiB on APFS costs
+visible time, and `falloc` is the cheap way to get the same guarantee; a disk cache is what keeps a
+piece hash from being read twice.
+
+### B-27 — Verify-only mode (P1, S)
+`--check-integrity` and `--hash-check-only`: hash what is already on disk, report, exit without
+transferring. We have the hashing and the piece verification; what is missing is the entry point
+that uses them as the whole job, which is what a scheduled integrity sweep wants.
+
+### B-28 — Magnet metadata without the payload (P1, S)
+`--bt-metadata-only`, `--bt-save-metadata` and `--bt-load-saved-metadata`. Fetch a real `.torrent`
+from a magnet and stop — useful for triage (what is in this swarm?) and for caching metadata so a
+later run does not repeat the DHT walk.
+
+### B-29 — Selecting files inside a torrent (P1, M)
+`--select-file`. The engine already reads across a multi-file torrent, but every file is fetched;
+there is no way to ask for two episodes out of fifty. On a 100 GiB torrent that is the difference
+between usable and not.
+
+### B-30 — Seeding policy (P2, S)
+`--seed-ratio` and `--bt-stop-timeout`: stop after a share ratio, or when the swarm stalls. Today
+seeding stops only on `--seed-time`, which is the wrong unit when you actually care about giving
+back what you took.
+
+### B-31 — Priority pieces for streaming (P2, M)
+`--bt-prioritize-piece` and `--stream-piece-selector=head`. Fetching the first and last pieces first
+makes a file playable while it is still arriving, which matters here because the same machine serves
+media through Jellyfin. Follows naturally from the piece scheduler in B-03.
+
+### B-32 — IPv6 (P2, M)
+`--enable-dht6`, `--dht-entry-point6`, `--disable-ipv6`. Everything today is IPv4: the DHT binds v4,
+the tracker and HTTP paths resolve to the first v4 address, and a v6-only host is unreachable.
+
+### B-33 — Client certificates, and an explicit insecure switch (P1, M)
+`--certificate` / `--private-key` for mTLS, and `--check-certificate=false` for self-signed hosts.
+Home-lab services are exactly the case that needs the second one, which is why it should print the
+warning loudly rather than be quietly implied by a flag name.
+
+### B-34 — Proxy bypass and per-scheme proxies (P1, S)
+`--no-proxy` (comma-separated hosts and CIDR ranges) and `--http-proxy` / `--https-proxy` as
+separate settings. Needed the moment `--socks` covers more than HTTP (B-15, B-16): routing LAN
+traffic through a proxy is wrong, and wanting a different proxy per scheme is normal.
+
+### B-35 — A JSON-RPC subset for interoperability (P1, L)
+`aria2.addUri`, `aria2.tellStatus`, `aria2.pause`, `aria2.remove`, `aria2.getVersion` with
+`--rpc-secret`, enough for existing aria2 clients (AriaNg, rclone's aria2 backend, n8n nodes) to
+drive BARIA unchanged. That is the cheapest route to being usable as a component of the CTI
+platform instead of a thing invoked by hand; XML-RPC is deliberately out of scope.
+
+### B-36 — Follow a URL that is a torrent (P2, S)
+`--follow-torrent` / `--follow-metalink`: when the response content type is
+`application/x-bittorrent`, hand the body to the BitTorrent engine instead of saving it. Small, and
+it removes a manual step that catches everyone once.
+
+### B-37 — Parameterized URIs (P2, S)
+`--parameterized-uri`: expand `http://host/image[001-100].jpg` or `[a-z]` into many downloads. A
+batch convenience that sits beside `-i`.
+
+## Not planned, and why
+
+- **Metalink** (9 options): the format is moribund and nobody in this workflow publishes `.meta4`.
+  Mirrors are already handled by the input file, which is one line per URL.
+- **FTP / SFTP** (8 options): an entire second protocol with its own control channel, for a
+  transport that HTTP plus BitTorrent plus SOCKS already covers.
+- **XML-RPC** (half of the `--rpc-*` surface): JSON-RPC covers the same clients with a fraction of
+  the code.
+- **`--event-poll`, `--max-mmap-limit`, `--show-console-readout`, `--truncate-console-readout`,
+  `--auto-save-interval`, `--optimize-concurrent-downloads`**: runtime or output plumbing whose
+  absence is not felt. The last one is B-03 under another name.
+- **`--piece-length` and `--bt-piece-length`**: the torrent dictates piece length; overriding it is
+  how you end up unable to seed.
 
 ## Fixed, kept here as context
 
