@@ -21,6 +21,11 @@ jobs:
       - name: Toolchain version
         run: blood --version
 
+      # package.lock carries provenance receipts for the dependencies (http, tls, tls.io);
+      # a fresh machine has no store, so fetch them before checking.
+      - name: Fetch dependencies
+        run: blood pkg fetch
+
       - name: Check
         run: blood check
 
