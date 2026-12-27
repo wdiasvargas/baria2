@@ -1,0 +1,329 @@
+namespace baria2.worker
+
+const NOFIND: u64 = 18446744073709551615
+
+/// One download failure, already mapped to an aria2c-compatible exit code.
+pub struct Failure {
+    pub code: u16,
+    pub message: str,
+}
+
+pub fn failure_public(code: u16, message: str) -> Failure {
+    Failure { code, message: message.clone() }
+}
+
+fn failure(code: u16, message: str) -> Failure {
+    Failure { code, message: message.clone() }
+}
+
+/// What the server told us in the pre-flight request.
+pub struct Meta {
+    pub total: Option<u64>,
+    pub ranges: bool,
+    pub etag: Option<str>,
+    pub last_modified: Option<str>,
+    pub status: u16,
+}
+
+pub fn open_conn(u: baria2.url.Url) -> Result<std.os.Fd, Failure> needs { std.sys.Net, std.sys.Dns } {
+    let attempt: Result<std.os.Fd, Failure> = try { .Ok(baria2.net.dial(u.host, u.port)?) } catch {
+        std.sys.IoError { .. } => .Err(failure(6, "connect to ${u.host}:${u.port} failed")),
+        _ => .Err(failure(6, "DNS resolution failed for ${u.host}")),
+    }
+    attempt
+}
+
+/// One request with a bounded retry: a burst of parallel connections can hit a full
+/// listen backlog (or a transient reset) and the next attempt usually succeeds.
+fn fetch(move u: baria2.url.Url, method: str, extra: Vec<(str, str)>, policy: baria2.net.TlsPolicy) -> Result<baria2.http.Reply, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let attempt: u64 = 0
+    let last: Failure = failure(7, "connection failed while fetching")
+    while attempt < 4 {
+        let got: Result<baria2.http.Reply, Failure> = try { .Ok(baria2.http.fetch(u.clone(), method, extra.clone(), 10, policy.clone())?) } catch {
+            std.sys.IoError { .. } => .Err(failure(7, "connection failed while fetching")),
+            std.Malformed { .. } => .Err(failure(3, "malformed response/redirect on ${method} ${u.text}")),
+            baria2.http.HttpError { message } => .Err(failure(3, message.clone())),
+            baria2.net.OpenError.Certificate { why } => .Err(failure(6, "TLS rejected for ${u.host}: ${why}")),
+            baria2.net.OpenError.NoRoots => .Err(failure(2, "no TLS trust anchors: check --ca-certificate")),
+            baria2.net.OpenError.Transport => .Err(failure(6, "could not open a connection to ${u.host}:${u.port}")),
+            _ => .Err(failure(6, "DNS resolution failed for ${u.host}")),
+        }
+        match got {
+            .Ok(r) => return .Ok(r),
+            .Err(f) => {
+                if f.code != 6 && f.code != 7 { return .Err(f) }
+                last = f
+            }
+        }
+        if attempt < 3 {
+            let delay = 25 + attempt * 50
+            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(delay.to_i64()))?) } catch { _ => .Ok(()) }
+        }
+        attempt += 1
+    }
+    .Err(last)
+}
+
+/// Pre-flight: HEAD first (cheap), falling back to a one-byte GET when HEAD is refused.
+pub fn probe(u: baria2.url.Url, policy: baria2.net.TlsPolicy) -> Result<Meta, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let head = fetch(u.clone(), "HEAD", Vec.new(), policy.clone())?
+    let status = head.head.status
+    if status == 405 || status == 501 {
+        baria2.net.close_reader(move head.reader)
+        let extra = Vec.new()
+        extra.push(("Range".clone(), "bytes=0-0".clone()))
+        let got = fetch(u.clone(), "GET", extra, policy)?
+        let meta = meta_from(got.head, true)
+        baria2.net.close_reader(move got.reader)
+        return .Ok(meta)
+    }
+    if status == 404 || status == 403 || status == 410 {
+        baria2.net.close_reader(move head.reader)
+        return .Err(failure(3, "resource not found (HTTP ${status})"))
+    }
+    if status >= 400 {
+        baria2.net.close_reader(move head.reader)
+        return .Err(failure(3, "server refused the request (HTTP ${status})"))
+    }
+    let meta = meta_from(head.head, false)
+    baria2.net.close_reader(move head.reader)
+    .Ok(meta)
+}
+
+fn meta_from(h: baria2.http.Head, from_range_get: bool) -> Meta {
+    let total = baria2.http.content_length(h)
+    let ranges = if from_range_get { true } else { baria2.http.accepts_ranges(h) }
+    let etag = baria2.http.header(h, "etag")
+    let last_modified = baria2.http.header(h, "last-modified")
+    Meta { total, ranges, etag, last_modified, status: h.status }
+}
+
+/// Output file name: `-o` wins, but a name with a path separator (or `..`) is refused so a
+/// server-supplied name can never escape `-d`.
+pub fn output_name(u: baria2.url.Url, out: Option<str>) -> str {
+    if out.is_some() {
+        let raw = out.clone().unwrap_or("".clone())
+        let name = raw.trim()
+        if name.len() > 0 && !name.contains("/") && name != ".." && name != "." { return name.clone() }
+    }
+    baria2.url.filename(u)
+}
+
+/// Writes `bytes` fully at `offset`, retrying short writes.
+fn write_all_at(fd: std.os.Fd, offset: u64, bytes: [u8]) -> Result<(), Failure> needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let step: Result<u64, Failure> = try { .Ok(std.sys.Fs.write_at(fd, offset + done, bytes[done..])?) } catch {
+            std.sys.IoError { .. } => .Err(failure(9, "write to the output file failed")),
+        }
+        match step {
+            .Ok(n) => {
+                if n == 0 { return .Err(failure(9, "short write to the output file")) }
+                done += n
+            }
+            .Err(f) => return .Err(f),
+        }
+    }
+    .Ok(())
+}
+
+fn set_segment_done(segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>, index: u64, done: u64) {
+    std.sync.Shared.with_mutex(segs, { mut v => {
+        let i: u64 = 0
+        while i < v.len() {
+            if v[i].index == index { v[i].done = done; break }
+            i += 1
+        }
+    } })
+}
+
+fn next_index(queue: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex(queue, { mut c => {
+        let v = c
+        c += 1
+        v
+    } })
+}
+
+/// Downloads one segment straight into the pre-allocated `.part` file at its own offsets.
+pub fn download_segment(
+    part: str,
+    u: baria2.url.Url,
+    s: baria2.segment.Segment,
+    counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>,
+    segments: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>,
+    policy: baria2.net.TlsPolicy,
+) -> Result<u64, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let want = baria2.segment.len(s)
+    let already = s.done
+    if already >= want { return .Ok(0) }
+    let start_abs = s.start + already
+    let remaining = want - already
+
+    let fd_open: Result<std.os.Fd, Failure> = try { .Ok(std.sys.Fs.open(part, std.sys.OpenHow.ReadWrite)?) } catch {
+        std.sys.IoError { .. } => .Err(failure(9, "cannot open ${part} for writing")),
+    }
+    let fd = match fd_open {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    baria2.progress.conn_open(counters)
+    defer baria2.progress.conn_close(counters)
+
+    let base_done = already
+    let pos: u64 = start_abs
+    let left: u64 = remaining
+    let transferred: u64 = 0
+    let attempt: u64 = 0
+    while left > 0 {
+        if attempt >= 4 {
+            return .Err(failure(7, "segment ${s.index} gave up after 4 attempts (${left} bytes missing)"))
+        }
+        if attempt > 0 {
+            let backoff = 100 * attempt
+            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(backoff.to_i64()))?) } catch { _ => .Ok(()) }
+        }
+        attempt += 1
+        let step = transfer_range(fd, u, pos, s.end, s.index, base_done + transferred, counters, segments, policy.clone())
+        match step {
+            .Ok(n) => {
+                pos += n
+                left -= n
+                transferred += n
+            }
+            // A dropped connection resumes from `pos` on a fresh socket; only write and
+            // validation failures are terminal.
+            .Err(f) => {
+                if f.code == 9 || f.code == 18 { return .Err(f) }
+            }
+        }
+    }
+    baria2.progress.finish_segment(counters)
+    .Ok(transferred)
+}
+
+/// One attempt at `from..=end` on its own connection. Returns the bytes moved; a short or
+/// broken stream is an `Err` and the caller retries from wherever the file left off.
+fn transfer_range(
+    fd: std.os.Fd,
+    u: baria2.url.Url,
+    from: u64,
+    end: u64,
+    index: u64,
+    done_before: u64,
+    counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>,
+    segments: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>,
+    policy: baria2.net.TlsPolicy,
+) -> Result<u64, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let extra = Vec.new()
+    extra.push(("Range".clone(), "bytes=${from}-${end}".clone()))
+    let reply = fetch(u.clone(), "GET", extra, policy)?
+    let status = reply.head.status
+    if status != 206 {
+        baria2.net.close_reader(move reply.reader)
+        if status == 416 { return .Ok(0) }
+        return .Err(failure(7, "server ignored the range request (HTTP ${status})"))
+    }
+    let chunked = baria2.http.is_chunked(reply.head)
+    let reader = reply.reader
+    defer baria2.net.close_reader(move reader)
+
+    let buf = std.bytes.Bytes.with_capacity(262144)
+    let chunks = baria2.http.chunk_state()
+    let pos: u64 = from
+    let left: u64 = end - from + 1
+    let moved: u64 = 0
+    while left > 0 {
+        buf.clear()
+        let want_now = std.num.min(262144, left)
+        let step: Result<u64, Failure> = try { .Ok(baria2.http.read_body(mut reader, mut buf, want_now, chunked, mut chunks)?) } catch {
+            std.sys.IoError { .. } => .Err(failure(7, "connection dropped mid-segment")),
+        }
+        let got = match step {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+        if got == 0 { return .Err(failure(7, "connection closed before the segment ended")) }
+        write_all_at(fd, pos, buf.view_of())?
+        pos += got
+        left -= got
+        moved += got
+        baria2.progress.add_bytes(counters, got)
+        set_segment_done(segments, index, done_before + moved)
+    }
+    .Ok(moved)
+}
+
+/// Single-connection streaming path: used when ranges or the length are unavailable.
+pub fn download_stream(part: str, u: baria2.url.Url, start_at: u64, total: Option<u64>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, policy: baria2.net.TlsPolicy) -> Result<u64, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let fd_open: Result<std.os.Fd, Failure> = try { .Ok(std.sys.Fs.open(part, std.sys.OpenHow.ReadWriteCreate)?) } catch {
+        std.sys.IoError { .. } => .Err(failure(9, "cannot open ${part} for writing")),
+    }
+    let fd = match fd_open {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    baria2.progress.conn_open(counters)
+    defer baria2.progress.conn_close(counters)
+
+    let extra = Vec.new()
+    if start_at > 0 {
+        extra.push(("Range".clone(), "bytes=${start_at}-".clone()))
+    }
+    let reply = fetch(u.clone(), "GET", extra, policy)?
+    let status = reply.head.status
+    if status != 200 && status != 206 {
+        baria2.net.close_reader(move reply.reader)
+        return .Err(failure(7, "unexpected status ${status} for the single-connection download"))
+    }
+    // A 200 means the server ignored our resume offset, so start over from zero.
+    let from: u64 = if start_at > 0 && status == 200 { 0 } else { start_at }
+    if from == 0 && start_at > 0 {
+        let trunc: Result<(), Failure> = try { .Ok(std.sys.Fs.truncate(fd, 0)?) } catch {
+            std.sys.IoError { .. } => .Err(failure(9, "cannot truncate ${part}")),
+        }
+        match trunc {
+            .Ok(_) => {}
+            .Err(e) => {
+                baria2.net.close_reader(move reply.reader)
+                return .Err(e)
+            }
+        }
+    }
+    let chunked = baria2.http.is_chunked(reply.head)
+    let reader = reply.reader
+    defer baria2.net.close_reader(move reader)
+
+    let buf = std.bytes.Bytes.with_capacity(262144)
+    let chunks = baria2.http.chunk_state()
+    let offset: u64 = from
+    let transferred: u64 = 0
+    while true {
+        buf.clear()
+        let step: Result<u64, Failure> = try { .Ok(baria2.http.read_body(mut reader, mut buf, 262144, chunked, mut chunks)?) } catch {
+            std.sys.IoError { .. } => .Err(failure(7, "connection dropped during the download")),
+        }
+        let got = match step {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+        if got == 0 { break }
+        write_all_at(fd, offset, buf.view_of())?
+        offset += got
+        transferred += got
+        baria2.progress.add_bytes(counters, got)
+    }
+    match total {
+        .Some(want) => {
+            if offset != want {
+                return .Err(failure(18, "downloaded ${offset} bytes but the server announced ${want}"))
+            }
+        }
+        .None => {}
+    }
+    .Ok(transferred)
+}

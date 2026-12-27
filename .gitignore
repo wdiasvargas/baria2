@@ -1,0 +1,24 @@
+# build output
+bin/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+# partial downloads and control files
+*.part
+*.part.*
+*.baria2
+
+# toolchain caches
+.blood/
+
+# python
+__pycache__/
+*.py[cod]
+
+# macOS
+.DS_Store

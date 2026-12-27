@@ -1,0 +1,222 @@
+namespace baria2.trackers
+
+/// Community list in the aria2 format (one comma-separated line of announce URLs).
+pub const LIST_URL: str = "https://cf.trackerslist.com/all_aria2.txt"
+/// Re-fetch the list once a day; the cache keeps working offline after that.
+pub const MAX_AGE_S: u64 = 86400
+
+/// Splits the list (and the `bt-tracker=` form aria2 configs use) into URLs.
+/// Only HTTP(S) survives: FTP/UDP/DNS/WebSocket trackers are not in this client's vocabulary.
+pub fn parse(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let lines = text.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone().trim()
+        i += 1
+        if line.len() == 0 || line.starts_with("#") { continue }
+        let payload = if line.starts_with("bt-tracker=") { line[11..].clone() } else { line }
+        let parts = payload.split(",")
+        let j: u64 = 0
+        while j < parts.len() {
+            let url = parts[j].clone().trim()
+            j += 1
+            if url.starts_with("http://") || url.starts_with("https://") {
+                if !out.contains(url.clone()) { out.push(url) }
+            }
+        }
+    }
+    out
+}
+
+/// Default trackers, then the torrent's own, de-duplicated: the file's tracker keeps priority.
+pub fn merge(own: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < own.len() {
+        if !out.contains(own[i].clone()) { out.push(own[i].clone()) }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < extra.len() {
+        if !out.contains(extra[j].clone()) { out.push(extra[j].clone()) }
+        j += 1
+    }
+    out
+}
+
+fn cache_path() -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? { return .None }
+    .Some("${home}/.cache/baria2/trackers.txt")
+}
+
+/// Downloads the list body as UTF-8 text.
+fn fetch_text(url_text: str, policy: baria2.net.TlsPolicy) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(url_text)?) } catch { _ => .Err(()) }
+    let url = match parsed {
+        .Ok(u) => u,
+        .Err(_) => return .None,
+    }
+    let fetched: Result<baria2.http.Reply, ()> = try { .Ok(baria2.http.fetch(move url, "GET", Vec.new(), 5, policy)?) } catch {
+        _ => .Err(()),
+    }
+    let reply = match fetched {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if reply.head.status != 200 {
+        baria2.http.close_reply(move reply)
+        return .None
+    }
+    let chunked = baria2.http.is_chunked(reply.head)
+    let reader = reply.reader
+    let body = std.bytes.Bytes.with_capacity(8192)
+    let chunks = baria2.http.chunk_state()
+    let total: u64 = 0
+    while true {
+        let step: Result<u64, ()> = try { .Ok(baria2.http.read_body(mut reader, mut body, 8192, chunked, mut chunks)?) } catch {
+            _ => .Err(()),
+        }
+        let got = match step {
+            .Ok(n) => n,
+            .Err(_) => {
+                baria2.net.close_reader(move reader)
+                return .None
+            }
+        }
+        if got == 0 { break }
+        total += got
+        if total > 1048576 {
+            baria2.net.close_reader(move reader)
+            return .None
+        }
+    }
+    baria2.net.close_reader(move reader)
+    .Some(body.to_str() ?? { return .None })
+}
+
+/// Reads the cache if it exists; returns (text, age_seconds).
+fn read_cache(path: str) -> Option<(str, u64)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let raw: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(path)?) } catch { _ => .Err(()) }
+    let bytes = match raw {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? { return .None }
+    let lines = text.split("\n")
+    if lines.len() == 0 { return .None }
+    let head = lines[0].clone()
+    if !head.starts_with("#fetched ") { return .None }
+    let stamp = head[9..].clone()
+    let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(stamp.trim())?) } catch { _ => .Err(()) }
+    let when = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let now = std.sys.Clock.now() / 1000000000
+    let age = if now > when { now - when } else { 0 }
+    // keep only the list lines
+    let body = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 1
+    while i < lines.len() {
+        body.push_str(lines[i].clone())
+        body.push_byte(10)
+        i += 1
+    }
+    .Some((body.to_str() ?? "", age))
+}
+
+fn write_cache(path: str, text: str) needs { std.sys.Fs, std.sys.Clock } {
+    // The cache directory does not exist on a first run.
+    let parent: Result<str, ()> = try { .Ok(std.path.parent(path)?) } catch { _ => .Err(()) }
+    match parent {
+        .Ok(dir) => {
+            let made: Result<(), ()> = try {
+                std.sys.Fs.make_dir_all(dir)?
+                .Ok(())
+            } catch { _ => .Err(()) }
+            match made {
+                .Ok(_) => {}
+                .Err(_) => return (),
+            }
+        }
+        .Err(_) => return (),
+    }
+    let b = std.bytes.Bytes.with_capacity(text.len() + 32)
+    b.push_str("#fetched ")
+    b.push_u64(std.sys.Clock.now() / 1000000000)
+    b.push_byte(10)
+    b.push_str(text)
+    // `Fs.write` creates or truncates the file in one call.
+    let wrote: Result<(), ()> = try { .Ok(std.sys.Fs.write(path, b.into_vec())?) } catch { _ => .Err(()) }
+    match wrote {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// The default tracker set: cache first, list download second, stale cache as a last resort.
+pub fn load(cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Env, std.tasks.Tasks } {
+    if !cfg.default_trackers { return Vec.new() }
+    let source = cfg.tracker_list.clone() ?? LIST_URL
+
+    // A local file: read it directly, no cache and no network.
+    if !source.starts_with("http://") && !source.starts_with("https://") {
+        let raw: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(source.clone())?) } catch { _ => .Err(()) }
+        return match raw {
+            .Ok(bytes) => parse(std.text.from_utf8_slice(bytes.view_of()) ?? ""),
+            .Err(_) => Vec.new(),
+        }
+    }
+
+    let cached = cache_path()
+    match cached.clone() {
+        .Some(path) => {
+            let hit = read_cache(path.clone())
+            match hit {
+                .Some(pair) => {
+                    let (text, age) = pair
+                    if age < MAX_AGE_S {
+                        let list = parse(text)
+                        if list.len() > 0 { return list }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    let fresh = fetch_text(source.clone(), policy)
+    match fresh {
+        .Some(text) => {
+            let list = parse(text)
+            if list.len() > 0 {
+                match cached {
+                    .Some(path) => write_try(path, text),
+                    .None => {}
+                }
+                return list
+            }
+        }
+        .None => {}
+    }
+    // Offline: serve whatever the cache still holds, however old.
+    match cached {
+        .Some(path) => {
+            let stale = read_cache(path)
+            match stale {
+                .Some(pair) => {
+                    let (text, _age) = pair
+                    parse(text)
+                }
+                .None => Vec.new(),
+            }
+        }
+        .None => Vec.new(),
+    }
+}
+
+fn write_try(path: str, text: str) needs { std.sys.Fs, std.sys.Clock } {
+    write_cache(path, text)
+}

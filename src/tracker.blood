@@ -1,0 +1,159 @@
+namespace baria2.tracker
+
+const NOFIND: u64 = 18446744073709551615
+
+pub struct Peer {
+    pub host: str,
+    pub port: u16,
+}
+
+@derive(std.Show)
+pub struct TrackerError {
+    pub why: str,
+}
+
+fn bad(why: str) -> TrackerError {
+    TrackerError { why: why.clone() }
+}
+
+/// Percent-encodes raw bytes, which is how `info_hash` and `peer_id` travel in a query string.
+fn pct(mut out: std.bytes.Bytes, data: [u8]) {
+    let i: u64 = 0
+    while i < data.len() {
+        out.push_byte(37)
+        out.push_byte(hex_upper(data[i] / 16))
+        out.push_byte(hex_upper(data[i] % 16))
+        i += 1
+    }
+}
+
+fn hex_upper(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 55 + n }
+}
+
+/// Builds the announce URL, keeping any query the tracker URL already carries.
+pub fn announce_url(base: str, info_hash: [u8; 20], peer_id: [u8; 20], port: u16, left: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str(base.trim())
+    if base.contains("?") { b.push_byte(38) } else { b.push_byte(63) }
+    b.push_str("info_hash=")
+    pct(mut b, info_hash)
+    b.push_str("&peer_id=")
+    pct(mut b, peer_id)
+    b.push_str("&port=")
+    b.push_u64(port.to_u64())
+    b.push_str("&uploaded=0&downloaded=0&left=")
+    b.push_u64(left)
+    b.push_str("&compact=1&numwant=120&event=started")
+    b.to_str() ?? ""
+}
+
+/// Announces against one tracker and turns the compact peer list into addresses.
+pub fn announce(base: str, info_hash: [u8; 20], peer_id: [u8; 20], port: u16, left: u64, policy: baria2.net.TlsPolicy) -> Result<Vec<Peer>, TrackerError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let url_text = announce_url(base, info_hash, peer_id, port, left)
+    let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(url_text)?) } catch { _ => .Err(()) }
+    let url = match parsed {
+        .Ok(u) => u,
+        .Err(_) => return .Err(bad("bad tracker URL: ${base}")),
+    }
+    let extra: Vec<(str, str)> = Vec.new()
+    let fetched: Result<baria2.http.Reply, ()> = try { .Ok(baria2.http.fetch(move url, "GET", extra, 5, policy)?) } catch {
+        _ => .Err(()),
+    }
+    let reply = match fetched {
+        .Ok(r) => r,
+        .Err(_) => return .Err(bad("tracker request failed")),
+    }
+    if reply.head.status != 200 {
+        let code = reply.head.status
+        baria2.http.close_reply(move reply)
+        // A tracker that fails over to the next tier is not fatal: report it as a clean failure.
+        return .Err(bad("tracker answered HTTP ${code}"))
+    }
+    let body = std.bytes.Bytes.with_capacity(4096)
+    let reader = reply.reader
+    let chunks = baria2.http.chunk_state()
+    let chunked = baria2.http.is_chunked(reply.head)
+    let mut_total: u64 = 0
+    while true {
+        let step: Result<u64, ()> = try { .Ok(baria2.http.read_body(mut reader, mut body, 65536, chunked, mut chunks)?) } catch {
+            _ => .Err(()),
+        }
+        let got = match step {
+            .Ok(n) => n,
+            .Err(_) => {
+                baria2.net.close_reader(move reader)
+                return .Err(bad("tracker response read failed"))
+            }
+        }
+        if got == 0 { break }
+        mut_total += got
+        if mut_total > 262144 {
+            baria2.net.close_reader(move reader)
+            return .Err(bad("tracker response over 256 KiB"))
+        }
+    }
+    baria2.net.close_reader(move reader)
+    let doc = match baria2.bencode.parse(body.into_vec()) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(bad("tracker response is not bencode: ${e.why}")),
+    }
+    let root = doc.root.clone()
+    let failure = baria2.bencode.dict_get_str(doc, root.clone(), "failure reason")
+    match failure {
+        .Some(span) => {
+            let why = baria2.bencode.text_of(doc, span) ?? "unknown"
+            return .Err(bad("tracker says: ${why}"))
+        }
+        .None => {}
+    }
+    let peers_raw = match baria2.bencode.dict_get_str(doc, root, "peers") {
+        .Some(span) => baria2.bencode.bytes_of(doc, span),
+        .None => {
+            // Some trackers answer with a dictionary of peers; not supported yet.
+            return .Err(bad("tracker returned no compact peer list"))
+        }
+    }
+    if peers_raw.len() % 6 != 0 {
+        return .Err(bad("compact peer list is not a multiple of 6 bytes"))
+    }
+    let peers: Vec<Peer> = Vec.with_capacity(peers_raw.len() / 6)
+    let i: u64 = 0
+    while i * 6 < peers_raw.len() {
+        let base_i = i * 6
+        let a = peers_raw[base_i]
+        let b = peers_raw[base_i + 1]
+        let c = peers_raw[base_i + 2]
+        let d = peers_raw[base_i + 3]
+        let port = peers_raw[base_i + 4].to_u64() * 256 + peers_raw[base_i + 5].to_u64()
+        if port > 0 {
+            let host = "${a}.${b}.${c}.${d}"
+            peers.push(Peer { host, port: port.to_u16() })
+        }
+        i += 1
+    }
+    .Ok(peers)
+}
+
+/// Tries each tracker in order until one yields peers.
+pub fn discover(trackers: Vec<str>, info_hash: [u8; 20], peer_id: [u8; 20], port: u16, left: u64, policy: baria2.net.TlsPolicy) -> Result<Vec<Peer>, TrackerError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let last = bad("no tracker answered")
+    let i: u64 = 0
+    while i < trackers.len() {
+        let entry = trackers[i].clone()
+        i += 1
+        // UDP / WebSocket / DNS trackers are not implemented; skipping them keeps the
+        // deadline for the ones we can actually talk to.
+        if !entry.starts_with("http://") && !entry.starts_with("https://") { continue }
+        let attempt = announce(entry.clone(), info_hash, peer_id, port, left, policy.clone())
+        match attempt {
+            .Ok(peers) => {
+                if peers.len() > 0 { return .Ok(peers) }
+            }
+            .Err(e) => {
+                last = bad("${entry}: ${e.why}")
+            }
+        }
+    }
+    .Err(last)
+}

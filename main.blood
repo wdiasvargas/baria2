@@ -1,0 +1,61 @@
+namespace baria2
+
+/// Entry point: parse the aria2c-style command line, run the queue, return the exit code.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let parsed = baria2.cli.parse(args)
+        match parsed {
+            .Err(message) => {
+                std.sys.Stdio.eprintln(message)
+                2u8
+            }
+            .Ok(cfg) => {
+                if cfg.help {
+                    write(baria2.cli.USAGE)
+                    return 0u8
+                }
+                if cfg.version {
+                    write("baria2 0.6.0 (Blood)\n")
+                    return 0u8
+                }
+                run(mut cfg)
+            }
+        }
+    }
+}
+
+fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    // `-x` above the ceiling is clamped, never rejected: warn on stderr unless quiet.
+    if cfg.max_conn_per_server > baria2.cli.MAX_CONNECTION_CEILING {
+        if !cfg.quiet {
+            std.sys.Stdio.eprintln("baria2: --max-connection-per-server=${cfg.max_conn_per_server} clamped to ${baria2.cli.MAX_CONNECTION_CEILING}")
+        }
+        cfg.max_conn_per_server = baria2.cli.MAX_CONNECTION_CEILING
+    }
+    // BitTorrent: a `.torrent` (path or URL) or a magnet link.
+    let first = if cfg.urls.len() > 0 { cfg.urls[0].clone() } else { "" }
+    if first.ends_with(".torrent") || first.starts_with("magnet:") {
+        let policy = match baria2.download.policy_from(cfg) {
+            .Ok(p) => p,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("baria2: cannot read --ca-certificate")
+                return 2u8
+            }
+        }
+        if first.starts_with("magnet:") {
+            return baria2.torrent_engine.run_magnet(first, cfg, policy).to_u8()
+        }
+        return baria2.torrent_engine.run(first, cfg, policy).to_u8()
+    }
+    baria2.download.run_all(cfg).to_u8()
+}
+
+/// Best-effort stdout write: a closed pipe must not change the exit code.
+fn write(text: str) needs { std.sys.Stdio } {
+    let r: Result<(), ()> = try { .Ok(std.sys.Stdio.write_out(text)?) } catch { _ => .Err(()) }
+    match r {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}

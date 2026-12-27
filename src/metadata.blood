@@ -1,0 +1,148 @@
+namespace baria2.metadata
+
+/// ut_metadata carries the info dictionary in 16 KiB pieces.
+pub const PIECE: u64 = 16384
+
+@derive(std.Show)
+pub struct MetaError {
+    pub why: str,
+}
+
+pub fn bad_public(why: str) -> MetaError {
+    MetaError { why: why.clone() }
+}
+
+fn bad(why: str) -> MetaError {
+    MetaError { why: why.clone() }
+}
+
+/// `d1:md11:ut_metadatai1eee` — "I understand ut_metadata, message id 1".
+fn handshake_payload() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(24)
+    b.push_byte(0)
+    b.push_str("d1:md11:ut_metadatai1eee")
+    b
+}
+
+fn request_payload(ext_id: u8, piece: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(32)
+    b.push_byte(ext_id)
+    b.push_str("d8:msg_typei0e5:piecei")
+    b.push_u64(piece)
+    b.push_str("ee")
+    b
+}
+
+/// Reads the bencoded dictionary that follows the extension id at `from`.
+fn dict_at(data: std.bytes.Bytes, from: u64) -> Option<(baria2.bencode.Doc, u64)> {
+    let raw = data.view_of()
+    let end = baria2.bencode.value_end(raw, from) ?? { return .None }
+    let slice = std.bytes.Bytes.with_capacity(end - from)
+    slice.push_bytes(raw[from..end])
+    let doc = match baria2.bencode.parse(slice.into_vec()) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    .Some((doc, end))
+}
+
+/// Downloads the info dictionary for `info_hash` from a peer and verifies it.
+pub fn fetch(mut w: baria2.peer.Wire, info_hash: [u8; 20], timeout_ms: u64) -> Result<Vec<u8>, MetaError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+
+    let hello = handshake_payload()
+    let sent = baria2.peer.send(mut w, 20, hello.view_of(), deadline)
+    match sent {
+        .Ok(_) => {}
+        .Err(_) => return .Err(bad("cannot send the extended handshake")),
+    }
+
+    let ut_id: u8 = 0
+    let total_size: u64 = 0
+    // wait for the peer's extended handshake
+    let rounds: u64 = 0
+    while ut_id == 0 && rounds < 32 {
+        let received = baria2.peer.recv(mut w, deadline)
+        let msg = match received {
+            .Ok(m) => m,
+            .Err(_) => return .Err(bad("peer closed during the handshake")),
+        }
+        rounds += 1
+        if msg.id != 20 || msg.body.len() < 2 { continue }
+        if msg.body.view_of()[0] != 0 { continue }
+        let got = dict_at(msg.body, 1) ?? { continue }
+        let (doc, _end) = got
+        let root = doc.root.clone()
+        let m = baria2.bencode.dict_get(doc, root.clone(), "m")
+        match m {
+            .Some(v) => {
+                let ut = baria2.bencode.dict_get_int(doc, v, "ut_metadata")
+                match ut {
+                    .Some(n) if n > 0 && n < 255 => ut_id = n.to_u8(),
+                    _ => {}
+                }
+            }
+            .None => {}
+        }
+        let sz = baria2.bencode.dict_get_int(doc, root, "metadata_size")
+        match sz {
+            .Some(n) if n > 0 && n <= 8388608 => total_size = n.to_u64(),
+            _ => {}
+        }
+    }
+    if ut_id == 0 { return .Err(bad("peer does not offer ut_metadata")) }
+    if total_size == 0 { return .Err(bad("peer did not announce metadata_size")) }
+
+    let data = Vec.filled(total_size, 0u8)
+    let pieces = (total_size + PIECE - 1) / PIECE
+    let p: u64 = 0
+    while p < pieces {
+        let req = request_payload(ut_id, p)
+        let asked = baria2.peer.send(mut w, 20, req.view_of(), deadline)
+        match asked {
+            .Ok(_) => {}
+            .Err(_) => return .Err(bad("cannot send a metadata request")),
+        }
+        let want = std.num.min(PIECE, total_size - p * PIECE)
+        let filled: u64 = 0
+        let tries: u64 = 0
+        while filled == 0 && tries < 32 {
+            let received = baria2.peer.recv(mut w, deadline)
+            let msg = match received {
+                .Ok(m) => m,
+                .Err(_) => return .Err(bad("peer closed during metadata transfer")),
+            }
+            tries += 1
+            if msg.id != 20 || msg.body.len() < 2 { continue }
+            if msg.body.view_of()[0] != ut_id { continue }
+            let got = dict_at(msg.body, 1) ?? { continue }
+            let (doc, end) = got
+            let root = doc.root.clone()
+            let kind = baria2.bencode.dict_get_int(doc, root.clone(), "msg_type") ?? { continue }
+            if kind == 2 { return .Err(bad("peer rejected the metadata request")) }
+            if kind != 1 { continue }
+            let idx = baria2.bencode.dict_get_int(doc, root, "piece") ?? { continue }
+            if idx.to_u64() != p { continue }
+            let body = msg.body.view_of()
+            if end > body.len() { continue }
+            let have = body.len() - end
+            let copy = std.num.min(have, want)
+            let j: u64 = 0
+            while j < copy {
+                data[p * PIECE + j] = body[end + j]
+                j += 1
+            }
+            filled = copy
+        }
+        if filled == 0 { return .Err(bad("metadata piece ${p} never arrived")) }
+        p += 1
+    }
+
+    let hash = std.crypto.sha1(data.view_of())
+    let i: u64 = 0
+    while i < 20 {
+        if hash[i] != info_hash[i] { return .Err(bad("metadata does not match the magnet hash")) }
+        i += 1
+    }
+    .Ok(data)
+}

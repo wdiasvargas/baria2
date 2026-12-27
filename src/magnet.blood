@@ -1,0 +1,145 @@
+namespace baria2.magnet
+
+/// What a `magnet:` link tells us before any peer is contacted.
+pub struct Link {
+    pub info_hash: [u8; 20],
+    pub name: Option<str>,
+    pub trackers: Vec<str>,
+    pub length: Option<u64>,
+    pub raw: str,
+}
+
+@derive(std.Show)
+pub struct MagnetError {
+    pub why: str,
+}
+
+fn bad(why: str) -> MagnetError {
+    MagnetError { why: why.clone() }
+}
+
+/// Parses `magnet:?xt=urn:btih:<hash>&dn=..&tr=..&tr=..`.
+pub fn parse(text: str) -> Result<Link, MagnetError> {
+    let raw = text.trim().clone()
+    if !raw.starts_with("magnet:?") {
+        return .Err(bad("not a magnet link"))
+    }
+    let query = raw[8..].clone()
+    let parts = query.split("&")
+    let hash: Option<[u8; 20]> = Option.None
+    let name: Option<str> = Option.None
+    let trackers: Vec<str> = Vec.new()
+    let length: Option<u64> = Option.None
+
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i].clone()
+        let eq = part.find("=") ?? { i += 1; continue }
+        let key = part[0..eq].clone()
+        let value = percent_decode(part[eq + 1..].clone())
+        if key == "xt" {
+            if value.starts_with("urn:btih:") {
+                let encoded = value[9..].clone()
+                let decoded = decode_hash(encoded)
+                match decoded {
+                    .Some(h) => hash = Option.Some(h),
+                    .None => return .Err(bad("magnet hash is neither 40-hex nor 32-base32")),
+                }
+            }
+        } else if key == "dn" {
+            name = Option.Some(value)
+        } else if key == "tr" {
+            trackers.push(value)
+        } else if key == "xl" {
+            let parsed_len: Result<u64, ()> = try { .Ok(std.num.parse_u64(value.trim())?) } catch { _ => .Err(()) }
+            match parsed_len { .Ok(v) => { length = Option.Some(v) }, .Err(_) => {} }
+        }
+        i += 1
+    }
+    let h = match hash {
+        .Some(h) => h,
+        .None => return .Err(bad("magnet link has no xt=urn:btih")),
+    }
+    .Ok(Link { info_hash: h, name, trackers, length, raw })
+}
+
+/// 40 hex characters or 32 base32 characters (RFC 4648, no padding).
+fn decode_hash(text: str) -> Option<[u8; 20]> {
+    if text.len() == 40 { return hex_decode(text) }
+    if text.len() == 32 { return base32_decode(text) }
+    .None
+}
+
+fn hex_val(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i32() }
+    if c >= 65 && c <= 70 { return (c - 55).to_i32() }
+    if c >= 97 && c <= 102 { return (c - 87).to_i32() }
+    -1
+}
+
+fn hex_decode(text: str) -> Option<[u8; 20]> {
+    let out = [0u8; 20]
+    let i: u64 = 0
+    while i < 20 {
+        let hi = hex_val(text.byte(i * 2))
+        let lo = hex_val(text.byte(i * 2 + 1))
+        if hi < 0 || lo < 0 { return .None }
+        out[i] = (hi * 16 + lo).to_u8()
+        i += 1
+    }
+    .Some(out)
+}
+
+fn base32_val(c: u8) -> i32 {
+    if c >= 65 && c <= 90 { return (c - 65).to_i32() }
+    if c >= 97 && c <= 122 { return (c - 97).to_i32() }
+    if c >= 50 && c <= 55 { return (c + 24).to_i32() }
+    -1
+}
+
+fn base32_decode(text: str) -> Option<[u8; 20]> {
+    let out = [0u8; 20]
+    let bit_pos: u64 = 0
+    let acc: u64 = 0
+    let acc_bits: u64 = 0
+    let oi: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let v = base32_val(text.byte(i))
+        if v < 0 { return .None }
+        acc = (acc << 5) | v.to_u64()
+        acc_bits += 5
+        if acc_bits >= 8 {
+            acc_bits -= 8
+            let byte = (acc >> acc_bits) & 255
+            if oi < 20 { out[oi] = byte.to_u8() }
+            oi += 1
+        }
+        bit_pos += 5
+        i += 1
+    }
+    if oi < 20 { return .None }
+    .Some(out)
+}
+
+/// Percent-decoding of a query component (`%XX`).
+fn percent_decode(text: str) -> str {
+    if !text.contains("%") && !text.contains("+") { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 37 && i + 2 < text.len() {
+            let hi = hex_val(text.byte(i + 1))
+            let lo = hex_val(text.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte((hi * 16 + lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        if c == 43 { out.push_byte(32) } else { out.push_byte(c) }
+        i += 1
+    }
+    out.to_str() ?? { text.clone() }
+}

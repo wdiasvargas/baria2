@@ -1,0 +1,232 @@
+# baria2
+
+A small, fast `aria2c` work-alike for **HTTP/1.1 multi-connection downloads** and
+**BitTorrent** — `.torrent` files, magnet links, DHT and seeding — written in
+[Blood](https://github.com/anomalyco/blood), a pre-alpha systems language.
+
+```
+$ baria2 -x 8 -s 8 -d /tmp/dl https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.12.4.tar.xz
+baria2: url …/linux-6.12.4.tar.xz (141.3 MiB, ranges supported)
+[########################] 100.0%  141.3 MiB/141.3 MiB  9.6 MiB/s  conns=8
+baria2: done, sha256 matches the 8 ranges
+```
+
+The point is not to replace aria2c. It is a working, tested implementation of the protocols
+behind it — the range engine, the peer wire, the DHT — in a language with no runtime, no
+garbage collector, and no safety net, where every socket and every buffer has to be accounted
+for by hand.
+
+- ~5.1k lines of Blood across 19 modules, no C dependencies, no FFI shims.
+- HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
+- BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
+- 50 black-box tests that assert on bytes and exit codes, against local servers.
+
+## Contents
+
+- [Status](#status)
+- [Build](#build)
+- [Usage](#usage)
+- [Flags](#flags)
+- [Exit codes](#exit-codes)
+- [How it works](#how-it-works)
+- [Verification](#verification)
+- [Limitations](#limitations)
+- [Roadmap](#roadmap)
+- [Project layout](#project-layout)
+- [License](#license)
+
+## Status
+
+| Phase | Version | What landed |
+|---|---|---|
+| 1 | 0.1.0 | Range engine: `HEAD` pre-flight, `-s` segments over `-x` connections, resume (`-c`), redirects, chunked bodies, per-segment retry, progress |
+| 2 | 0.2.0 | HTTPS: TLS 1.3, `--ca-certificate`, SAN verification, ALPN pinned to `http/1.1` |
+| 3 | 0.3.0 | BitTorrent v1: `.torrent`, HTTP(S) trackers, peer protocol, SHA-1 per piece, multi-file |
+| 4 | 0.4.0 | Magnet links, BEP 9 metadata exchange, DHT (BEP 5) |
+| 5 | 0.5.0 | Community tracker list, cached and merged into every torrent |
+| 6 | 0.6.0 | Seeding: inbound listener, unchoke slots, disk-backed uploads, `--seed-time` |
+
+Working on macOS (arm64) with Blood `0.0.25`. The suite is green:
+
+```
+$ make test
+passed: 50   failed: 0
+```
+
+## Build
+
+Blood is pre-alpha and changes between releases; this tree is pinned to `0.0.25`.
+
+```sh
+curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+make            # release build + strip -> bin/baria2
+make check      # type and effect checking
+make test       # black-box suite
+make bench      # 100 MiB comparison against aria2c and curl (optional)
+```
+
+## Usage
+
+```sh
+# one URL, eight connections, eight segments
+baria2 -x 8 -s 8 -d /tmp/dl https://mirror/file.iso
+
+# resume an interrupted download
+baria2 -c -d /tmp/dl https://mirror/file.iso
+
+# several URLs at once, four concurrent downloads
+baria2 -j 4 -d /tmp/dl https://a/1.iso https://a/2.iso https://a/3.iso
+
+# a torrent, from disk or over HTTP
+baria2 -d /tmp/iso debian.torrent
+baria2 -d /tmp/iso https://host/file.torrent
+
+# a magnet link (trackers first, DHT when they fail)
+baria2 -d /tmp/dl "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10"
+
+# seed what you have: verify from disk, serve for an hour
+baria2 -d /tmp/iso --seed-time 60 --listen-port 6881 debian.torrent
+
+# a private CA
+baria2 --ca-certificate ./ca.pem https://internal/file.bin
+```
+
+## Flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-x, --max-connection-per-server=<N>` | 8 (max 16) | connections per file when the server supports `Accept-Ranges` |
+| `-s, --split=<N>` | 8 | segments to split the file into |
+| `-c, --continue` | off | resume from `<file>.baria2` |
+| `-d, --dir=<DIR>` | `.` | output directory |
+| `-o, --out=<FILE>` | URL basename | output file name inside `DIR` |
+| `-j, --max-concurrent-downloads=<N>` | 4 | URLs downloaded at the same time |
+| `--min-split-size=<BYTES>` | 524288 | do not split files smaller than this |
+| `--ca-certificate=<FILE>` | system roots | trust this PEM bundle instead |
+| `--max-peers=<N>` | 20 | simultaneous BitTorrent peers |
+| `--listen-port=<N>` | 6881 | inbound port for seeding (`0` = any) |
+| `--seed-time=<MIN>` | 0 | keep seeding this long after completion |
+| `--max-uploads=<N>` | 4 | peers unchoked at once |
+| `--dht-bootstrap=<host:port,...>` | public routers | DHT entry points |
+| `--tracker-list=<URL\|FILE>` | `cf.trackerslist.com` | extra trackers merged into every torrent |
+| `--no-default-trackers` | off | keep only the torrent's own trackers |
+| `-q, --quiet` | off | no progress output |
+
+Both `--flag=value` and `--flag value` are accepted, as are glued short forms (`-x8`, `-s4`).
+
+## Exit codes
+
+Compatible with aria2c, so wrappers and cron jobs keep working:
+
+| Code | Meaning |
+|---|---|
+| 0 | success |
+| 2 | bad command line, invalid flag, timeout |
+| 3 | malformed URL or resource not found (`404`) |
+| 6 | network problem, DNS failure, TLS rejection |
+| 7 | download incomplete, peer failure |
+| 9 | disk or write error |
+| 18 | file size does not match `Content-Length` |
+
+## How it works
+
+```
+main.blood ──► download.blood ──► segment.blood ──► worker.blood ──► http.blood ──► net.blood
+           └─► torrent_engine.blood ──► tracker / dht / peer / seeder ──► pieces.blood
+```
+
+Two engines share one transport layer: `net.open` returns the same buffered socket whether
+the connection is plain or TLS, so the HTTP parser, the range engine, the tracker client and
+the peer wire never branch on transport.
+
+Design points worth calling out:
+
+- **Spans, not re-encoding.** `info_hash` is the SHA-1 of the published bytes of the `info`
+  dictionary, so the bencode decoder keeps `(start, len)` spans and hashes the original buffer.
+- **Offsets, not buffers.** Segments and pieces are written with positioned writes into the
+  final file; a piece spanning two files of a multi-file torrent is split across them.
+- **Verify before writing.** A piece is hashed and only then stored; a bad piece goes back on
+  the queue instead of onto disk.
+- **Shared state, one source of truth.** Downloader and uploader read the same per-piece state,
+  which is what lets a restart resume and a complete torrent seed without re-downloading.
+
+More detail: [`docs/architecture.md`](docs/architecture.md),
+[`docs/protocols.md`](docs/protocols.md).
+
+## Verification
+
+Every row was produced by running the binary and comparing bytes, exit codes or published
+checksums — no mocks, no assertions on log text.
+
+| Scenario | Result |
+|---|---|
+| 100 MiB, `-x 8 -s 8` | 8 concurrent `206` responses, byte-exact, exit 0 |
+| 5 runs of the same 100 MiB file | 5/5 identical SHA-256 |
+| `-x 1 -s 1` | byte-exact |
+| `--flag=value`, `--flag value`, `-x4 -s4` | all accepted |
+| Server without ranges | one connection, byte-exact |
+| Unknown length + chunked encoding | decoded, byte-exact |
+| `302` and three chained `302`s | followed, byte-exact |
+| `kill -9` mid-download, then `-c` | resumed from the control file, byte-exact |
+| Server drops the body mid-segment | reconnected and finished, byte-exact |
+| `404` / unresolvable host / bad flag / no URL | exit 3 / 6 / 2 / 2 |
+| TLS 1.3 server, `--ca-certificate` | ranged, chunked and 302 downloads byte-exact |
+| Untrusted certificate | refused, exit 6 |
+| **HTTPS, kernel.org, 141 MB** | matches the published `sha256`; 14.8 s vs aria2c 16.3 s vs curl 24.4 s |
+| BitTorrent, single-file torrent | every piece SHA-1 verified, bytes identical |
+| BitTorrent, three-file torrent | pieces straddle file boundaries and reassemble exactly |
+| BitTorrent, corrupted piece | rejected, reported incomplete (exit 7) |
+| Magnet + tracker | metadata via `ut_metadata`, bytes identical |
+| Magnet, DHT only (no tracker) | `get_peers` finds the peer, download identical |
+| Magnet with an invalid hash | rejected, exit 3 |
+| Seeding to a second peer | 16/16 pieces served, SHA-256 identical to the source |
+| Seeding a torrent already on disk | verified from disk and served, no re-download |
+| Community tracker list | 140 entries parsed, 55 usable HTTP(S) trackers merged, 37 peers on a live torrent |
+| DHT against the live network | 103 peers for a popular hash in one lookup |
+
+`make bench` and the TLS fixtures skip gracefully when `aria2c` or a TLS 1.3-capable Python is
+missing.
+
+## Limitations
+
+- **Blood's TLS stack is pre-alpha and unaudited.** This is a laboratory client; the parsing
+  and protocol code is careful, the crypto underneath is not something to trust with secrets.
+- TLS 1.3 only (no 1.2 fallback), no session resumption, so each segment connection pays a
+  handshake; RSA trust anchors only.
+- BitTorrent is v1 only: no v2/hybrid torrents, no UDP or WebSocket trackers, no PEX, no
+  endgame, no rarest-first picking, no encryption (MSE/PE).
+- The DHT is per-run and read-only: no node-table persistence, no `announce_peer`.
+- Choking is a fixed slot count (`--max-uploads`), not tit-for-tat.
+- No HTTP proxy support, no credential handling, no `--input-file` batch mode.
+- Real-swarm behaviour depends on peers actually being reachable; a lookup can return dozens
+  of peers that are all behind NAT.
+
+## Roadmap
+
+- `--input-file` batch downloads and per-download checksum verification.
+- UDP trackers (BEP 15) and `announce_peer`, so the DHT node can contribute.
+- Rarest-first piece picking and an endgame mode.
+- Rate limits (`--max-overall-download-limit`) and a JSON-RPC surface.
+- Windows/ARM Linux CI once the toolchain supports those targets reliably.
+
+## Project layout
+
+```
+main.blood              entry point and dispatch
+package.blood           package metadata, deps and capability grants
+src/                    the engine, one responsibility per module
+tests/                  fixtures (HTTP server, seeder, leecher) and the suite
+docs/                   architecture, protocols, testing, performance
+.github/workflows/ci.yml   check + build + suite
+```
+
+## Contributing
+
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md). Short version: `make check`, `make test`, assert on
+bytes or exit codes, and keep the fixtures deterministic.
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

@@ -1,0 +1,481 @@
+namespace baria2.download
+
+/// One download's paths.
+struct Paths {
+    target: str,
+    part: str,
+    state: str,
+}
+
+/// Shared state a segment worker needs, plus its own refcounted handles.
+struct WorkSet {
+    counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>,
+    segments: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>,
+    queue: std.sync.Shared<std.sync.Mutex<u64>>,
+    errors: std.sync.Shared<std.sync.Mutex<Vec<(u16, str)>>>,
+}
+
+/// Runs one URL end to end and returns its aria2c-compatible exit code.
+pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let outcome: Result<(), baria2.worker.Failure> = try { .Ok(attempt(text, cfg, policy)?) } catch {
+        baria2.worker.Failure { code, message } => .Err(baria2.worker.failure_public(code, message)),
+        std.Malformed { .. } => .Err(baria2.worker.failure_public(3, "malformed URL: ${text}")),
+    }
+    match outcome {
+        .Ok(_) => 0u16,
+        .Err(f) => {
+            if !cfg.quiet { std.sys.Stdio.eprintln("baria2: ${f.message}") }
+            f.code
+        }
+    }
+}
+
+/// Reads `--ca-certificate` once; every request clones this policy.
+pub fn policy_from(cfg: baria2.cli.Config) -> Result<baria2.net.TlsPolicy, ()> needs { std.sys.Fs } {
+    match cfg.ca_certificate {
+        .Some(path) => {
+            let loaded: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(path)?) } catch { _ => .Err(()) }
+            match loaded {
+                .Ok(bytes) => .Ok(baria2.net.TlsPolicy { ca_pem: Option.Some(bytes) }),
+                .Err(_) => .Err(()),
+            }
+        }
+        .None => .Ok(baria2.net.TlsPolicy { ca_pem: Option<Vec<u8>>.None }),
+    }
+}
+
+/// Drains the command line in batches of `-j` connections.
+pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let made: Result<(), ()> = try { .Ok(std.sys.Fs.make_dir_all(cfg.dir)?) } catch { _ => .Err(()) }
+    match made {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Stdio.eprintln("baria2: cannot create output directory '${cfg.dir}'")
+            return 9u16
+        }
+    }
+    let policy = match policy_from(cfg) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("baria2: cannot read --ca-certificate")
+            return 2u16
+        }
+    }
+    let worst: u16 = 0
+    let start: u64 = 0
+    let count = cfg.urls.len()
+    while start < count {
+        let stop = std.num.min(start + cfg.max_concurrent, count)
+        let codes = Vec.new()
+        scope {
+            let i = start
+            while i < stop {
+                let code = run_one(cfg.urls[i].clone(), cfg, policy.clone())
+                codes.push(code)
+                i += 1
+            }
+        }
+        let j: u64 = 0
+        while j < codes.len() {
+            let c = codes[j]
+            if c != 0 && worst == 0 { worst = c }
+            j += 1
+        }
+        start = stop
+    }
+    worst
+}
+
+fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {
+    let u = baria2.url.parse(text)?
+    let meta = baria2.worker.probe(u.clone(), policy.clone())?
+    let name = baria2.worker.output_name(u.clone(), cfg.out.clone())
+    let target = std.path.join(cfg.dir, name)
+    let p = Paths { target: target.clone(), part: "${target}.part".clone(), state: "${target}.baria2".clone() }
+    let have_length = meta.total.is_some()
+    let total = meta.total ?? { 0 }
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: ${u.text} -> ${p.target} (${describe(meta)})")
+    }
+    let saved = resume_state(p, cfg.resume, meta.total, meta.etag.clone(), meta.last_modified.clone())
+    if meta.ranges && have_length && total > 0 {
+        segmented(u, p, meta, total, saved, cfg, policy)?
+        return ()
+    }
+    streamed(u, p, meta, total, have_length, saved, cfg, policy)?
+}
+
+fn describe(meta: baria2.worker.Meta) -> str {
+    let range_txt = if meta.ranges { "ranges: yes" } else { "ranges: no" }
+    let size = match meta.total {
+        .Some(n) => "${baria2.progress.scale(n)}",
+        .None => "unknown length".clone(),
+    }
+    "${size}, ${range_txt}"
+}
+
+fn resume_state(p: Paths, wanted: bool, total: Option<u64>, etag: Option<str>, last_modified: Option<str>) -> Option<baria2.segment.State> needs { std.sys.Fs } {
+    if !wanted { return .None }
+    let have_state = exists(p.state)
+    if !have_state { return .None }
+    let have_part = exists(p.part)
+    if !have_part { return .None }
+    let text = std.sys.Fs.read_text(p.state) ?? { return .None }
+    let state = baria2.segment.decode(text) ?? { return .None }
+    match total {
+        .Some(t) => {
+            if !baria2.segment.resume_allowed(state, t, etag, last_modified) { return .None }
+            .Some(state)
+        }
+        .None => .None,
+    }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, ()> = try { .Ok(std.sys.Fs.exists(path)?) } catch { _ => .Err(()) }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+fn prepare_part(part: str, total: u64, resumed: bool) -> () needs { std.sys.Fs } fails { baria2.worker.Failure } {
+    let opened: Result<std.os.Fd, baria2.worker.Failure> = try { .Ok(std.sys.Fs.open(part, std.sys.OpenHow.ReadWriteCreate)?) } catch {
+        _ => .Err(baria2.worker.failure_public(9, "cannot create ${part}")),
+    }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(e) => fail e,
+    }
+    if !resumed {
+        let trunc: Result<(), baria2.worker.Failure> = try { .Ok(std.sys.Fs.truncate(fd, total)?) } catch {
+            _ => .Err(baria2.worker.failure_public(9, "cannot pre-allocate ${part}")),
+        }
+        match trunc {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn segmented(
+    u: baria2.url.Url,
+    p: Paths,
+    meta: baria2.worker.Meta,
+    total: u64,
+    saved: Option<baria2.segment.State>,
+    cfg: baria2.cli.Config,
+    policy: baria2.net.TlsPolicy,
+) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { baria2.worker.Failure } {
+    let plan = baria2.segment.plan(total, cfg.split, cfg.min_split_size, cfg.max_conn_per_server)
+    let resumed = saved.is_some()
+    let segments: Vec<baria2.segment.Segment> = match saved {
+        .Some(st) => st.segments.clone(),
+        .None => plan.segments.clone(),
+    }
+    let nseg = segments.len()
+    let conns = std.num.min(plan.connections, nseg)
+    prepare_part(p.part, total, resumed)?
+
+    let base = std.sync.Shared.new_mutex(baria2.progress.new_counters())
+    let seg_base = std.sync.Shared.new_mutex(segments.clone())
+    let queue_base = std.sync.Shared.new_mutex<u64>(0)
+    let err_base = std.sync.Shared.new_mutex(Vec.new())
+    let started = std.perf.now_ns()
+
+    let summary = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let k: u64 = 0
+        while k < conns {
+            tasks.push_linear(fork {
+                let counters = base.share()
+                let segs = seg_base.share()
+                let q = queue_base.share()
+                let errs = err_base.share()
+                let part = p.part.clone()
+                let url = u.clone()
+                let tls = policy.clone()
+                bridge(part, url, counters, segs, q, nseg, errs, tls)
+            })
+            k += 1
+        }
+        let last_ns = started
+        let last_bytes = 0
+        let ticks: u64 = 0
+        while true {
+            let snap = baria2.progress.read(base)
+            if snap.failed != 0 || snap.segs >= nseg { break }
+            let now = std.perf.now_ns()
+            let elapsed = if now > last_ns { now - last_ns } else { 1 }
+            let speed = (snap.bytes - last_bytes) * 1000000000 / elapsed
+            if !cfg.quiet {
+                out("\r${baria2.progress.render(snap.bytes, total, speed, snap.conns)}")
+            }
+            last_ns = now
+            last_bytes = snap.bytes
+            ticks += 1
+            // Persist the control file about once per second so even `kill -9`
+            // leaves a resumable state, like aria2c does.
+            if ticks == 1 || ticks % 8 == 0 { checkpoint(p, total, meta, seg_base) }
+            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(120))?) } catch { _ => .Ok(()) }
+        }
+        join_all(tasks)
+        (baria2.progress.read(base), read_errors(err_base))
+    }
+    let snap = summary.0
+    let failures = summary.1
+
+    if snap.failed != 0 {
+        let current = std.sync.Shared.with_mutex(seg_base, { v => v.clone() })
+        let text = baria2.segment.encode(total, meta.etag.clone(), meta.last_modified.clone(), current.view_of())
+        std.sync.Shared.release_mutex(move base)
+        std.sync.Shared.release_mutex(move seg_base)
+        std.sync.Shared.release_mutex(move queue_base)
+        std.sync.Shared.release_mutex(move err_base)
+        persist(p.state, text)
+        if !cfg.quiet { out("\n") }
+        fail first_failure(failures, snap.failed.to_u16())
+    }
+
+    std.sync.Shared.release_mutex(move base)
+    std.sync.Shared.release_mutex(move seg_base)
+    std.sync.Shared.release_mutex(move queue_base)
+    std.sync.Shared.release_mutex(move err_base)
+    if !cfg.quiet {
+        out("\r${baria2.progress.render(total, total, 0, 0)}\n")
+    }
+    match finalize(p, total, cfg.quiet) {
+        .Ok(_) => {}
+        .Err(f) => fail f,
+    }
+}
+
+fn persist(path: str, text: str) needs { std.sys.Fs } {
+    let wrote: Result<(), ()> = try { .Ok(std.sys.write_text(path, text)?) } catch { _ => .Err(()) }
+    match wrote {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Single-segment control file for the streaming path.
+fn write_stream_state(p: Paths, total: u64, meta: baria2.worker.Meta, done: u64) needs { std.sys.Fs } {
+    let segs = Vec.new()
+    segs.push(baria2.segment.Segment { index: 0, start: 0, end: total - 1, done: std.num.min(done, total) })
+    let text = baria2.segment.encode(total, meta.etag.clone(), meta.last_modified.clone(), segs.view_of())
+    persist(p.state, text)
+}
+
+/// Writes the per-segment progress snapshot used by `-c`.
+fn checkpoint(p: Paths, total: u64, meta: baria2.worker.Meta, segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>) needs { std.sys.Fs } {
+    let current = std.sync.Shared.with_mutex(segs, { v => v.clone() })
+    let text = baria2.segment.encode(total, meta.etag.clone(), meta.last_modified.clone(), current.view_of())
+    persist(p.state, text)
+}
+
+fn streamed(
+    u: baria2.url.Url,
+    p: Paths,
+    meta: baria2.worker.Meta,
+    total: u64,
+    have_length: bool,
+    saved: Option<baria2.segment.State>,
+    cfg: baria2.cli.Config,
+    policy: baria2.net.TlsPolicy,
+) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { baria2.worker.Failure } {
+    let part_bytes = size_of(p.part) ?? { 0 }
+    let start_at = if saved.is_some() { part_bytes } else { 0 }
+    let base = std.sync.Shared.new_mutex(baria2.progress.new_counters())
+    let err_base = std.sync.Shared.new_mutex(Vec.new())
+    let started = std.perf.now_ns()
+
+    let summary = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork {
+            let counters = base.share()
+            let errs = err_base.share()
+            let part = p.part.clone()
+            let url = u.clone()
+            let tls = policy.clone()
+            let r = baria2.worker.download_stream(part, url, start_at, meta.total, counters, tls)
+            match r {
+                .Ok(_) => baria2.progress.finish_segment(counters)
+                .Err(f) => {
+                    std.sync.Shared.with_mutex(errs, { mut v => { v.push((f.code, f.message.clone())) } })
+                    baria2.progress.fail_with(counters, f.code.to_u64())
+                }
+            }
+            std.sync.Shared.release_mutex(move counters)
+            std.sync.Shared.release_mutex(move errs)
+        })
+        let last_ns = started
+        let last_bytes = 0
+        let ticks: u64 = 0
+        while true {
+            let snap = baria2.progress.read(base)
+            if snap.failed != 0 || snap.segs >= 1 { break }
+            let now = std.perf.now_ns()
+            let elapsed = if now > last_ns { now - last_ns } else { 1 }
+            let speed = (snap.bytes - last_bytes) * 1000000000 / elapsed
+            if !cfg.quiet && have_length {
+                out("\r${baria2.progress.render(start_at + snap.bytes, total, speed, 1)}")
+            }
+            last_ns = now
+            last_bytes = snap.bytes
+            ticks += 1
+            if have_length && (ticks == 1 || ticks % 8 == 0) {
+                write_stream_state(p, total, meta, start_at + snap.bytes)
+            }
+            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(120))?) } catch { _ => .Ok(()) }
+        }
+        join_all(tasks)
+        (baria2.progress.read(base), read_errors(err_base))
+    }
+    let snap = summary.0
+    let failures = summary.1
+
+    if snap.failed != 0 {
+        std.sync.Shared.release_mutex(move base)
+        std.sync.Shared.release_mutex(move err_base)
+        if have_length {
+            let done = std.num.min(total, start_at + snap.bytes)
+            let segs = Vec.new()
+            segs.push(baria2.segment.Segment { index: 0, start: 0, end: total - 1, done })
+            let text = baria2.segment.encode(total, meta.etag.clone(), meta.last_modified.clone(), segs.view_of())
+            persist(p.state, text)
+        }
+        if !cfg.quiet { out("\n") }
+        fail first_failure(failures, snap.failed.to_u16())
+    }
+    std.sync.Shared.release_mutex(move base)
+    std.sync.Shared.release_mutex(move err_base)
+    // Without a declared length the finished file is the only source of truth.
+    let real_total = if have_length { total } else { size_of(p.part) ?? { 0 } }
+    if !cfg.quiet {
+        out("\r${baria2.progress.render(real_total, real_total, 0, 0)}\n")
+    }
+    match finalize(p, real_total, cfg.quiet) {
+        .Ok(_) => {}
+        .Err(f) => fail f,
+    }
+}
+
+fn size_of(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { _ => .Err(()) }
+    match opened {
+        .Ok(fd) => {
+            let sized: Result<u64, ()> = try { .Ok(std.sys.Fs.size(fd)?) } catch { _ => .Err(()) }
+            std.sys.Fs.close_quiet(move fd)
+            match sized {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// The fork target: pull segment indices until the queue is drained.
+fn bridge(
+    part: str,
+    u: baria2.url.Url,
+    move counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>,
+    move segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>,
+    move queue: std.sync.Shared<std.sync.Mutex<u64>>,
+    nseg: u64,
+    move errors: std.sync.Shared<std.sync.Mutex<Vec<(u16, str)>>>,
+    policy: baria2.net.TlsPolicy,
+) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    while true {
+        let idx = std.sync.Shared.with_mutex(queue, { mut c => {
+            let v = c
+            c += 1
+            v
+        } })
+        if idx >= nseg { break }
+        let seg = segment_at(segs, idx) ?? { break }
+        let outcome = baria2.worker.download_segment(part, u, seg, counters, segs, policy.clone())
+        match outcome {
+            .Ok(_) => {}
+            .Err(f) => {
+                std.sync.Shared.with_mutex(errors, { mut v => { v.push((f.code, f.message.clone())) } })
+                baria2.progress.fail_with(counters, f.code.to_u64())
+                break
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move segs)
+    std.sync.Shared.release_mutex(move queue)
+    std.sync.Shared.release_mutex(move counters)
+    std.sync.Shared.release_mutex(move errors)
+}
+
+fn segment_at(segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>, idx: u64) -> Option<baria2.segment.Segment> {
+    std.sync.Shared.with_mutex(segs, { v => {
+        let i: u64 = 0
+        while i < v.len() {
+            if v[i].index == idx { return .Some(v[i]) }
+            i += 1
+        }
+        .None
+    } })
+}
+
+fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    std.Vec.drain_with(move tasks, { move t => { let _ = std.tasks.Task.join_ok(move t) } })
+}
+
+/// Progress output: a failing stdout must never fail the download itself.
+fn out(s: str) needs { std.sys.Stdio } {
+    let r: Result<(), ()> = try { .Ok(std.sys.Stdio.write_out(s)?) } catch { _ => .Err(()) }
+    match r {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+fn read_errors(errs: std.sync.Shared<std.sync.Mutex<Vec<(u16, str)>>>) -> Vec<(u16, str)> {
+    std.sync.Shared.with_mutex(errs, { v => v.clone() })
+}
+
+fn first_failure(failures: Vec<(u16, str)>, fallback: u16) -> baria2.worker.Failure {
+    if failures.len() == 0 {
+        return baria2.worker.failure_public(fallback, "download failed")
+    }
+    let (code, message) = failures[0]
+    baria2.worker.failure_public(code, message.clone())
+}
+
+/// Size check, `.part` -> final rename, and control-file removal.
+fn finalize(p: Paths, total: u64, quiet: bool) -> Result<(), baria2.worker.Failure> needs { std.sys.Fs, std.sys.Stdio } {
+    match size_of(p.part) {
+        .Some(n) => {
+            if n != total {
+                return .Err(baria2.worker.failure_public(18, "file is ${n} bytes but ${total} were announced"))
+            }
+        }
+        .None => {}
+    }
+    let renamed: Result<(), baria2.worker.Failure> = try { .Ok(std.sys.Fs.rename(p.part, p.target)?) } catch {
+        _ => .Err(baria2.worker.failure_public(18, "cannot move ${p.part} to ${p.target}")),
+    }
+    match renamed {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    if exists(p.state) {
+        let removed: Result<(), ()> = try { .Ok(std.sys.Fs.remove(p.state)?) } catch { _ => .Err(()) }
+        match removed {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    if !quiet {
+        std.sys.Stdio.eprintln("baria2: saved ${p.target} (${baria2.progress.scale(total)})")
+    }
+    .Ok(())
+}

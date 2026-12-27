@@ -1,0 +1,57 @@
+# Changelog
+
+All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
+phase lands with tests that prove the behaviour end to end.
+
+## [0.6.0] - 2026-12-27
+
+### Added
+- **Seeding**: inbound listener (`--listen-port`), unchoke slots (`--max-uploads`), `request`
+  served straight from disk across file boundaries, `have` broadcasts on keep-alive, and a
+  `--seed-time` window that keeps the process serving after the download finishes.
+- Piece hash check on startup: a restart resumes, and a torrent already on disk can be seeded
+  without downloading it again.
+- `src/pieces.blood`: per-piece state shared by the downloader and the uploader.
+
+### Fixed
+- Peers are no longer asked for blocks before they unchoke us, and pieces are only claimed
+  when the peer's bitfield has them.
+- Inbound listeners are set non-blocking so the accept loop can observe the shutdown flag.
+
+## [0.5.0] - 2026-12-27
+
+### Added
+- **Community tracker list**: every torrent and magnet is widened with
+  `cf.trackerslist.com/all_aria2.txt` (aria2 `bt-tracker=` form), cached for a day in
+  `~/.cache/baria2/trackers.txt`, with `--tracker-list` and `--no-default-trackers`.
+- Tracker discovery skips `udp://` and `wss://` entries instead of spending its deadline on
+  schemes the client does not speak.
+
+## [0.4.0] - 2026-12-27
+
+### Added
+- **Magnet links**: `magnet:?xt=urn:btih:` with 40-hex or 32-base32 info hashes.
+- **DHT (BEP 5)**: KRPC over UDP, bootstrap, closest-first `get_peers` lookups, and
+  `--dht-bootstrap` to override the public routers.
+- **Metadata exchange (BEP 9/10)**: `ut_metadata` transfer, verified against the magnet hash,
+  fetched in parallel across up to 24 peers.
+
+## [0.3.0] - 2026-12-27
+
+### Added
+- **BitTorrent v1**: `.torrent` files from disk or HTTP(S), HTTP(S) trackers, peer wire
+  protocol, SHA-1 piece verification, multi-file layouts, parallel peers (`--max-peers`).
+
+## [0.2.0] - 2026-12-27
+
+### Added
+- **HTTPS**: TLS 1.3 through `pkg/tls`, system roots or `--ca-certificate`, ALPN limited to
+  `http/1.1`, hostname verification by SAN.
+- One transport type (`http.Socket`) for plain and TLS connections.
+
+## [0.1.0] - 2026-12-27
+
+### Added
+- **HTTP/1.1 range engine**: `HEAD` pre-flight, segmentation with `Range`, parallel
+  connections (`-x`), resume with a `.baria2` control file (`-c`), redirects, chunked bodies,
+  per-segment retry, aria2c-compatible exit codes, and a throttled progress display.

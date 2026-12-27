@@ -1,0 +1,16 @@
+Package {
+    name: "baria2"
+    version: "0.6.0"
+    entry: "baria2.main"
+    caps: [.Fs, .Net, .Clock, .Stdio, .Env, .Process, .Random, .Scheduler]
+    deps: [
+        // http supplies the plain-or-TLS buffered socket (http.Socket) we drive directly;
+        // baria2 keeps its own HTTP/1.1 parser and range engine.
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}

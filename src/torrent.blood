@@ -1,0 +1,252 @@
+namespace baria2.torrent
+
+/// One file inside the torrent, with the absolute offset its bytes start at.
+pub struct TFile {
+    pub path: str,
+    pub length: u64,
+    pub offset: u64,
+}
+
+pub struct Info {
+    pub name: str,
+    pub piece_length: u64,
+    pub pieces: Vec<[u8; 20]>,
+    pub total_length: u64,
+    pub files: Vec<TFile>,
+    pub multi: bool,
+    pub private: bool,
+}
+
+pub struct Meta {
+    pub trackers: Vec<str>,
+    pub info_hash: [u8; 20],
+    pub info: Info,
+}
+
+@derive(std.Show)
+pub struct TorrentError {
+    pub why: str,
+}
+
+fn bad(why: str) -> TorrentError {
+    TorrentError { why: why.clone() }
+}
+
+/// Parses a `.torrent`: bencode tree, `info_hash` over the raw `info` bytes, piece hashes,
+/// and the file layout (single-file or multi-file).
+pub fn parse(move bytes: Vec<u8>) -> Result<Meta, TorrentError> {
+    let doc = match bencode_parse(move bytes) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(bad("bencode: ${e.why} at ${e.at}")),
+    }
+    let root = doc.root.clone()
+    let info_value = match baria2.bencode.dict_get(doc, root.clone(), "info") {
+        .Some(v) => v,
+        .None => return .Err(bad("no 'info' dictionary")),
+    }
+    let info_span = match baria2.bencode.span_of(info_value.clone()) {
+        .Some(s) => s,
+        .None => return .Err(bad("'info' is not a dictionary")),
+    }
+    let info_hash = std.crypto.sha1(baria2.bencode.bytes_of(doc, info_span))
+    let trackers = trackers_of(doc, root)
+    if trackers.len() == 0 { return .Err(bad("torrent has no announce URL")) }
+    build(doc, info_value, info_hash, trackers)
+}
+
+/// Builds a torrent from the bare `info` dictionary — what a magnet link delivers through
+/// the metadata extension — verifying it against the hash the link named.
+pub fn from_info(move data: Vec<u8>, expected: [u8; 20], move trackers: Vec<str>) -> Result<Meta, TorrentError> {
+    let doc = match bencode_parse(move data) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(bad("metadata: ${e.why} at ${e.at}")),
+    }
+    let root = doc.root.clone()
+    let span = match baria2.bencode.span_of(root.clone()) {
+        .Some(s) => s,
+        .None => return .Err(bad("metadata is not a dictionary")),
+    }
+    let info_hash = std.crypto.sha1(baria2.bencode.bytes_of(doc, span))
+    let i: u64 = 0
+    while i < 20 {
+        if info_hash[i] != expected[i] { return .Err(bad("metadata hash does not match the magnet link")) }
+        i += 1
+    }
+    build(doc, root, info_hash, trackers)
+}
+
+fn build(doc: baria2.bencode.Doc, info_value: baria2.bencode.Value, info_hash: [u8; 20], move trackers: Vec<str>) -> Result<Meta, TorrentError> {
+    let name = match bencode_text(doc, info_span_value(doc, info_value.clone(), "name")) {
+        .Some(n) => n,
+        .None => return .Err(bad("torrent has no name")),
+    }
+    let piece_length = match piece_length_of(doc, info_value.clone()) {
+        .Some(v) if v > 0 => v,
+        _ => return .Err(bad("torrent has no piece length")),
+    }
+    let pieces_span = match baria2.bencode.dict_get_str(doc, info_value.clone(), "pieces") {
+        .Some(s) => s,
+        .None => return .Err(bad("torrent has no pieces")),
+    }
+    let pieces_raw = baria2.bencode.bytes_of(doc, pieces_span)
+    if pieces_raw.len() % 20 != 0 { return .Err(bad("'pieces' is not a multiple of 20 bytes")) }
+    let count = pieces_raw.len() / 20
+    if count == 0 { return .Err(bad("torrent has no pieces")) }
+    let pieces: Vec<[u8; 20]> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let h = [0u8; 20]
+        let j: u64 = 0
+        while j < 20 {
+            h[j] = pieces_raw[i * 20 + j]
+            j += 1
+        }
+        pieces.push(h)
+        i += 1
+    }
+    let private = match baria2.bencode.dict_get_int(doc, info_value.clone(), "private") {
+        .Some(v) => v == 1,
+        .None => false,
+    }
+    let (files, total, multi) = layout(doc, info_value, name.clone())
+    if files.len() == 0 { return .Err(bad("torrent lists no files")) }
+    let expect_pieces = (total + piece_length - 1) / piece_length
+    if expect_pieces != count {
+        return .Err(bad("piece count ${count} does not match ${expect_pieces} for ${total} bytes"))
+    }
+    .Ok(Meta { trackers, info_hash, info: Info { name, piece_length, pieces, total_length: total, files, multi, private } })
+}
+
+fn piece_length_of(doc: baria2.bencode.Doc, info: baria2.bencode.Value) -> Option<u64> {
+    let spaced = baria2.bencode.dict_get_int(doc, info.clone(), "piece length")
+    match spaced {
+        .Some(v) => .Some(v.to_u64()),
+        .None => {
+            let underscored = baria2.bencode.dict_get_int(doc, info, "piece_length")
+            match underscored {
+                .Some(v) => .Some(v.to_u64()),
+                .None => .None,
+            }
+        }
+    }
+}
+
+fn bencode_parse(move bytes: Vec<u8>) -> Result<baria2.bencode.Doc, baria2.bencode.BenError> {
+    baria2.bencode.parse(move bytes)
+}
+
+fn info_span_value(doc: baria2.bencode.Doc, info: baria2.bencode.Value, key: str) -> Option<baria2.bencode.Span> {
+    baria2.bencode.dict_get_str(doc, info, key)
+}
+
+fn bencode_text(doc: baria2.bencode.Doc, s: Option<baria2.bencode.Span>) -> Option<str> {
+    match s {
+        .Some(span) => baria2.bencode.text_of(doc, span),
+        .None => .None,
+    }
+}
+
+/// Builds the file list: `length` for a single file, `files` for a multi-file torrent.
+fn layout(doc: baria2.bencode.Doc, info: baria2.bencode.Value, name: str) -> (Vec<TFile>, u64, bool) {
+    let files: Vec<TFile> = Vec.new()
+    let single = baria2.bencode.dict_get_int(doc, info.clone(), "length")
+    if single.is_some() {
+        let len = single.unwrap_or(0)
+        if len <= 0 { return (files, 0, false) }
+        files.push(TFile { path: name.clone(), length: len.to_u64(), offset: 0 })
+        return (files, len.to_u64(), false)
+    }
+    let list = match baria2.bencode.dict_get(doc, info, "files") {
+        .Some(v) => baria2.bencode.list_items(v),
+        .None => return (files, 0, false),
+    }
+    let offset: u64 = 0
+    let i: u64 = 0
+    while i < list.len() {
+        let entry = list[i].clone()
+        let len = baria2.bencode.dict_get_int(doc, entry.clone(), "length") ?? { i += 1; continue }
+        if len < 0 { i += 1; continue }
+        let parts = match baria2.bencode.dict_get(doc, entry, "path") {
+            .Some(v) => baria2.bencode.list_items(v),
+            .None => Vec.new<baria2.bencode.Value>(),
+        }
+        let joined = std.bytes.Bytes.with_capacity(64)
+        let k: u64 = 0
+        while k < parts.len() {
+            if k > 0 { joined.push_byte(47) }
+            let piece = match parts[k].clone() {
+                .Str { at } => baria2.bencode.text_of(doc, at) ?? "",
+                _ => "",
+            }
+            joined.push_str(piece)
+            k += 1
+        }
+        let rel = joined.to_str() ?? "unnamed"
+        files.push(TFile { path: "${name}/${rel}", length: len.to_u64(), offset })
+        offset += len.to_u64()
+        i += 1
+    }
+    (files, offset, true)
+}
+
+/// `announce` first, then every `announce-list` entry, de-duplicated.
+fn trackers_of(doc: baria2.bencode.Doc, root: baria2.bencode.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let primary = bencode_text(doc, baria2.bencode.dict_get_str(doc, root.clone(), "announce"))
+    match primary {
+        .Some(u) => out.push(u),
+        .None => {}
+    }
+    let tiers = match baria2.bencode.dict_get(doc, root, "announce-list") {
+        .Some(v) => baria2.bencode.list_items(v),
+        .None => Vec.new<baria2.bencode.Value>(),
+    }
+    let i: u64 = 0
+    while i < tiers.len() {
+        let tier = baria2.bencode.list_items(tiers[i].clone())
+        let j: u64 = 0
+        while j < tier.len() {
+            let url = match tier[j].clone() {
+                .Str { at } => baria2.bencode.text_of(doc, at),
+                _ => Option<str>.None,
+            }
+            match url {
+                .Some(u) => {
+                    if !out.contains(u) { out.push(u) }
+                }
+                .None => {}
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Number of pieces.
+pub fn piece_count(t: Meta) -> u64 {
+    t.info.pieces.len()
+}
+
+/// Byte length of one piece (the last may be shorter).
+pub fn piece_len(t: Meta, index: u64) -> u64 {
+    let start = index * t.info.piece_length
+    if start >= t.info.total_length { return 0 }
+    let left = t.info.total_length - start
+    std.num.min(left, t.info.piece_length)
+}
+
+pub fn hex_hash(h: [u8; 20]) -> str {
+    let b = std.bytes.Bytes.with_capacity(40)
+    let i: u64 = 0
+    while i < 20 {
+        b.push_byte(hex_digit(h[i] / 16))
+        b.push_byte(hex_digit(h[i] % 16))
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}

@@ -1,0 +1,435 @@
+namespace baria2.dht
+
+/// Default routers; a real client keeps a node table on disk, this one bootstraps per run.
+pub const ROUTERS: str = "router.bittorrent.com,dht.transmissionbt.com,router.utorrent.com"
+
+@derive(std.Show)
+pub struct DhtError {
+    pub why: str,
+}
+
+fn bad(why: str) -> DhtError {
+    DhtError { why: why.clone() }
+}
+
+@derive(std.Eq)
+pub struct Node {
+    pub id: [u8; 20],
+    pub host: str,
+    pub port: u16,
+}
+
+/// One UDP socket plus the little state a lookup needs.
+pub struct Dht {
+    pub fd: std.os.Fd,
+    pub id: [u8; 20],
+    pub nodes: Vec<Node>,
+    pub tx: u8,
+    /// Diagnostics: datagrams sent, answers that matched our transaction id, last failure.
+    pub sent: u64,
+    pub recv: u64,
+    pub last_error: str,
+}
+
+fn be16(b: [u8], at: u64) -> u16 {
+    (b[at].to_u64() * 256 + b[at + 1].to_u64()).to_u16()
+}
+
+/// Compact node record: 20-byte id, 4-byte IPv4, 2-byte port.
+fn parse_nodes(raw: [u8]) -> Vec<Node> {
+    let out: Vec<Node> = Vec.new()
+    let i: u64 = 0
+    while i * 26 + 26 <= raw.len() {
+        let at = i * 26
+        let id = [0u8; 20]
+        let j: u64 = 0
+        while j < 20 {
+            id[j] = raw[at + j]
+            j += 1
+        }
+        let host = "${raw[at + 20]}.${raw[at + 21]}.${raw[at + 22]}.${raw[at + 23]}"
+        let port = be16(raw, at + 24)
+        if port > 0 && raw[at + 20] != 0 {
+            out.push(Node { id, host, port })
+        }
+        i += 1
+    }
+    out
+}
+
+/// Compact peer record: 4-byte IPv4, 2-byte port — the same shape trackers return.
+fn parse_values(raw: [u8]) -> Vec<baria2.tracker.Peer> {
+    let out: Vec<baria2.tracker.Peer> = Vec.new()
+    let i: u64 = 0
+    while i * 6 + 6 <= raw.len() {
+        let at = i * 6
+        let host = "${raw[at]}.${raw[at + 1]}.${raw[at + 2]}.${raw[at + 3]}"
+        let port = be16(raw, at + 4)
+        if port > 0 && raw[at] != 0 {
+            out.push(baria2.tracker.Peer { host, port })
+        }
+        i += 1
+    }
+    out
+}
+
+/// Opens the UDP socket (ephemeral port, non-blocking) and picks a random node id.
+pub fn start() -> Result<Dht, DhtError> needs { std.sys.Net, std.sys.Random } {
+    let made: Result<std.os.Fd, ()> = try { .Ok(std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?) } catch {
+        _ => .Err(()),
+    }
+    let fd = match made {
+        .Ok(f) => f,
+        .Err(_) => return .Err(bad("cannot open a UDP socket")),
+    }
+    let bound: Result<(), ()> = try {
+        .Ok(std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(0))?)
+    } catch { _ => .Err(()) }
+    match bound {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(bad("cannot bind the UDP socket"))
+        }
+    }
+    let _: Result<(), ()> = try { .Ok(std.sys.Net.set_nonblocking(fd, true)?) } catch { _ => .Err(()) }
+    let raw = std.sys.Random.bytes(20) ?? { Vec.filled(20, 0u8) }
+    let id = [0u8; 20]
+    let i: u64 = 0
+    while i < 20 {
+        id[i] = if i < raw.len() { raw[i] } else { 0 }
+        i += 1
+    }
+    .Ok(Dht { fd, id, nodes: Vec.new(), tx: 0, sent: 0, recv: 0, last_error: "" })
+}
+
+pub fn close(move d: Dht) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move d.fd)
+}
+
+/// Resolves `host:port` to a socket address, or raises.
+fn resolve(host: str, port: u16) -> Result<std.sys.SocketAddr, DhtError> needs { std.sys.Dns } {
+    // An IP literal never needs DNS; `Dns.resolve` may refuse it.
+    let literal: Result<std.sys.SocketAddr, ()> = try { .Ok(std.sys.SocketAddr.parse_ip(host, port)?) } catch {
+        _ => .Err(()),
+    }
+    match literal {
+        .Ok(addr) => return .Ok(addr),
+        .Err(_) => {}
+    }
+    let hosts: Result<Vec<str>, ()> = try { .Ok(std.sys.Dns.resolve(host)?) } catch { _ => .Err(()) }
+    let list = match hosts {
+        .Ok(h) => h,
+        .Err(_) => return .Err(bad("cannot resolve ${host}")),
+    }
+    let addrs: Result<Vec<std.sys.SocketAddr>, ()> = try { .Ok(std.sys.SocketAddr.from_dns(list, port)?) } catch {
+        _ => .Err(()),
+    }
+    match addrs {
+        .Ok(a) => {
+            if a.len() == 0 { return .Err(bad("no address for ${host}")) }
+            // The socket is IPv4; public routers also publish AAAA records, so pick a v4 one.
+            let i: u64 = 0
+            while i < a.len() {
+                if std.sys.SocketAddr.is_v4(a[i]) { return .Ok(a[i]) }
+                i += 1
+            }
+            .Err(bad("no IPv4 address for ${host}"))
+        }
+        .Err(_) => .Err(bad("bad address for ${host}")),
+    }
+}
+
+fn next_tx(mut d: Dht) -> u8 {
+    d.tx += 1
+    if d.tx == 0 { d.tx = 1 }
+    d.tx
+}
+
+/// Two ASCII characters, so the transaction id is always `2:<xx>` (bencode needs the length).
+fn tx_tag(tx: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (tx / 16) % 16
+    let lo = tx % 16
+    let b = std.bytes.Bytes.with_capacity(2)
+    b.push_byte(digits.byte(hi.to_u64()))
+    b.push_byte(digits.byte(lo.to_u64()))
+    b.to_str() ?? "00"
+}
+
+/// `get_peers` query: `d1:ad2:id20:<id>9:info_hash20:<hash>e1:q9:get_peers1:t<tx>1:y1:qe`
+fn get_peers_query(id: [u8; 20], info_hash: [u8; 20], tx: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96)
+    b.push_str("d1:ad2:id20:")
+    b.push_bytes(id)
+    b.push_str("9:info_hash20:")
+    b.push_bytes(info_hash)
+    b.push_str("e1:q9:get_peers1:t2:")
+    b.push_str(tx_tag(tx))
+    b.push_str("1:y1:qe")
+    b.into_vec()
+}
+
+fn find_node_query(id: [u8; 20], target: [u8; 20], tx: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96)
+    b.push_str("d1:ad2:id20:")
+    b.push_bytes(id)
+    b.push_str("6:target20:")
+    b.push_bytes(target)
+    b.push_str("e1:q9:find_node1:t2:")
+    b.push_str(tx_tag(tx))
+    b.push_str("1:y1:qe")
+    b.into_vec()
+}
+
+/// Sends one datagram and waits for a response carrying the same transaction id.
+fn exchange(mut d: Dht, host: str, port: u16, query: Vec<u8>, tx: u8, wait_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    let addr = match resolve(host, port) {
+        .Ok(a) => a,
+        .Err(_) => return .None,
+    }
+    let sent: Result<u64, ()> = try { .Ok(std.sys.Net.send_to(d.fd, addr, query.view_of())?) } catch { _ => .Err(()) }
+    match sent {
+        .Ok(_) => d.sent += 1,
+        .Err(_) => {
+            d.last_error = "send_to failed for ${host}:${port}"
+            return .None
+        }
+    }
+    let deadline = std.sys.Clock.now() + wait_ms * 1000000
+    while std.sys.Clock.now() < deadline {
+        let buf = std.bytes.Bytes.with_capacity(2048)
+        let step: Result<(), str> = try {
+            let _info = std.sys.Net.recv_from(d.fd, mut buf, 2048)?
+            .Ok(())
+        } catch { e => .Err("${e}") }
+        match step {
+            .Ok(_) => {
+                if buf.len() == 0 { continue }
+                if matches_tx(buf.view_of(), tx) {
+                    d.recv += 1
+                    return .Some(buf.into_vec())
+                }
+                if d.last_error == "" { d.last_error = "answer with a foreign tx" }
+            }
+            // WouldBlock: nothing arrived yet, keep waiting out the budget.
+            .Err(why) => {
+                d.last_error = why
+                let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(25))?) } catch { _ => .Err(()) }
+            }
+        }
+    }
+    .None
+}
+
+/// Cheap check that a response belongs to our transaction (`1:t<tx>` in the dict).
+fn matches_tx(raw: [u8], tx: u8) -> bool {
+    let tag = tx_tag(tx)
+    let a = tag.byte(0)
+    let b = tag.byte(1)
+    let i: u64 = 0
+    while i + 5 < raw.len() {
+        // "1:t" "2:" <two chars>
+        if raw[i] == 49 && raw[i + 1] == 58 && raw[i + 2] == 116 && raw[i + 3] == 50 && raw[i + 4] == 58 {
+            if raw[i + 5] == a && raw[i + 6] == b { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Pulls `nodes` and `values` out of a response.
+fn read_answer(move raw: Vec<u8>) -> (Vec<Node>, Vec<baria2.tracker.Peer>) {
+    let nodes: Vec<Node> = Vec.new()
+    let peers: Vec<baria2.tracker.Peer> = Vec.new()
+    let parsed = baria2.bencode.parse(raw)
+    let doc = match parsed {
+        .Ok(d) => d,
+        .Err(_) => return (nodes, peers),
+    }
+    let root = doc.root.clone()
+    let r = match baria2.bencode.dict_get(doc, root, "r") {
+        .Some(v) => v,
+        .None => return (nodes, peers),
+    }
+    let nodes_span = baria2.bencode.dict_get_str(doc, r.clone(), "nodes")
+    match nodes_span {
+        .Some(s) => {
+            let got = parse_nodes(baria2.bencode.bytes_of(doc, s))
+            let i: u64 = 0
+            while i < got.len() {
+                nodes.push(got[i].clone())
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    let values = baria2.bencode.dict_get(doc, r, "values")
+    match values {
+        .Some(v) => {
+            let items = baria2.bencode.list_items(v)
+            let i: u64 = 0
+            while i < items.len() {
+                let span = baria2.bencode.span_of(items[i].clone())
+                match span {
+                    .Some(s) => {
+                        let got = parse_values(baria2.bencode.bytes_of(doc, s))
+                        let j: u64 = 0
+                        while j < got.len() {
+                            peers.push(got[j].clone())
+                            j += 1
+                        }
+                    }
+                    .None => {}
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    (nodes, peers)
+}
+
+/// Asks the routers who they know, so the first `get_peers` has somewhere to go.
+pub fn bootstrap(mut d: Dht, wait_ms: u64, override: Option<str>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    let hosts: Vec<str> = match override {
+        .Some(list) => list.split(","),
+        .None => ROUTERS.split(","),
+    }
+    let i: u64 = 0
+    while i < hosts.len() {
+        let entry = hosts[i].clone()
+        let found: Result<u64, ()> = try { .Ok(entry.find(":")?) } catch { _ => .Err(()) }
+        let colon: Option<u64> = match found {
+            .Ok(c) => Option.Some(c),
+            .Err(_) => Option.None,
+        }
+        let host = match colon {
+            .Some(c) => entry[0..c].clone(),
+            .None => entry.clone(),
+        }
+        let port = match colon {
+            .Some(c) => {
+                let text = entry[c + 1..].clone()
+                let parsed: Result<u16, ()> = try { .Ok(std.num.parse_u64(text)?.to_u16()) } catch { _ => .Err(()) }
+                match parsed {
+                    .Ok(p) => p,
+                    .Err(_) => 6881,
+                }
+            }
+            .None => 6881,
+        }
+        let tx = next_tx(mut d)
+        let query = find_node_query(d.id, d.id, tx)
+        let answer = exchange(mut d, host, port, query, tx, wait_ms)
+        match answer {
+            .Some(raw) => {
+                let (nodes, _peers) = read_answer(raw)
+                add_nodes(mut d, nodes)
+            }
+            .None => {}
+        }
+        i += 1
+    }
+}
+
+fn add_nodes(mut d: Dht, incoming: Vec<Node>) {
+    let i: u64 = 0
+    while i < incoming.len() {
+        let candidate = incoming[i].clone()
+        if d.nodes.len() < 512 && !d.nodes.contains(candidate.clone()) {
+            d.nodes.push(candidate)
+        }
+        i += 1
+    }
+}
+
+/// XOR distance order: is `a` closer to `target` than `b`?
+fn closer(a: [u8; 20], b: [u8; 20], target: [u8; 20]) -> bool {
+    let i: u64 = 0
+    while i < 20 {
+        let da = a[i] ^ target[i]
+        let db = b[i] ^ target[i]
+        if da != db { return da < db }
+        i += 1
+    }
+    false
+}
+
+/// Keeps `list` sorted by distance to `target` (insertion sort; the list stays small).
+fn insert_sorted(mut list: Vec<Node>, move node: Node, target: [u8; 20]) {
+    let pos = list.len()
+    let i: u64 = 0
+    while i < list.len() {
+        if closer(node.id, list[i].id, target) {
+            pos = i
+            break
+        }
+        i += 1
+    }
+    let placed: Result<(), ()> = try {
+        list.insert(pos, node)?
+        .Ok(())
+    } catch { _ => .Err(()) }
+    match placed {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Closest-first `get_peers`: ask the node nearest the target, fold in what it returns,
+/// and repeat while the frontier improves. This is what makes a public DHT converge —
+/// a breadth-first sweep over random nodes almost never meets a peer.
+pub fn get_peers(mut d: Dht, info_hash: [u8; 20], budget: u64, wait_ms: u64) -> Vec<baria2.tracker.Peer> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    let peers: Vec<baria2.tracker.Peer> = Vec.new()
+    let frontier: Vec<Node> = Vec.new()
+    let seed = d.nodes.clone()
+    let s: u64 = 0
+    while s < seed.len() {
+        insert_sorted(mut frontier, seed[s].clone(), info_hash)
+        s += 1
+    }
+    let queried: Vec<str> = Vec.new()
+    let asked: u64 = 0
+    while asked < budget && frontier.len() > 0 {
+        // closest node we have not talked to yet
+        let target_node: Option<Node> = Option.None
+        let i: u64 = 0
+        while i < frontier.len() {
+            let key = "${frontier[i].host}:${frontier[i].port}"
+            if !queried.contains(key.clone()) {
+                target_node = Option.Some(frontier[i].clone())
+                break
+            }
+            i += 1
+        }
+        let node = match target_node {
+            .Some(n) => n,
+            .None => break,
+        }
+        queried.push("${node.host}:${node.port}")
+        asked += 1
+        let tx = next_tx(mut d)
+        let query = get_peers_query(d.id, info_hash, tx)
+        let answer = exchange(mut d, node.host, node.port, query, tx, wait_ms)
+        match answer {
+            .Some(raw) => {
+                let (nodes, found) = read_answer(raw)
+                let k: u64 = 0
+                while k < nodes.len() {
+                    insert_sorted(mut frontier, nodes[k].clone(), info_hash)
+                    k += 1
+                }
+                let j: u64 = 0
+                while j < found.len() {
+                    peers.push(found[j].clone())
+                    j += 1
+                }
+            }
+            .None => {}
+        }
+        // The DHT is deep; a handful of distinct peers is plenty to start downloading.
+        if peers.len() >= 32 { break }
+    }
+    peers
+}

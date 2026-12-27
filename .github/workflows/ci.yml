@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Blood is pre-alpha and installs to ~/.blood/bin. The compiler version is pinned in
+      # package.lock; if the installer's HEAD moves ahead of it, pin the tag here instead.
+      - name: Install the Blood toolchain
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Toolchain version
+        run: blood --version
+
+      - name: Check
+        run: blood check
+
+      - name: Build (release + strip)
+        run: make
+
+      - name: Functional suite
+        run: bash tests/run_tests.sh

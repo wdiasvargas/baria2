@@ -1,0 +1,308 @@
+namespace baria2.net
+
+const NOFIND: u64 = 18446744073709551615
+
+/// `http.Socket` treats this as "wait without a deadline".
+const NO_DEADLINE: u64 = 18446744073709551615
+/// Per-read timeout: a stalled peer or tracker must fail, not hang.
+const READ_TIMEOUT_MS: u64 = 45000
+
+/// Resolves `host` (IP literal or DNS name) and returns the first address that connects.
+/// TCP_NODELAY and SIGPIPE suppression are applied by `std.sys.Net.connect`.
+pub fn dial(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.sys.DnsError } {
+    let as_ip = try { std.sys.IpAddr.parse(host)? }
+    match as_ip {
+        .Ok(ip) => {
+            return std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), Option<std.os.Timespec>.None)?
+        }
+        .Err(_) => {}
+    }
+    let hosts = std.sys.Dns.resolve(host)?
+    if hosts.len() == 0 { fail std.sys.DnsError.NotFound { host: host.clone() } }
+    let addrs = std.sys.SocketAddr.from_dns(hosts, port) ?? { fail std.sys.DnsError.NotFound { host: host.clone() } }
+    let i: u64 = 0
+    let last_err: Option<std.sys.IoError> = Option.None
+    while i < addrs.len() {
+        let attempt = try { std.sys.Net.connect(addrs[i], Option<std.os.Timespec>.None)? }
+        match attempt {
+            .Ok(fd) => return fd,
+            .Err(e) => { last_err = Option.Some(e) }
+        }
+        i += 1
+    }
+    match last_err {
+        .Some(e) => fail e,
+        .None => fail std.sys.IoError.with_path(std.sys.io(.Other { code: 0 }, "connect"), "connect"),
+    }
+}
+
+pub fn close(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Buffered reader over a socket, used for response heads and body streaming.
+pub struct Reader {
+    pub sock: http.Socket,
+    buf: std.bytes.Bytes,
+    pos: u64,
+}
+
+pub fn reader(move sock: http.Socket) -> Reader {
+    Reader { sock, buf: std.bytes.Bytes.with_capacity(65536), pos: 0 }
+}
+
+fn pending(r: Reader) -> u64 {
+    r.buf.len() - r.pos
+}
+
+/// Drops the consumed prefix so the buffer can be refilled.
+fn compact(mut r: Reader) {
+    if r.pos == 0 { return }
+    if r.pos >= r.buf.len() {
+        r.buf.clear()
+        r.pos = 0
+        return
+    }
+    let rest = std.bytes.Bytes.with_capacity(pending(r))
+    rest.push_bytes(r.buf.view_of()[r.pos..])
+    r.buf.clear()
+    r.buf.push_bytes(rest.view_of())
+    r.pos = 0
+}
+
+/// One read from the socket onto the buffer. Returns 0 at EOF.
+pub fn fill(mut r: Reader) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if pending(r) > 0 { return pending(r) }
+    r.pos = 0
+    r.buf.clear()
+    // A stalled peer must not wedge the download forever.
+    let deadline = http.read_deadline(std.sys.Clock.now(), READ_TIMEOUT_MS)
+    let step: Result<u64, std.sys.IoError> = try { .Ok(http.Socket.read(mut r.sock, mut r.buf, 65536, deadline)?) } catch {
+        std.sys.IoError { .. } => .Err(eof("socket read failed")),
+        _ => .Err(eof("TLS read failed")),
+    }
+    match step {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+/// Reads one CRLF/LF-terminated line (without the terminator) into `out`.
+/// Returns the line length, or raises `Malformed` if `limit` is exceeded.
+pub fn read_line(mut r: Reader, mut out: std.bytes.Bytes, limit: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let total: u64 = 0
+    while total < limit {
+        if pending(r) == 0 {
+            let got = fill(mut r)?
+            if got == 0 { return total }
+        }
+        let avail = r.buf.view_of()[r.pos..]
+        let nl = index_of(avail, 10)
+        if nl != NOFIND {
+            let take = nl
+            out.push_bytes(avail[0..take])
+            r.pos += take + 1
+            // strip an optional CR before the LF
+            let n = out.len()
+            if n > 0 && out.view_of()[n - 1] == 13 { out.truncate(n - 1) }
+            return out.len()
+        }
+        out.push_bytes(avail)
+        total += avail.len()
+        r.pos = r.buf.len()
+    }
+    fail eof("line too long")
+}
+
+/// Reads the response head (status line + headers) and leaves any body bytes already
+/// received in the reader's buffer, untouched.
+pub fn read_head_bytes(mut r: Reader, limit: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.with_capacity(1024)
+    while head.len() < limit {
+        if pending(r) == 0 {
+            let got = fill(mut r)?
+            if got == 0 { fail eof("connection closed before the response head was complete") }
+        }
+        let avail = r.buf.view_of()[r.pos..]
+        let k = head_end(avail)
+        if k != NOFIND {
+            head.push_bytes(avail[0..k])
+            r.pos += k
+            return head
+        }
+        head.push_bytes(avail)
+        r.pos = r.buf.len()
+    }
+    fail eof("response head over limit")
+}
+
+/// A truncated/failed read, expressed as an I/O error so callers keep one failure type.
+fn eof(what: str) -> std.sys.IoError {
+    std.sys.IoError.with_path(std.sys.io(.UnexpectedEof, what), what)
+}
+
+/// Index just past the CRLFCRLF that ends a head, or NOFIND.
+fn head_end(b: [u8]) -> u64 {
+    if b.len() < 4 { return NOFIND }
+    let i: u64 = 3
+    while i < b.len() {
+        if b[i] == 10 && b[i - 1] == 13 && b[i - 2] == 10 && b[i - 3] == 13 { return i + 1 }
+        i += 1
+    }
+    NOFIND
+}
+
+fn contains_head_end(b: [u8]) -> bool {
+    let i: u64 = 3
+    while i < b.len() {
+        if b[i] == 10 && b[i - 1] == 13 && i >= 3 {
+            if b[i - 2] == 10 && (i >= 4 && b[i - 3] == 13) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+fn index_of(b: [u8], needle: u8) -> u64 {
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == needle { return i }
+        i += 1
+    }
+    NOFIND
+}
+
+/// Body read: drain what the head already buffered, then read from the socket.
+pub fn read_into(mut r: Reader, mut out: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let have = pending(r)
+    if have > 0 {
+        let take = std.num.min(have, max)
+        out.push_bytes(r.buf.view_of()[r.pos..r.pos + take])
+        r.pos += take
+        return take
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), READ_TIMEOUT_MS)
+    let step: Result<u64, std.sys.IoError> = try { .Ok(http.Socket.read(mut r.sock, mut out, max, deadline)?) } catch {
+        std.sys.IoError { .. } => .Err(eof("socket read failed")),
+        _ => .Err(eof("TLS read failed")),
+    }
+    match step {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+/// Writes the whole request; a TLS record flush failure is reported as an I/O error.
+pub fn write_all(mut sock: http.Socket, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let step: Result<(), std.sys.IoError> = try { .Ok(http.Socket.write_all(mut sock, bytes, NO_DEADLINE)?) } catch {
+        std.sys.IoError { .. } => .Err(eof("socket write failed")),
+        _ => .Err(eof("TLS write failed")),
+    }
+    match step {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+}
+
+/// Closes the socket a reader owns (consumes the reader).
+pub fn close_reader(move r: Reader) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    http.Socket.close(move r.sock)
+}
+
+/// How TLS validates the peer. `ca_pem` replaces the system anchors, which is how a private
+/// CA — or a test server's self-signed certificate — gets trusted.
+pub struct TlsPolicy {
+    pub ca_pem: Option<Vec<u8>>,
+}
+
+pub enum OpenError {
+    Dns,
+    Transport,
+    Certificate { why: str },
+    /// The trust store ended up empty: a bad `--ca-certificate` or a host with no roots.
+    NoRoots,
+}
+
+/// Dials `u` and, for `https`, completes a TLS 1.3 handshake, returning a buffered socket
+/// that the HTTP layer drives exactly like a plain one.
+pub fn open(u: baria2.url.Url, policy: TlsPolicy) -> Result<http.Socket, OpenError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots } {
+    let dialed: Result<std.os.Fd, OpenError> = try { .Ok(dial(u.host, u.port)?) } catch {
+        std.sys.IoError { .. } => .Err(OpenError.Transport),
+        _ => .Err(OpenError.Dns),
+    }
+    let fd = match dialed {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    if !u.secure {
+        let plain: Result<http.Socket, OpenError> = try { .Ok(http.Socket.from_fd(move fd)?) } catch {
+            std.sys.IoError { .. } => .Err(OpenError.Transport),
+        }
+        return plain
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let now_ts = std.sys.Clock.wall()
+
+    let roots: Result<tls.TrustStore, OpenError> = match policy.ca_pem {
+        .Some(pem) => try { .Ok(tls.TrustStore.from_pem(pem)?) } catch { _ => .Err(OpenError.Transport) },
+        .None => try { .Ok(tls.TrustStore.system()?) } catch { _ => .Err(OpenError.Transport) },
+    }
+    let rooted = match roots {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(e)
+        }
+    }
+    // A bad PEM or an empty system store is a configuration problem, not a certificate failure.
+    if rooted.len() == 0 {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(OpenError.NoRoots)
+    }
+
+    let parsed: Result<tls.ServerName, OpenError> = try { .Ok(tls.ServerName.parse(u.host)?) } catch {
+        e => .Err(OpenError.Certificate { why: "bad server name: ${e}" }),
+    }
+    let name = match parsed {
+        .Ok(n) => n,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(e)
+        }
+    }
+
+    let rand: Result<Vec<u8>, OpenError> = try { .Ok(std.sys.Random.bytes(32)?) } catch {
+        _ => .Err(OpenError.Transport),
+    }
+    let raw = match rand {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(e)
+        }
+    }
+    if raw.len() < 32 {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(OpenError.Transport)
+    }
+    let seed = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        seed[i] = raw[i]
+        i += 1
+    }
+
+    // HTTP/1.1 only: never let the peer negotiate h2 we do not speak.
+    let alpn = Vec.new()
+    alpn.push("http/1.1".clone())
+    let cfg = tls.ClientConfig { server_name: name, roots: rooted, alpn, sig_schemes: Vec.new() }
+    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, now_ns / 1000000, 30000)
+    let deadline = http.read_deadline(now_ns, 30000)
+
+    let secured: Result<http.Socket, OpenError> = try { .Ok(http.Socket.handshake(move hs, deadline)?) } catch {
+        std.sys.IoError { .. } => .Err(OpenError.Transport),
+        e => .Err(OpenError.Certificate { why: "${e}" }),
+    }
+    secured
+}

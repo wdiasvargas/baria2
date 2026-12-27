@@ -1,0 +1,254 @@
+namespace baria2.peer
+
+/// BitTorrent block size every client uses.
+pub const BLOCK: u64 = 16384
+
+pub const ID_CHOKE: u8 = 0
+pub const ID_UNCHOKE: u8 = 1
+pub const ID_INTERESTED: u8 = 2
+pub const ID_NOT_INTERESTED: u8 = 3
+pub const ID_HAVE: u8 = 4
+pub const ID_BITFIELD: u8 = 5
+pub const ID_REQUEST: u8 = 6
+pub const ID_PIECE: u8 = 7
+pub const ID_CANCEL: u8 = 8
+
+@derive(std.Show)
+pub struct WireError {
+    pub why: str,
+}
+
+/// The peer never unchoked us (or stopped answering).
+pub fn timed_out() -> WireError {
+    WireError { why: "peer never unchoked us".clone() }
+}
+
+/// The peer choked us mid-piece; the caller puts the piece back.
+pub fn choked() -> WireError {
+    WireError { why: "peer choked".clone() }
+}
+
+fn bad(why: str) -> WireError {
+    WireError { why: why.clone() }
+}
+
+pub struct Msg {
+    pub id: u8,
+    pub body: std.bytes.Bytes,
+}
+
+pub struct Wire {
+    pub sock: http.Socket,
+}
+
+fn be32(b: [u8]) -> u64 {
+    b[0].to_u64() * 16777216 + b[1].to_u64() * 65536 + b[2].to_u64() * 256 + b[3].to_u64()
+}
+
+fn put_be32(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((v / 16777216 % 256).to_u8())
+    out.push_byte((v / 65536 % 256).to_u8())
+    out.push_byte((v / 256 % 256).to_u8())
+    out.push_byte((v % 256).to_u8())
+}
+
+/// Reads exactly `n` bytes or fails.
+fn read_n(mut w: Wire, n: u64, deadline: u64) -> Result<std.bytes.Bytes, WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(n)
+    while out.len() < n {
+        let room = n - out.len()
+        let step: Result<u64, ()> = try { .Ok(http.Socket.read(mut w.sock, mut out, room, deadline)?) } catch {
+            _ => .Err(()),
+        }
+        let got = match step {
+            .Ok(v) => v,
+            .Err(_) => return .Err(bad("socket read failed")),
+        }
+        if got == 0 { return .Err(bad("peer closed the connection")) }
+    }
+    .Ok(out)
+}
+
+/// Dials a peer and performs the 68-byte BitTorrent handshake.
+pub fn connect(host: str, port: u16, info_hash: [u8; 20], peer_id: [u8; 20]) -> Result<Wire, WireError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots } {
+    let dialed: Result<std.os.Fd, ()> = try { .Ok(baria2.net.dial(host, port)?) } catch { _ => .Err(()) }
+    let fd = match dialed {
+        .Ok(f) => f,
+        .Err(_) => return .Err(bad("cannot connect to ${host}:${port}")),
+    }
+    let wrapped: Result<http.Socket, ()> = try { .Ok(http.Socket.from_fd(move fd)?) } catch { _ => .Err(()) }
+    let sock = match wrapped {
+        .Ok(s) => s,
+        .Err(_) => return .Err(bad("socket setup failed")),
+    }
+    let w = Wire { sock }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 20000)
+
+    let hello = std.bytes.Bytes.with_capacity(68)
+    hello.push_byte(19)
+    hello.push_str("BitTorrent protocol")
+    let z: u64 = 0
+    while z < 8 { hello.push_byte(0); z += 1 }
+    hello.push_bytes(info_hash)
+    hello.push_bytes(peer_id)
+    let sent: Result<(), ()> = try { .Ok(http.Socket.write_all(mut w.sock, hello.view_of(), deadline)?) } catch { _ => .Err(()) }
+    match sent {
+        .Ok(_) => {}
+        .Err(_) => {
+            http.Socket.close(move w.sock)
+            return .Err(bad("handshake write failed"))
+        }
+    }
+
+    let reply = match read_n(mut w, 68, deadline) {
+        .Ok(b) => b,
+        .Err(e) => {
+            baria2.peer.close(move w)
+            return .Err(e)
+        }
+    }
+    let got = reply.view_of()
+    if got[0] != 19 || got[1] != 66 {
+        baria2.peer.close(move w)
+        return .Err(bad("peer answered with a non-BitTorrent handshake"))
+    }
+    let i: u64 = 0
+    while i < 20 {
+        if got[28 + i] != info_hash[i] {
+            baria2.peer.close(move w)
+            return .Err(bad("peer is serving a different torrent"))
+        }
+        i += 1
+    }
+    .Ok(w)
+}
+
+pub fn close(move w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    http.Socket.close(move w.sock)
+}
+
+/// One message; a keep-alive (zero length) is returned as id 255 with an empty body.
+pub fn recv(mut w: Wire, deadline: u64) -> Result<Msg, WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let head = read_n(mut w, 4, deadline)?
+    let len = be32(head.view_of())
+    let empty = std.bytes.Bytes.with_capacity(0)
+    if len == 0 { return .Ok(Msg { id: 255, body: empty }) }
+    if len > 1048576 { return .Err(bad("peer sent an oversized message (${len} bytes)")) }
+    let all = read_n(mut w, len, deadline)?
+    let view = all.view_of()
+    if view.len() == 0 { return .Err(bad("empty message")) }
+    let body = std.bytes.Bytes.with_capacity(view.len() - 1)
+    body.push_bytes(view[1..])
+    .Ok(Msg { id: view[0], body })
+}
+
+pub fn send(mut w: Wire, id: u8, payload: [u8], deadline: u64) -> Result<(), WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let frame = std.bytes.Bytes.with_capacity(payload.len() + 5)
+    put_be32(mut frame, payload.len() + 1)
+    frame.push_byte(id)
+    frame.push_bytes(payload)
+    let step: Result<(), ()> = try { .Ok(http.Socket.write_all(mut w.sock, frame.view_of(), deadline)?) } catch { _ => .Err(()) }
+    match step {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err(bad("socket write failed")),
+    }
+}
+
+/// `request` payload: index, begin, length — all big-endian 32-bit.
+pub fn request_payload(index: u64, begin: u64, length: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(12)
+    put_be32(mut b, index)
+    put_be32(mut b, begin)
+    put_be32(mut b, length)
+    b
+}
+
+/// Decodes a `piece` message into (index, begin, block).
+pub fn decode_piece(body: std.bytes.Bytes) -> Option<(u64, u64, std.bytes.Bytes)> {
+    if body.len() < 8 { return .None }
+    let v = body.view_of()
+    let index = be32(v[0..4])
+    let begin = be32(v[4..8])
+    let block = std.bytes.Bytes.with_capacity(v.len() - 8)
+    block.push_bytes(v[8..])
+    .Some((index, begin, block))
+}
+
+/// Decodes a `have` message into a piece index.
+pub fn decode_have(body: std.bytes.Bytes) -> Option<u64> {
+    if body.len() < 4 { return .None }
+    .Some(be32(body.view_of()[0..4]))
+}
+
+/// True when bit `piece` is set in a peer bitfield.
+pub fn has_piece(bitfield: std.bytes.Bytes, piece: u64) -> bool {
+    let byte_at = piece / 8
+    if byte_at >= bitfield.len() { return false }
+    let mask = 128 >> (piece % 8).to_u8()
+    (bitfield.view_of()[byte_at] & mask) != 0
+}
+
+/// Server side of the handshake: read the peer's greeting, check it is for our torrent,
+/// and answer with ours.
+pub fn accept(move fd: std.os.Fd, info_hash: [u8; 20], peer_id: [u8; 20]) -> Result<Wire, WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wrapped: Result<http.Socket, ()> = try { .Ok(http.Socket.from_fd(move fd)?) } catch { _ => .Err(()) }
+    let sock = match wrapped {
+        .Ok(s) => s,
+        .Err(_) => return .Err(bad("socket setup failed")),
+    }
+    let w = Wire { sock }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 20000)
+    let hello = match read_n(mut w, 68, deadline) {
+        .Ok(b) => b,
+        .Err(e) => {
+            baria2.peer.close(move w)
+            return .Err(e)
+        }
+    }
+    let view = hello.view_of()
+    if view[0] != 19 || view[1] != 66 {
+        baria2.peer.close(move w)
+        return .Err(bad("not a BitTorrent handshake"))
+    }
+    let i: u64 = 0
+    while i < 20 {
+        if view[28 + i] != info_hash[i] {
+            baria2.peer.close(move w)
+            return .Err(bad("peer asked for a different torrent"))
+        }
+        i += 1
+    }
+    let reply = std.bytes.Bytes.with_capacity(68)
+    reply.push_byte(19)
+    reply.push_str("BitTorrent protocol")
+    let z: u64 = 0
+    while z < 8 { reply.push_byte(0); z += 1 }
+    reply.push_bytes(info_hash)
+    reply.push_bytes(peer_id)
+    let sent: Result<(), ()> = try { .Ok(http.Socket.write_all(mut w.sock, reply.view_of(), deadline)?) } catch { _ => .Err(()) }
+    match sent {
+        .Ok(_) => .Ok(w),
+        .Err(_) => {
+            http.Socket.close(move w.sock)
+            .Err(bad("handshake reply failed"))
+        }
+    }
+}
+
+/// Builds a bitfield payload (id 5) from a per-piece state vector.
+pub fn bitfield_of(states: Vec<u8>, done_value: u8) -> std.bytes.Bytes {
+    let bytes = (states.len() + 7) / 8
+    let raw: Vec<u8> = Vec.filled(bytes, 0u8)
+    let p: u64 = 0
+    while p < states.len() {
+        if states[p] == done_value {
+            let at = p / 8
+            let mask = 128 >> (p % 8).to_u8()
+            raw[at] = raw[at] | mask
+        }
+        p += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes)
+    out.push_bytes(raw.view_of())
+    out
+}

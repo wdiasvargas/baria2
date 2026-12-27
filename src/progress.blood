@@ -1,0 +1,101 @@
+namespace baria2.progress
+
+/// Counters guarded by one mutex: updates happen once per socket chunk and readers only
+/// need a consistent snapshot for rendering and for the control file.
+pub struct Counters {
+    pub bytes: u64,
+    pub segs: u64,
+    pub conns: u64,
+    pub failed: u64,
+}
+
+pub struct Progress {
+    pub state: std.sync.Shared<std.sync.Mutex<Counters>>,
+}
+
+pub fn new_counters() -> Counters {
+    Counters { bytes: 0, segs: 0, conns: 0, failed: 0 }
+}
+
+pub fn new_progress() -> Progress {
+    Progress { state: std.sync.Shared.new_mutex(Counters { bytes: 0, segs: 0, conns: 0, failed: 0 }) }
+}
+
+pub fn release(move p: Progress) {
+    std.sync.Shared.release_mutex(move p.state)
+}
+
+pub fn handle(p: Progress) -> std.sync.Shared<std.sync.Mutex<Counters>> {
+    p.state.share()
+}
+
+pub fn add_bytes(h: std.sync.Shared<std.sync.Mutex<Counters>>, n: u64) {
+    if n == 0 { return }
+    std.sync.Shared.with_mutex(h, { mut c => { c.bytes += n } })
+}
+
+pub fn finish_segment(h: std.sync.Shared<std.sync.Mutex<Counters>>) {
+    std.sync.Shared.with_mutex(h, { mut c => { c.segs += 1 } })
+}
+
+pub fn conn_open(h: std.sync.Shared<std.sync.Mutex<Counters>>) {
+    std.sync.Shared.with_mutex(h, { mut c => { c.conns += 1 } })
+}
+
+pub fn conn_close(h: std.sync.Shared<std.sync.Mutex<Counters>>) {
+    std.sync.Shared.with_mutex(h, { mut c => { if c.conns > 0 { c.conns -= 1 } } })
+}
+
+pub fn fail_with(h: std.sync.Shared<std.sync.Mutex<Counters>>, code: u64) {
+    std.sync.Shared.with_mutex(h, { mut c => { if c.failed == 0 { c.failed = code } } })
+}
+
+pub fn read(h: std.sync.Shared<std.sync.Mutex<Counters>>) -> Counters {
+    std.sync.Shared.with_mutex(h, { c => Counters { bytes: c.bytes, segs: c.segs, conns: c.conns, failed: c.failed } })
+}
+
+pub fn snapshot(p: Progress) -> Counters {
+    std.sync.Shared.with_mutex(p.state, { c => Counters { bytes: c.bytes, segs: c.segs, conns: c.conns, failed: c.failed } })
+}
+
+/// Fixed-width progress line: bar, percent, done/total, speed, live connections.
+pub fn render(done: u64, total: u64, speed_bps: u64, live: u64) -> str {
+    let width: u64 = 24
+    let filled = if total == 0 { width } else { std.num.min(width, done * width / total) }
+    let b = std.bytes.Bytes.with_capacity(128)
+    b.push_str("[")
+    let i: u64 = 0
+    while i < width {
+        if i < filled { b.push_byte(35) } else { b.push_byte(46) }
+        i += 1
+    }
+    b.push_str("] ")
+    let permille = if total == 0 { 1000 } else { std.num.min(1000, done * 1000 / total) }
+    b.push_u64(permille / 10)
+    b.push_str(".")
+    b.push_u64(permille % 10)
+    b.push_str("%  ")
+    b.push_str(scale(done))
+    b.push_str("/")
+    b.push_str(scale(total))
+    b.push_str("  ")
+    b.push_str(scale(speed_bps))
+    b.push_str("/s  conns=")
+    b.push_u64(live)
+    b.to_str() ?? ""
+}
+
+pub fn scale(n: u64) -> str {
+    if n < 1024 { return "${n} B" }
+    let k = n / 1024
+    if k < 1024 { return tenths(k, n % 1024, "KiB") }
+    let m = k / 1024
+    if m < 1024 { return tenths(m, k % 1024, "MiB") }
+    let g = m / 1024
+    tenths(g, m % 1024, "GiB")
+}
+
+fn tenths(whole: u64, frac_base: u64, unit: str) -> str {
+    let frac = frac_base * 10 / 1024
+    "${whole}.${frac} ${unit}"
+}

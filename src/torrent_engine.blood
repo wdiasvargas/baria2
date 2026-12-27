@@ -1,0 +1,793 @@
+namespace baria2.torrent_engine
+
+const FREE: u8 = baria2.pieces.FREE
+const CLAIMED: u8 = baria2.pieces.CLAIMED
+const DONE: u8 = baria2.pieces.DONE
+
+
+/// Everything a worker needs; cloned per peer.
+pub struct Ctx {
+    pub meta: baria2.torrent.Meta,
+    pub dir: str,
+    pub peer_id: [u8; 20],
+    pub quiet: bool,
+}
+
+@derive(std.Show)
+pub struct EngineError {
+    pub why: str,
+}
+
+fn bad(why: str) -> EngineError {
+    EngineError { why: why.clone() }
+}
+
+/// `-BA0200-` + 12 random bytes, the 20-byte peer id.
+pub fn make_peer_id() -> [u8; 20] needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(12) ?? { Vec.filled(12, 0u8) }
+    let id = [0u8; 20]
+    let prefix = "-BA0200-"
+    let i: u64 = 0
+    while i < 8 {
+        id[i] = prefix.byte(i)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 12 {
+        if j < raw.len() { id[8 + j] = raw[j] } else { id[8 + j] = 0 }
+        j += 1
+    }
+    id
+}
+
+/// Creates the directories the torrent's files live in.
+pub fn prepare_dirs(meta: baria2.torrent.Meta, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i: u64 = 0
+    while i < meta.info.files.len() {
+        let rel = meta.info.files[i].path.clone()
+        let full = std.path.join(dir, rel)
+        let parent: Result<str, ()> = try { .Ok(std.path.parent(full)?) } catch { _ => .Err(()) }
+        match parent {
+            .Ok(p) => std.sys.Fs.make_dir_all(p)?,
+            .Err(_) => {}
+        }
+        i += 1
+    }
+}
+
+/// Writes `data` (one whole piece) at its absolute offset, spanning files when needed.
+pub fn write_piece(meta: baria2.torrent.Meta, dir: str, index: u64, data: Vec<u8>) -> Result<(), EngineError> needs { std.sys.Fs } {
+    let abs = index * meta.info.piece_length
+    let end = abs + data.len()
+    let i: u64 = 0
+    while i < meta.info.files.len() {
+        let f = meta.info.files[i].clone()
+        let file_end = f.offset + f.length
+        // half-open overlap of [abs, end) with this file's [offset, offset+length)
+        let lo = if abs > f.offset { abs } else { f.offset }
+        let hi = if end < file_end { end } else { file_end }
+        if hi > lo {
+            let from_in_file = lo - f.offset
+            let from_in_data = lo - abs
+            let n = hi - lo
+            let slice = data.view_of()[from_in_data..from_in_data + n]
+            let full = std.path.join(dir, f.path)
+            let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(full, std.sys.OpenHow.ReadWriteCreate)?) } catch { _ => .Err(()) }
+            let fd = match opened {
+                .Ok(h) => h,
+                .Err(_) => return .Err(bad("cannot open ${f.path} for writing")),
+            }
+            let wrote: Result<u64, ()> = try { .Ok(std.sys.Fs.write_at(fd, from_in_file, slice)?) } catch { _ => .Err(()) }
+            std.sys.Fs.close_quiet(move fd)
+            match wrote {
+                .Ok(w) => {
+                    if w != n { return .Err(bad("short write to ${f.path}")) }
+                }
+                .Err(_) => return .Err(bad("write to ${f.path} failed")),
+            }
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+fn bit_at(bits: Vec<u8>, piece: u64) -> bool {
+    let at = piece / 8
+    if at >= bits.len() { return false }
+    let mask = 128 >> (piece % 8).to_u8()
+    (bits[at] & mask) != 0
+}
+
+fn set_bit(mut bits: Vec<u8>, piece: u64) {
+    let at = piece / 8
+    if at >= bits.len() { return () }
+    let mask = 128 >> (piece % 8).to_u8()
+    bits[at] = bits[at] | mask
+}
+
+/// Waits until the peer unchokes us, folding in its bitfield and any `have`.
+fn await_unchoke(mut w: baria2.peer.Wire, mut bits: Vec<u8>, deadline: u64) -> Result<(), baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rounds: u64 = 0
+    while rounds < 200 {
+        rounds += 1
+        let received = baria2.peer.recv(mut w, deadline)
+        let msg = match received {
+            .Ok(m) => m,
+            .Err(e) => return .Err(e),
+        }
+        if msg.id == baria2.peer.ID_UNCHOKE { return .Ok(()) }
+        if msg.id == baria2.peer.ID_CHOKE { continue }
+        if msg.id == baria2.peer.ID_BITFIELD {
+            let body = msg.body.view_of()
+            let i: u64 = 0
+            while i < body.len() && i < bits.len() {
+                bits[i] = body[i]
+                i += 1
+            }
+            let all = std.num.min(body.len(), bits.len())
+            let _ = all
+            continue
+        }
+        if msg.id == baria2.peer.ID_HAVE {
+            match baria2.peer.decode_have(msg.body) {
+                .Some(index) => set_bit(mut bits, index),
+                .None => {}
+            }
+            continue
+        }
+    }
+    .Err(baria2.peer.timed_out())
+}
+
+fn claim_next(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, bitfield: Vec<u8>, has_any: bool, index_wanted: u64) -> Option<u64> {
+    std.sync.Shared.with_mutex(shared, { mut s => {
+        let n = s.pieces.len()
+        let i: u64 = 0
+        while i < n {
+            let idx = (index_wanted + i) % n
+            if s.pieces[idx] == FREE {
+                if !has_any || bit_at(bitfield.clone(), idx) {
+                    s.pieces[idx] = CLAIMED
+                    return .Some(idx)
+                }
+            }
+            i += 1
+        }
+        .None
+    } })
+}
+
+fn release(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, index: u64) {
+    std.sync.Shared.with_mutex(shared, { mut s => {
+        if s.pieces[index] == CLAIMED { s.pieces[index] = FREE }
+    } })
+}
+
+fn mark_done(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, index: u64, bytes: u64, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>) {
+    std.sync.Shared.with_mutex(shared, { mut s => {
+        if s.pieces[index] != DONE {
+            s.pieces[index] = DONE
+            s.done += 1
+            s.bytes += bytes
+        }
+    } })
+    baria2.progress.add_bytes(counters, bytes)
+    baria2.progress.finish_segment(counters)
+}
+
+pub fn all_done(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>) -> bool {
+    std.sync.Shared.with_mutex(shared, { s => s.done >= s.pieces.len() })
+}
+
+pub fn done_count(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>) -> u64 {
+    std.sync.Shared.with_mutex(shared, { s => s.done })
+}
+
+/// Downloads one piece from a peer, pipelining a few block requests.
+fn fetch_piece(mut w: baria2.peer.Wire, meta: baria2.torrent.Meta, index: u64, deadline: u64) -> Result<Vec<u8>, baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let len = baria2.torrent.piece_len(meta, index)
+    if len == 0 { return .Ok(Vec.new()) }
+    let data = Vec.filled(len, 0u8)
+    let blocks = (len + baria2.peer.BLOCK - 1) / baria2.peer.BLOCK
+    let next_block: u64 = 0
+    let in_flight: u64 = 0
+    let received: u64 = 0
+
+    while received < blocks {
+        // keep up to 4 requests outstanding
+        while in_flight < 4 && next_block < blocks {
+            let begin = next_block * baria2.peer.BLOCK
+            let block_len = std.num.min(baria2.peer.BLOCK, len - begin)
+            let payload = baria2.peer.request_payload(index, begin, block_len)
+            baria2.peer.send(mut w, baria2.peer.ID_REQUEST, payload.view_of(), deadline)?
+            in_flight += 1
+            next_block += 1
+        }
+        let msg = baria2.peer.recv(mut w, deadline)?
+        if msg.id == baria2.peer.ID_CHOKE { return .Err(baria2.peer.choked()) }
+        if msg.id == baria2.peer.ID_PIECE {
+            let decoded = baria2.peer.decode_piece(msg.body) ?? { continue }
+            let (got_index, begin, block) = decoded
+            if got_index != index {
+                // A stale block from an earlier piece: ignore it.
+                continue
+            }
+            let at = begin
+            let stop = std.num.min(at + block.len(), len)
+            let j: u64 = 0
+            while at + j < stop {
+                data[at + j] = block.view_of()[j]
+                j += 1
+            }
+            received += 1
+            if in_flight > 0 { in_flight -= 1 }
+        }
+        // have / bitfield / unchoke / keep-alive are ignored here
+    }
+    .Ok(data)
+}
+
+/// Counts a worker that will not fetch anything else, so the caller can stop waiting.
+fn worker_finished_later(h: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.with_mutex(h, { mut c => { c += 1 } })
+}
+
+fn finished_count(h: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex(h, { c => c })
+}
+
+/// One peer: handshake, interested, then claim and download pieces until none are left.
+pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, finished: std.sync.Shared<std.sync.Mutex<u64>>, peer: baria2.tracker.Peer) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    defer worker_finished_later(finished)
+    let connected = baria2.peer.connect(peer.host, peer.port, ctx.meta.info_hash, ctx.peer_id)
+    let w = match connected {
+        .Ok(w) => w,
+        .Err(e) => {
+            if !ctx.quiet {
+                std.sys.Stdio.eprintln("baria2: peer ${peer.host}:${peer.port} dropped: ${e.why}")
+            }
+            return ()
+        }
+    }
+    baria2.progress.conn_open(counters)
+    defer baria2.progress.conn_close(counters)
+    defer baria2.peer.close(move w)
+
+    let deadline = http.read_deadline(std.sys.Clock.now(), 60000)
+    let interested: [u8] = []
+    match baria2.peer.send(mut w, baria2.peer.ID_INTERESTED, interested, deadline) {
+        .Ok(_) => {}
+        .Err(_) => return (),
+    }
+
+    let bits: Vec<u8> = Vec.filled((ctx.meta.info.pieces.len() + 7) / 8, 0u8)
+    let ready = await_unchoke(mut w, mut bits, deadline)
+    match ready {
+        .Ok(_) => {}
+        .Err(e) => {
+            if !ctx.quiet {
+                std.sys.Stdio.eprintln("baria2: peer ${peer.host}:${peer.port} dropped: ${e.why}")
+            }
+            return ()
+        }
+    }
+    let has_any = true
+    let cursor: u64 = 0
+
+    while !all_done(shared) {
+        let claimed = claim_next(shared, bits.clone(), has_any, cursor)
+        let index = match claimed {
+            .Some(i) => i,
+            .None => break,
+        }
+        cursor = index + 1
+        let outcome = fetch_piece(mut w, ctx.meta.clone(), index, deadline)
+        match outcome {
+            .Ok(data) => {
+                let hash = std.crypto.sha1(data.view_of())
+                let expected = ctx.meta.info.pieces[index]
+                if hash == expected {
+                    match write_piece(ctx.meta.clone(), ctx.dir.clone(), index, data) {
+                        .Ok(_) => mark_done(shared, index, ctx.meta.info.piece_length, counters),
+                        .Err(_) => {
+                            release(shared, index)
+                            baria2.progress.fail_with(counters, 9)
+                            return ()
+                        }
+                    }
+                } else {
+                    release(shared, index)
+                }
+            }
+            .Err(e) => {
+                release(shared, index)
+                if !ctx.quiet {
+                    std.sys.Stdio.eprintln("baria2: peer ${peer.host}:${peer.port} stopped: ${e.why}")
+                }
+                // Peer stopped cooperating: put the piece back and leave this peer.
+                return ()
+            }
+        }
+    }
+}
+
+/// Reads the `.torrent` bytes from a local path or an http(s) URL.
+pub fn load_torrent(source: str, policy: baria2.net.TlsPolicy) -> Result<Vec<u8>, EngineError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    if source.starts_with("http://") || source.starts_with("https://") {
+        let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(source)?) } catch { _ => .Err(()) }
+        let url = match parsed {
+            .Ok(u) => u,
+            .Err(_) => return .Err(bad("bad torrent URL: ${source}")),
+        }
+        let fetched: Result<baria2.http.Reply, ()> = try { .Ok(baria2.http.fetch(move url, "GET", Vec.new(), 5, policy)?) } catch {
+            _ => .Err(()),
+        }
+        let reply = match fetched {
+            .Ok(r) => r,
+            .Err(_) => return .Err(bad("cannot fetch the .torrent over HTTP")),
+        };
+        if reply.head.status != 200 {
+            let code = reply.head.status
+            baria2.http.close_reply(move reply)
+            return .Err(bad(".torrent URL answered HTTP ${code}"))
+        }
+        let chunked = baria2.http.is_chunked(reply.head)
+        let reader = reply.reader
+        let body = std.bytes.Bytes.with_capacity(65536)
+        let chunks = baria2.http.chunk_state()
+        let total: u64 = 0
+        while true {
+            let step: Result<u64, ()> = try { .Ok(baria2.http.read_body(mut reader, mut body, 65536, chunked, mut chunks)?) } catch { _ => .Err(()) }
+            let got = match step {
+                .Ok(n) => n,
+                .Err(_) => {
+                    baria2.net.close_reader(move reader)
+                    return .Err(bad("reading the .torrent response failed"))
+                }
+            }
+            if got == 0 { break }
+            total += got
+            if total > 10485760 {
+                baria2.net.close_reader(move reader)
+                return .Err(bad(".torrent is larger than 10 MiB"))
+            }
+        }
+        baria2.net.close_reader(move reader)
+        return .Ok(body.into_vec())
+    }
+    let read: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(source)?) } catch { _ => .Err(()) }
+    match read {
+        .Ok(b) => .Ok(b),
+        .Err(_) => .Err(bad("cannot read ${source}")),
+    }
+}
+
+/// End-to-end: load the metainfo, announce, run one worker per peer, report.
+pub fn run(source: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let bytes = match load_torrent(source.clone(), policy.clone()) {
+        .Ok(b) => b,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("baria2: ${e.why}")
+            return 6u16
+        }
+    }
+    let meta = match baria2.torrent.parse(move bytes) {
+        .Ok(m) => m,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("baria2: ${e.why}")
+            return 3u16
+        }
+    }
+    run_meta(meta, cfg, policy)
+}
+
+/// Everything after metainfo is known: announce, dial peers, verify pieces.
+pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    // The torrent's own announce URL wins; the community list only widens the net.
+    let extra = baria2.trackers.load(cfg, policy.clone())
+    let added = extra.len()
+    meta.trackers = baria2.trackers.merge(meta.trackers.clone(), extra)
+    if !cfg.quiet && added > 0 {
+        std.sys.Stdio.eprintln("baria2: ${added} community trackers added (${meta.trackers.len()} total)")
+    }
+    let prepared: Result<(), ()> = try { .Ok(prepare_dirs(meta.clone(), cfg.dir.clone())?) } catch { _ => .Err(()) }
+    match prepared {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Stdio.eprintln("baria2: cannot create the output directories")
+            return 9u16
+        }
+    }
+    let peer_id = make_peer_id()
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: torrent ${meta.info.name} (${baria2.progress.scale(meta.info.total_length)}, ${meta.info.pieces.len()} pieces, ${meta.info.files.len()} file(s))")
+        std.sys.Stdio.eprintln("baria2: info hash ${baria2.torrent.hex_hash(meta.info_hash)}")
+    }
+
+    let listen_port = cfg.listen_port
+    let peers = discover_peers(meta.clone(), peer_id, cfg, policy.clone(), listen_port)
+
+    let pieces: Vec<u8> = Vec.filled(meta.info.pieces.len(), FREE)
+    let shared = std.sync.Shared.new_mutex(baria2.pieces.State { pieces, done: 0, bytes: 0 })
+
+    // Anything already on disk counts as done: a restart becomes a resume, and a complete
+    // torrent can be seeded without downloading it again.
+    let verified = verify_existing(meta.clone(), cfg.dir.clone(), shared, cfg.quiet)
+    if !cfg.quiet && verified > 0 {
+        std.sys.Stdio.eprintln("baria2: ${verified}/${meta.info.pieces.len()} pieces already on disk")
+    }
+    let complete = verified >= meta.info.pieces.len()
+
+    if !complete && peers.len() == 0 {
+        std.sys.Stdio.eprintln("baria2: no peers for this torrent")
+        std.sync.Shared.release_mutex(move shared)
+        return 7u16
+    }
+    if !cfg.quiet && peers.len() > 0 {
+        std.sys.Stdio.eprintln("baria2: ${peers.len()} peer(s) from the tracker")
+    }
+
+    let stop = std.sync.Shared.new_mutex<bool>(false)
+    let slots = std.sync.Shared.new_mutex<u64>(0)
+    let share = baria2.seeder.Share { meta: meta.clone(), dir: cfg.dir.clone() }
+    let uplink = listen_port > 0
+    if !cfg.quiet && uplink {
+        std.sys.Stdio.eprintln("baria2: seeding on port ${listen_port}")
+    }
+
+    let finish = std.sync.Shared.new_mutex<u64>(0)
+    let prog = baria2.progress.new_progress()
+    let total = meta.info.total_length
+    let workers = if complete { 0 } else { std.num.min(peers.len(), cfg.max_peers) }
+
+    let summary = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+
+        if uplink {
+            tasks.push_linear(fork {
+                let sh = shared.share()
+                let sl = slots.share()
+                let sp = stop.share()
+                baria2.seeder.serve_fanout(listen_port, share.clone(), sh, sl, cfg.max_uploads, peer_id, sp, cfg.quiet, 8)
+                std.sync.Shared.release_mutex(move sh)
+                std.sync.Shared.release_mutex(move sl)
+                std.sync.Shared.release_mutex(move sp)
+            })
+        }
+
+        let k: u64 = 0
+        while k < workers {
+            tasks.push_linear(fork {
+                let peer = peers[k].clone()
+                let ctx = Ctx { meta: meta.clone(), dir: cfg.dir.clone(), peer_id, quiet: cfg.quiet }
+                let sh = shared.share()
+                let cnt = baria2.progress.handle(prog)
+                let fin = finish.share()
+                peer_worker(ctx, sh, cnt, fin, peer)
+                std.sync.Shared.release_mutex(move sh)
+                std.sync.Shared.release_mutex(move cnt)
+                std.sync.Shared.release_mutex(move fin)
+            })
+            k += 1
+        }
+
+        let last_ns = std.perf.now_ns()
+        let last_bytes: u64 = 0
+        while true {
+            let snap = baria2.progress.snapshot(prog)
+            if done_count(shared) >= meta.info.pieces.len() { break }
+            if finished_count(finish) >= workers { break }
+            let now = std.perf.now_ns()
+            let elapsed = if now > last_ns { now - last_ns } else { 1 }
+            let speed = (snap.bytes - last_bytes) * 1000000000 / elapsed
+            if !cfg.quiet {
+                out("\r${baria2.progress.render(snap.bytes, total, speed, snap.conns)}")
+            }
+            last_ns = now
+            last_bytes = snap.bytes
+            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(200))?) } catch { _ => .Ok(()) }
+        }
+
+        // Seeding window: keep the uplink alive for `--seed-time` minutes.
+        let done_now = done_count(shared) >= meta.info.pieces.len()
+        if done_now && uplink && cfg.seed_time > 0 {
+            if !cfg.quiet {
+                out("\n")
+                std.sys.Stdio.eprintln("baria2: seeding for ${cfg.seed_time} min (port ${listen_port})")
+            }
+            let until = std.sys.Clock.now() / 1000000000 + cfg.seed_time * 60
+            let ticking = true
+            while ticking {
+                let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(1000))?) } catch { _ => .Err(()) }
+                if std.sys.Clock.now() / 1000000000 >= until { break }
+            }
+        }
+        std.sync.Shared.with_mutex(stop, { mut s => { s = true } })
+        join_all(tasks)
+        (done_count(shared), baria2.progress.snapshot(prog))
+    }
+    baria2.progress.release(move prog)
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move finish)
+    std.sync.Shared.release_mutex(move stop)
+    std.sync.Shared.release_mutex(move slots)
+
+    let finished = summary.0
+    let snap = summary.1
+    if !cfg.quiet {
+        let line = baria2.progress.render(snap.bytes, meta.info.total_length, 0, 0)
+        out("\r${line}\n")
+    }
+    if finished < meta.info.pieces.len() {
+        std.sys.Stdio.eprintln("baria2: incomplete: ${finished}/${meta.info.pieces.len()} pieces (${baria2.progress.scale(snap.bytes)})")
+        return 7u16
+    }
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: done, ${meta.info.pieces.len()} pieces verified")
+    }
+    0u16
+}
+
+/// Progress output must never fail a download.
+fn out(s: str) needs { std.sys.Stdio } {
+    let r: Result<(), ()> = try { .Ok(std.sys.Stdio.write_out(s)?) } catch { _ => .Err(()) }
+    match r {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    std.Vec.drain_with(move tasks, { move t => { let _ = std.tasks.Task.join_ok(move t) } })
+}
+
+/// Resolves a magnet link: discover peers (trackers, then DHT), pull the info dictionary
+/// from the first peer that serves it, verify it, then run the normal engine.
+pub fn run_magnet(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let link = match baria2.magnet.parse(text.clone()) {
+        .Ok(l) => l,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("baria2: ${e.why}")
+            return 3u16
+        }
+    }
+    let extra = baria2.trackers.load(cfg, policy.clone())
+    let added = extra.len()
+    link.trackers = baria2.trackers.merge(link.trackers.clone(), extra)
+    if !cfg.quiet && added > 0 {
+        std.sys.Stdio.eprintln("baria2: ${added} community trackers added (${link.trackers.len()} total)")
+    }
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: magnet ${baria2.torrent.hex_hash(link.info_hash)}")
+        match link.name.clone() {
+            .Some(n) => std.sys.Stdio.eprintln("baria2: name ${n}"),
+            .None => {}
+        }
+    }
+
+    let peer_id = make_peer_id()
+    let peers: Vec<baria2.tracker.Peer> = Vec.new()
+    if link.trackers.len() > 0 {
+        let found = baria2.tracker.discover(link.trackers.clone(), link.info_hash, peer_id, cfg.listen_port, link.length ?? 0, policy.clone())
+        match found {
+            .Ok(list) => {
+                let i: u64 = 0
+                while i < list.len() {
+                    peers.push(list[i].clone())
+                    i += 1
+                }
+            }
+            .Err(e) => {
+                if !cfg.quiet { std.sys.Stdio.eprintln("baria2: tracker: ${e.why}") }
+            }
+        }
+    }
+
+    if peers.len() == 0 {
+        if !cfg.quiet {
+            std.sys.Stdio.eprintln("baria2: no peers from trackers, asking the DHT")
+        }
+        let started = baria2.dht.start()
+        match started {
+            .Ok(d) => {
+                let found = look_up_dht(d, link.info_hash, cfg.dht_bootstrap.clone())
+                let i: u64 = 0
+                while i < found.len() {
+                    peers.push(found[i].clone())
+                    i += 1
+                }
+            }
+            .Err(e) => {
+                if !cfg.quiet { std.sys.Stdio.eprintln("baria2: DHT: ${e.why}") }
+            }
+        }
+    }
+    if peers.len() == 0 {
+        std.sys.Stdio.eprintln("baria2: no peers found for this magnet link")
+        return 7u16
+    }
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: ${peers.len()} peer(s) to try for metadata")
+    }
+
+    let limit = std.num.min(peers.len(), 12)
+    let meta = fetch_metadata(peers, limit, link.info_hash, peer_id, link.trackers.clone(), cfg.quiet)
+    let resolved = match meta {
+        .Ok(m) => m,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("baria2: ${e.why}")
+            return 7u16
+        }
+    }
+    run_meta(resolved, cfg, policy)
+}
+
+/// Bootstraps and runs `get_peers`; the DHT socket is closed before returning.
+fn look_up_dht(move d: baria2.dht.Dht, info_hash: [u8; 20], bootstrap: Option<str>) -> Vec<baria2.tracker.Peer> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    let mut_d = d
+    baria2.dht.bootstrap(mut mut_d, 2000, bootstrap)
+    let peers = baria2.dht.get_peers(mut mut_d, info_hash, 24, 1200)
+    baria2.dht.close(move mut_d)
+    peers
+}
+
+/// Metadata from the first peer that answers: several peers are tried at once, since a
+/// magnet often lists peers that are dead, choked, or do not speak ut_metadata.
+fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 20], peer_id: [u8; 20], move trackers: Vec<str>, quiet: bool) -> Result<baria2.torrent.Meta, baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let slot = std.sync.Shared.new_mutex<Option<Vec<u8>>>(Option.None)
+    let last = std.sync.Shared.new_mutex<str>("no peer served the metadata")
+    // Magnet peers are frequently behind NAT, so try them in waves instead of one by one.
+    let ceiling = std.num.min(std.num.min(peers.len(), limit), 64)
+    let tried: u64 = 0
+    let keep_going = true
+    while keep_going && tried < ceiling {
+        let wave = std.num.min(16, ceiling - tried)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            let j: u64 = 0
+            while j < wave {
+                tasks.push_linear(fork {
+                    let peer = peers[tried + j].clone()
+                    let sh = slot.share()
+                    let err_slot = last.share()
+                    let got = metadata_from(peer.clone(), info_hash, peer_id)
+                    match got {
+                        .Ok(raw) => {
+                            std.sync.Shared.with_mutex(sh, { mut st => {
+                                match st {
+                                    .Some(_) => {}
+                                    .None => { st = Option.Some(raw) }
+                                }
+                            } })
+                        }
+                        .Err(e) => {
+                            if !quiet {
+                                std.sys.Stdio.eprintln("baria2: metadata from ${peer.host}: ${e.why}")
+                            }
+                            std.sync.Shared.with_mutex(err_slot, { mut st => { st = e.why.clone() } })
+                        }
+                    }
+                    std.sync.Shared.release_mutex(move sh)
+                    std.sync.Shared.release_mutex(move err_slot)
+                })
+                j += 1
+            }
+            join_all(tasks)
+        }
+        tried += wave
+        keep_going = !std.sync.Shared.with_mutex(slot, { st => st.is_some() })
+    }
+
+    let taken = std.sync.Shared.with_mutex(slot, { mut st => {
+        let out = st.clone()
+        st = Option.None
+        out
+    } })
+    std.sync.Shared.release_mutex(move slot)
+    let reason = std.sync.Shared.with_mutex(last, { st => st.clone() })
+    std.sync.Shared.release_mutex(move last)
+
+    match taken {
+        .Some(raw) => {
+            let built = baria2.torrent.from_info(raw, info_hash, trackers)
+            match built {
+                .Ok(m) => .Ok(m),
+                .Err(e) => .Err(baria2.metadata.bad_public(e.why)),
+            }
+        }
+        .None => .Err(baria2.metadata.bad_public(reason)),
+    }
+}
+
+/// One peer: connect, download the info dictionary, hang up.
+fn metadata_from(peer: baria2.tracker.Peer, info_hash: [u8; 20], peer_id: [u8; 20]) -> Result<Vec<u8>, baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+    let connected = baria2.peer.connect(peer.host, peer.port, info_hash, peer_id)
+    let w = match connected {
+        .Ok(w) => w,
+        .Err(e) => return .Err(baria2.metadata.bad_public("connect failed: ${e.why}")),
+    }
+    let got = baria2.metadata.fetch(mut w, info_hash, 15000)
+    baria2.peer.close(move w)
+    got
+}
+
+
+/// Trackers first; when none answer (or a magnet carried none), ask the DHT.
+fn discover_peers(meta: baria2.torrent.Meta, peer_id: [u8; 20], cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, listen_port: u16) -> Vec<baria2.tracker.Peer> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let peers: Vec<baria2.tracker.Peer> = Vec.new()
+    if meta.trackers.len() > 0 {
+        let found = baria2.tracker.discover(meta.trackers.clone(), meta.info_hash, peer_id, listen_port, meta.info.total_length, policy)
+        match found {
+            .Ok(list) => {
+                let i: u64 = 0
+                while i < list.len() {
+                    peers.push(list[i].clone())
+                    i += 1
+                }
+            }
+            .Err(e) => {
+                if !cfg.quiet { std.sys.Stdio.eprintln("baria2: tracker: ${e.why}") }
+            }
+        }
+    }
+    if peers.len() == 0 {
+        if !cfg.quiet && meta.trackers.len() > 0 {
+            std.sys.Stdio.eprintln("baria2: falling back to the DHT")
+        }
+        let started = baria2.dht.start()
+        match started {
+            .Ok(d) => {
+                let found = look_up_dht(d, meta.info_hash, cfg.dht_bootstrap.clone())
+                let i: u64 = 0
+                while i < found.len() {
+                    peers.push(found[i].clone())
+                    i += 1
+                }
+            }
+            .Err(e) => {
+                if !cfg.quiet { std.sys.Stdio.eprintln("baria2: DHT: ${e.why}") }
+            }
+        }
+    }
+    peers
+}
+
+/// Marks every piece already present and matching its hash as done (2), returning how many.
+fn verify_existing(meta: baria2.torrent.Meta, dir: str, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, quiet: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let share = baria2.seeder.Share { meta: meta.clone(), dir: dir.clone() }
+    // Nothing to check when the payload was never written: skip the whole scan.
+    let first = meta.info.files[0].clone()
+    let probe = std.path.join(dir, first.path)
+    let exists: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(probe, std.sys.OpenHow.Read)?) } catch { _ => .Err(()) }
+    match exists {
+        .Ok(fd) => std.sys.Fs.close_quiet(move fd),
+        .Err(_) => return 0,
+    }
+    let found: u64 = 0
+    let p: u64 = 0
+    while p < meta.info.pieces.len() {
+        let data = baria2.seeder.read_piece(share.clone(), p)
+        match data {
+            .Some(bytes) => {
+                let hash = std.crypto.sha1(bytes.view_of())
+                if hash == meta.info.pieces[p] {
+                    let n = bytes.len()
+                    std.sync.Shared.with_mutex(shared, { mut st => {
+                        if st.pieces[p] != 2 {
+                            st.pieces[p] = 2
+                            st.done += 1
+                            st.bytes += n
+                        }
+                    } })
+                    found += 1
+                }
+            }
+            .None => {}
+        }
+        p += 1
+    }
+    if !quiet && found > 0 {
+        std.sys.Stdio.eprintln("baria2: verified ${found} piece(s) from disk")
+    }
+    found
+}

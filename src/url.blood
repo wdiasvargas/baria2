@@ -1,0 +1,176 @@
+namespace baria2.url
+
+/// A parsed `http://host[:port]/path?query` URL. Phase 1 is HTTP-only by design;
+/// the transport layer (net.blood) stays separate so TLS can be added later.
+pub struct Url {
+    pub scheme: str,
+    /// true for https: the transport performs a TLS handshake after connect.
+    pub secure: bool,
+    pub host: str,
+    pub port: u16,
+    pub explicit_port: bool,
+    pub path: str,
+    pub query: Option<str>,
+    /// Canonical text form (used in messages and for redirect resolution).
+    pub text: str,
+}
+
+const NOFIND: u64 = 18446744073709551615
+
+/// Parses an absolute http URL. Rejects everything else (https is out of scope in phase 1).
+pub fn parse(raw: str) -> Url fails { std.Malformed } {
+    let text = raw.trim().clone()
+    let sep = text.find("://") ?? NOFIND
+    if sep == NOFIND { fail std.Malformed { at: 0 } }
+    let scheme = text[0..sep].clone()
+    if scheme != "http" && scheme != "https" { fail std.Malformed { at: 0 } }
+    let secure = scheme == "https"
+    let default_port: u16 = if secure { 443 } else { 80 }
+    let rest = text[sep + 3..].clone()
+    if rest.is_empty() { fail std.Malformed { at: 0 } }
+
+    let auth_end = authority_end(rest)
+    let authority = rest[0..auth_end].clone()
+    let tail = rest[auth_end..].clone()
+    if authority.is_empty() { fail std.Malformed { at: 0 } }
+    if authority.contains("@") { fail std.Malformed { at: 0 } }
+
+    let colon = authority.find(":") ?? NOFIND
+    let host = if colon == NOFIND { authority.clone() } else { authority[0..colon].clone() }
+    if host.is_empty() { fail std.Malformed { at: 0 } }
+    let explicit_port = colon != NOFIND
+    let port = if explicit_port { port_from(authority, colon, default_port) } else { default_port }
+
+    let (path, query) = split_target(tail)
+    Url { scheme, secure, host, port, explicit_port, path, query, text }
+}
+
+fn authority_end(rest: str) -> u64 {
+    let slash = rest.find("/") ?? NOFIND
+    let qmark = rest.find("?") ?? NOFIND
+    let cut = std.num.min(slash, qmark)
+    if cut == NOFIND { rest.len() } else { cut }
+}
+
+fn port_from(authority: str, colon: u64, default_port: u16) -> u16 {
+    if colon + 1 >= authority.len() { return default_port }
+    let digits = authority[colon + 1..]
+    let n = std.num.parse_u64(digits) ?? default_port.to_u64()
+    if n == 0 || n > 65535 { return default_port }
+    n.to_u16()
+}
+
+fn split_target(tail: str) -> (str, Option<str>) {
+    if tail.is_empty() { return ("/".clone(), Option<str>.None) }
+    if tail.starts_with("?") {
+        let q = tail[1..].clone()
+        if q.is_empty() { return ("/".clone(), Option.Some("".clone())) }
+        return ("/".clone(), Option.Some(q))
+    }
+    let q_at = tail.find("?") ?? NOFIND
+    if q_at == NOFIND { return (tail.clone(), Option<str>.None) }
+    (tail[0..q_at].clone(), Option.Some(tail[q_at + 1..].clone()))
+}
+
+/// Request target for the request line: path plus query.
+pub fn request_target(u: Url) -> str {
+    let q = u.query ?? ""
+    if q.len() == 0 { u.path.clone() } else { "${u.path}?${q}" }
+}
+
+/// Value for the `Host:` header (port omitted when it is the scheme default).
+pub fn host_header(u: Url) -> str {
+    let default_port: u16 = if u.secure { 443 } else { 80 }
+    if u.port == default_port { u.host.clone() } else { "${u.host}:${u.port}" }
+}
+
+/// Last path segment, percent-decoded, with a safe fallback for empty paths.
+pub fn filename(u: Url) -> str {
+    let p = u.path
+    if p.is_empty() || p == "/" { return "index.html".clone() }
+    let slash = last_slash(p)
+    let leaf = if slash + 1 >= p.len() { "index.html".clone() } else { p[slash + 1..].clone() }
+    let decoded = percent_decode(leaf)
+    if decoded.is_empty() || decoded == "." || decoded == ".." { return "index.html".clone() }
+    decoded
+}
+
+fn last_slash(p: str) -> u64 {
+    let i: u64 = p.len()
+    let at: u64 = 0
+    if i == 0 { return 0 }
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == 47 { return i }
+        if i == 0 { break }
+    }
+    at
+}
+
+fn percent_decode(text: str) -> str {
+    if !text.contains("%") { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 37 && i + 2 < text.len() {
+            let hi = hex_val(text.byte(i + 1))
+            let lo = hex_val(text.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte((hi * 16 + lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? { text.clone() }
+}
+
+fn hex_val(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i32() }
+    if c >= 65 && c <= 70 { return (c - 65 + 10).to_i32() }
+    if c >= 97 && c <= 102 { return (c - 97 + 10).to_i32() }
+    -1
+}
+
+/// Resolves a `Location:` value against the current URL (absolute or path-relative).
+pub fn resolve(base: Url, location: str) -> Url fails { std.Malformed } {
+    let loc = location.trim()
+    if loc.starts_with("http://") || loc.starts_with("https://") { return parse(loc)? }
+    if loc.starts_with("//") { return parse("${base.scheme}:${loc}")? }
+    let base_port = base.port
+    let base_host = base.host.clone()
+    let base_scheme = base.scheme.clone()
+    let base_path = base.path.clone()
+    let explicit_port = base.explicit_port
+    let secure = base.secure
+    if loc.starts_with("/") {
+        let (path, query) = split_target(loc.clone())
+        return Url {
+            scheme: base_scheme,
+            secure,
+            host: base_host,
+            port: base_port,
+            explicit_port: explicit_port,
+            path: path,
+            query: query,
+            text: "${base.scheme}://${host_header(base)}${loc}",
+        }
+    }
+    let slash = last_slash(base_path)
+    let dir = if slash == 0 { "/".clone() } else { base_path[0..slash + 1].clone() }
+    let joined = "${dir}${loc}"
+    let (path, query) = split_target(joined)
+    Url {
+        scheme: base_scheme,
+        secure,
+        host: base_host,
+        port: base_port,
+        explicit_port: explicit_port,
+        path: path,
+        query: query,
+        text: "${base.scheme}://${host_header(base)}${path}",
+    }
+}

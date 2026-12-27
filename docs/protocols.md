@@ -1,0 +1,77 @@
+# Protocols
+
+What baria2 speaks, what it deliberately does not, and the parts that are easy to get wrong.
+
+## HTTP/1.1 (download path)
+
+1. `HEAD` (or a `Range: bytes=0-0` GET when `HEAD` is refused) to learn `Content-Length`,
+   `Accept-Ranges` and `ETag`/`Last-Modified`.
+2. If ranges are supported and the file is at least `--min-split-size`, plan `-s` segments and
+   open `-x` connections per file, each sending `Range: bytes=start-end` and expecting `206`.
+3. Each connection writes at its absolute offset. A dropped connection reconnects on a fresh
+   socket for the remaining bytes of that segment.
+4. No ranges, or unknown length: one sequential stream, decoded from `chunked` when present.
+5. `-c` reads `<file>.baria2` (size, validator, completed ranges) and requests only the gaps.
+
+Redirects `301/302/303/307/308` are followed up to 10 hops; every hop re-validates the URL.
+
+## BitTorrent v1
+
+### Metainfo
+`bencode` → `info` span → SHA-1 = `info_hash`. `piece length` (BEP 3 spells it with a space;
+`piece_length` also exists in the wild) drives the piece map. Pieces are 20-byte SHA-1 digests,
+and the file table is flattened into absolute offsets so a piece can be written across files.
+
+### Trackers
+`GET <announce>?info_hash=…&peer_id=…&port=…&uploaded=0&downloaded=0&left=…&compact=1`
+Answer parsed as bencode; `5:failure reason` is surfaced as an error, `peers` is read as
+compact 6-byte records. `announce-list` tiers are tried in order. `udp://`, `wss://` and
+`dns://` entries are skipped by design.
+
+### Peer wire
+68-byte handshake, then `u32 length | u8 id | payload`, where **length counts the id byte**.
+Sequence for a leeching peer:
+
+```
+→ handshake, interested
+← bitfield, unchoke        (a peer may choke us first; requests sent now are ignored)
+→ request ×4 (pipelined blocks of 16 KiB)
+← piece …                  verify SHA-1 of the whole piece, then write
+```
+
+We only claim pieces the peer's bitfield advertises, and a `choke` mid-piece returns the piece
+to the queue.
+
+### Seeding
+On connect we send our bitfield, then for each `interested` we take an unchoke slot
+(`--max-uploads`) and answer `request` messages by reading the requested range from disk. New
+pieces are announced with `have` during keep-alive handling.
+
+### Magnet links + metadata (BEP 9/10)
+`xt=urn:btih:` accepts 40 hex or 32 base32 characters. Peers are found through `tr=` trackers
+and, when those fail, through the DHT. Metadata is fetched with the `ut_metadata` extension in
+16 KiB pieces; the assembled dictionary is accepted only if its SHA-1 equals the link's hash.
+
+### DHT (BEP 5)
+KRPC queries over UDP: `find_node` against the routers, then closest-first `get_peers` (nodes
+sorted by XOR distance to the target, ~24 queries). Replies are correlated with the query by
+the `t` transaction id, because `DatagramInfo` does not expose the sender address.
+
+## Deliberately out of scope
+
+| Feature | Why |
+|---|---|
+| BitTorrent v2 / hybrid torrents | v1 covers the fixtures and the public swarms used for testing |
+| UDP / WebSocket trackers | needs BEP 15 or a WebSocket client; HTTP(S) covers the same job |
+| DHT persistence, `announce_peer` | the node is read-only and per-run by design |
+| PEX, endgame, rarest-first | quality-of-service features; the piece picker is intentionally simple |
+| TLS 1.2 | the stdlib TLS implementation is TLS 1.3 only |
+| Encryption (MSE/PE) | out of scope for a lab client |
+
+## Compatibility notes worth knowing
+
+- `--max-connection-per-server` is clamped to 16; above that the server is the bottleneck long
+  before the client is.
+- TLS verification is by SAN only — a CN-only certificate is rejected, by design.
+- Blood's TLS stack is pre-alpha and unaudited; this is a laboratory client, not a
+  production downloader.

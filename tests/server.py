@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Local HTTP test server for baria2.
+
+Serves a deterministic file with full Range/206 support, plus endpoints that
+exercise the fallback paths a downloader needs:
+
+  /file.bin      HEAD/GET with Content-Length, Accept-Ranges: bytes, ETag, Last-Modified
+                 GET honours single `Range: bytes=start-end` (incl. open-ended) -> 206
+  /norange.bin   same body size, no Accept-Ranges, ignores Range -> always 200 full body
+  /redirect     302 -> /file.bin (relative Location, exercises redirect following)
+  /hop?n=3      n chained 302s, then /file.bin (redirect-limit test)
+  /missing      404
+  /slow.bin     body of --size bytes sent in 64 KiB chunks with --chunk-delay seconds
+                between them (progress/ETA test)
+  /etag-mismatch  file.bin with a different ETag (resume validation test)
+  /chunked.bin    same body, no Content-Range, no Content-Length, chunked encoding
+                  (with a Range-aware variant at /chunked-range.bin)
+  /flaky.bin      Range-capable but drops the first 2 responses mid-body, to exercise
+                  the per-segment reconnect and retry path
+
+Usage: python3 server.py [--port 8080] [--size 1048576] [--chunk-delay 0.05]
+"""
+import argparse
+import hashlib
+import os
+import socket
+import ssl
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ARGS = None
+BODY = b""
+ETAG = ""
+FLAKY = {"n": 0}
+LAST_MODIFIED = "Wed, 01 Jan 2025 00:00:00 GMT"
+
+
+def build_body(size: int) -> bytes:
+    """Deterministic pseudorandom-ish body so corruption is detectable."""
+    seed = b"baria2-test-payload"
+    out = bytearray()
+    block = seed
+    while len(out) < size:
+        block = hashlib.sha256(seed + len(out).to_bytes(8, "big")).digest()
+        out += block * 8
+    return bytes(out[:size])
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "baria2-test"
+
+    def log_message(self, fmt, *a):  # keep test output readable
+        if ARGS.verbose:
+            sys.stderr.write("srv: " + (fmt % a) + "\n")
+
+    # ---------- helpers ----------
+    def _parse_range(self):
+        h = self.headers.get("Range")
+        if not h or not h.startswith("bytes="):
+            return None
+        spec = h.split("=", 1)[1].split(",")[0].strip()
+        if "-" not in spec:
+            return None
+        a, b = spec.split("-", 1)
+        total = len(BODY)
+        try:
+            if a == "":
+                n = int(b)
+                if n <= 0:
+                    return None
+                return (max(0, total - n), total - 1)
+            start = int(a)
+            end = int(b) if b != "" else total - 1
+        except ValueError:
+            return None
+        if start > end or start >= total:
+            return None
+        return (start, min(end, total - 1))
+
+    def _send_body(self, start, end, status, extra_headers=None):
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(length))
+        self.send_header("ETag", ETAG)
+        self.send_header("Last-Modified", LAST_MODIFIED)
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(BODY)}")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        delay = getattr(self, "delay", 0.0)
+        if delay <= 0:
+            self.wfile.write(BODY[start:end + 1])
+            return
+        step = 65536
+        for off in range(start, end + 1, step):
+            self.wfile.write(BODY[off:min(off + step, end + 1)])
+            self.wfile.flush()
+            time.sleep(delay)
+
+    def _redirect(self, location, status=302):
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    # ---------- routes ----------
+    def do_HEAD(self):
+        self._handle(head_only=True)
+
+    def do_GET(self):
+        self._handle(head_only=False)
+
+    def _handle(self, head_only):
+        query = self.path.split("?", 1)[1] if "?" in self.path else ""
+        path = self.path.split("?")[0]
+        self.delay = 0.0
+        if "delay=" in query:
+            try:
+                self.delay = float(query.split("delay=", 1)[1].split("&")[0])
+            except ValueError:
+                self.delay = 0.0
+        if path in ("/file.bin", "/etag-mismatch", "/slow.bin"):
+            rng = self._parse_range()
+            if path == "/slow.bin" and rng is None:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(BODY)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("ETag", ETAG)
+                self.end_headers()
+                if head_only:
+                    return
+                chunk = 64 * 1024
+                for off in range(0, len(BODY), chunk):
+                    self.wfile.write(BODY[off:off + chunk])
+                    self.wfile.flush()
+                    time.sleep(ARGS.chunk_delay)
+                return
+            extra = {"Accept-Ranges": "bytes"}
+            if path == "/slow.bin":
+                extra["X-Slow"] = "1"
+            if path == "/etag-mismatch":
+                extra["ETag"] = '"deadbeef-mismatch"'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(BODY)))
+                for k, v in extra.items():
+                    self.send_header(k, v)
+                self.send_header("Last-Modified", LAST_MODIFIED)
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(BODY)
+                return
+            if rng is None:
+                self._send_body(0, len(BODY) - 1, 200, extra)
+            else:
+                self._send_body(rng[0], rng[1], 206, extra)
+            return
+        if path == "/chunked.bin":
+            # No length, no ranges: a correct client must stream and decode chunks.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("ETag", ETAG)
+            self.end_headers()
+            if head_only:
+                return
+            step = 8192
+            for off in range(0, len(BODY), step):
+                piece = BODY[off:off + step]
+                self.wfile.write(b"%x\r\n" % len(piece))
+                self.wfile.write(piece)
+                self.wfile.write(b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            return
+        if path == "/flaky.bin":
+            rng = self._parse_range()
+            if rng is None:
+                start, end, status = 0, len(BODY) - 1, 200
+            else:
+                start, end, status = rng[0], rng[1], 206
+            self.send_response(status)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", ETAG)
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(BODY)}")
+            self.end_headers()
+            if head_only:
+                return
+            FLAKY["n"] += 1
+            if FLAKY["n"] <= 2:
+                # Declare the full length, send a slice, then kill the socket: the client
+                # must notice the short body and retry from where it stopped.
+                self.wfile.write(BODY[start:start + 32768])
+                self.wfile.flush()
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            self.wfile.write(BODY[start:end + 1])
+            return
+        if path == "/norange.bin":
+            # No Accept-Ranges: a correct client must fall back to one connection.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(BODY)))
+            self.send_header("ETag", ETAG)
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(BODY)
+            return
+        if path == "/redirect":
+            self._redirect("/file.bin")
+            return
+        if path == "/hop":
+            n = 3
+            if "?" in self.path:
+                q = dict(p.split("=", 1) for p in self.path.split("?", 1)[1].split("&") if "=" in p)
+                n = int(q.get("n", "3"))
+            self._redirect(f"/hop?n={n - 1}" if n > 1 else "/file.bin")
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+def main():
+    global ARGS, BODY, ETAG
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--size", type=int, default=1024 * 1024)
+    ap.add_argument("--chunk-delay", type=float, default=0.05)
+    ap.add_argument("--tls-cert", default=None, help="serve HTTPS with this PEM certificate")
+    ap.add_argument("--tls-key", default=None, help="key for --tls-cert")
+    ap.add_argument("--verbose", action="store_true")
+    ARGS = ap.parse_args()
+    BODY = build_body(ARGS.size)
+    ETAG = 'W/"' + hashlib.sha256(BODY).hexdigest()[:16] + '"'
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 128
+
+    srv = Server(("127.0.0.1", ARGS.port), Handler)
+    srv.daemon_threads = True
+    scheme = "https" if ARGS.tls_cert else "http"
+    if ARGS.tls_cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(ARGS.tls_cert, ARGS.tls_key or ARGS.tls_cert)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    sys.stderr.write(f"srv: listening on {scheme}://127.0.0.1:{ARGS.port} size={len(BODY)} etag={ETAG}\n")
+    sys.stderr.flush()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

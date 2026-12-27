@@ -1,0 +1,269 @@
+namespace baria2.seeder
+
+/// Where the piece data lives plus the shared "what we have" state.
+pub struct Share {
+    pub meta: baria2.torrent.Meta,
+    pub dir: str,
+}
+
+pub struct Listener {
+    pub listener: std.os.Fd,
+    pub port: u16,
+}
+
+/// Opens the inbound port. `0` asks the OS for a free one.
+pub fn listen(port: u16) -> Result<Listener, str> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.unspecified(port)
+    let opened: Result<std.os.Fd, ()> = try {
+        .Ok(std.sys.Net.listen(addr, std.sys.ListenOptions {})?)
+    } catch { _ => .Err(()) }
+    let listener = match opened {
+        .Ok(f) => f,
+        .Err(_) => return .Err("cannot listen on port ${port}"),
+    }
+    // With port 0 the kernel picked one; ask it which.
+    // Accept must be able to return "nothing yet" so the loop can check the stop flag.
+    let _: Result<(), ()> = try { .Ok(std.sys.Net.set_nonblocking(listener, true)?) } catch { _ => .Err(()) }
+    let actual: Result<u16, ()> = try { .Ok(std.sys.Net.local_port(listener)?) } catch { _ => .Err(()) }
+    let chosen = match actual {
+        .Ok(p) => p,
+        .Err(_) => port,
+    }
+    .Ok(Listener { listener, port: chosen })
+}
+
+pub fn close_listener(move l: Listener) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move l.listener)
+}
+
+/// Reads `len` bytes starting at `begin` inside piece `index`, across file boundaries.
+pub fn read_range(share: Share, index: u64, begin: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let abs = index * share.meta.info.piece_length + begin
+    let end = abs + len
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0
+    while i < share.meta.info.files.len() {
+        let f = share.meta.info.files[i].clone()
+        let file_end = f.offset + f.length
+        let lo = if abs > f.offset { abs } else { f.offset }
+        let hi = if end < file_end { end } else { file_end }
+        if hi > lo {
+            let from = lo - f.offset
+            let want = hi - lo
+            let path = std.path.join(share.dir.clone(), f.path.clone())
+            let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { _ => .Err(()) }
+            let fd = match opened {
+                .Ok(h) => h,
+                .Err(_) => return .None,
+            }
+            let buf = std.bytes.Bytes.with_capacity(want)
+            let got: Result<u64, ()> = try { .Ok(std.sys.Fs.read_at(fd, from, want, mut buf)?) } catch { _ => .Err(()) }
+            std.sys.Fs.close_quiet(move fd)
+            match got {
+                .Ok(n) => {
+                    let k: u64 = 0
+                    let view = buf.view_of()
+                    while k < n && k < want {
+                        out.push(view[k])
+                        k += 1
+                    }
+                    let _ = n
+                }
+                .Err(_) => return .None,
+            }
+        }
+        i += 1
+    }
+    if out.len() != len { return .None }
+    .Some(out)
+}
+
+/// Serves one inbound peer: handshake, our bitfield, then unchoke + request handling.
+pub fn serve(move inbound: std.os.Fd, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, max_uploads: u64, peer_id: [u8; 20], quiet: bool) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let accepted = baria2.peer.accept(move inbound, share.meta.info_hash, peer_id)
+    let w = match accepted {
+        .Ok(w) => w,
+        .Err(_) => return (),
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 300000)
+
+    // Advertise everything we already have.
+    let snapshot = std.sync.Shared.with_mutex(states, { s => s.pieces.clone() })
+    let field = baria2.peer.bitfield_of(snapshot.clone(), 2u8)
+    let hello = baria2.peer.send(mut w, baria2.peer.ID_BITFIELD, field.view_of(), deadline)
+    match hello {
+        .Ok(_) => {}
+        .Err(_) => {
+            baria2.peer.close(move w)
+            return ()
+        }
+    }
+
+    let holding: u64 = 0
+    let announced = snapshot
+    let served: u64 = 0
+    let rounds: u64 = 0
+    while rounds < 100000 {
+        rounds += 1
+        let received = baria2.peer.recv(mut w, deadline)
+        let msg = match received {
+            .Ok(m) => m,
+            .Err(_) => break,
+        }
+        if msg.id == 255 {
+            // Tell the peer about pieces that finished since the last message.
+            let now = std.sync.Shared.with_mutex(states, { s => s.pieces.clone() })
+            let p: u64 = 0
+            while p < now.len() {
+                if now[p] == 2 && announced[p] != 2 {
+                    announced[p] = 2
+                    let body = std.bytes.Bytes.with_capacity(4)
+                    put_u32(mut body, p)
+                    let _ = baria2.peer.send(mut w, baria2.peer.ID_HAVE, body.view_of(), deadline)
+                }
+                p += 1
+            }
+            continue
+        }
+        if msg.id == baria2.peer.ID_INTERESTED {
+            // Take an upload slot if one is free; otherwise stay choking.
+            let taken = std.sync.Shared.with_mutex(slots, { mut used => {
+                if used < max_uploads {
+                    used += 1
+                    true
+                } else {
+                    false
+                }
+            } })
+            if taken {
+                holding = 1
+                let empty: [u8] = []
+                let _ = baria2.peer.send(mut w, baria2.peer.ID_UNCHOKE, empty, deadline)
+            } else {
+                let empty: [u8] = []
+                let _ = baria2.peer.send(mut w, baria2.peer.ID_CHOKE, empty, deadline)
+            }
+            continue
+        }
+        if msg.id == baria2.peer.ID_REQUEST {
+            let body = msg.body.view_of()
+            if body.len() < 12 { continue }
+            let index = be32(body, 0)
+            let begin = be32(body, 4)
+            let len = be32(body, 8)
+            if len == 0 || len > 16384 { continue }
+            let piece = std.num.min(len, baria2.torrent.piece_len(share.meta.clone(), index) - begin)
+            let data = read_range(share.clone(), index, begin, piece)
+            match data {
+                .None => continue,
+                .Some(bytes) => {
+                    let frame = std.bytes.Bytes.with_capacity(bytes.len() + 8)
+                    put_u32(mut frame, index)
+                    put_u32(mut frame, begin)
+                    frame.push_bytes(bytes.view_of())
+                    match baria2.peer.send(mut w, baria2.peer.ID_PIECE, frame.view_of(), deadline) {
+                        .Ok(_) => served += 1,
+                        .Err(_) => break,
+                    }
+                }
+            }
+            continue
+        }
+        // choke / not interested / have / cancel / others: nothing to do here
+    }
+    if holding == 1 {
+        std.sync.Shared.with_mutex(slots, { mut used => { if used > 0 { used -= 1 } } })
+    }
+    if !quiet && served > 0 {
+        std.sys.Stdio.eprintln("baria2: seeded ${served} block(s) to a peer")
+    }
+    baria2.peer.close(move w)
+}
+
+fn put_u32(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((v / 16777216 % 256).to_u8())
+    out.push_byte((v / 65536 % 256).to_u8())
+    out.push_byte((v / 256 % 256).to_u8())
+    out.push_byte((v % 256).to_u8())
+}
+
+fn be32(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() * 16777216 + b[at + 1].to_u64() * 65536 + b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+}
+
+/// One acceptor: open our own SO_REUSEPORT listener, accept, serve one peer at a time.
+/// Several of these run in parallel, which is how concurrency is obtained without handing
+/// a linear socket to another task.
+fn serve_loop(port: u16, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let opened = listen_shared(port)
+    let l = match opened {
+        .Ok(v) => v,
+        .Err(_) => return (),
+    }
+    let running = true
+    while running {
+        let accepted: Result<std.os.Fd, ()> = try { .Ok(std.sys.Net.accept_nonblocking(l.listener)?) } catch {
+            _ => .Err(()),
+        }
+        match accepted {
+            .Ok(fd) => serve(move fd, share.clone(), states, slots, max_uploads, peer_id, quiet),
+            .Err(_) => {
+                let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(120))?) } catch { _ => .Err(()) }
+            }
+        }
+        running = !std.sync.Shared.with_mutex(stop, { s => s })
+    }
+    std.sys.Net.close_quiet(l.listener)
+}
+
+/// A listener other acceptors can also bind (`SO_REUSEPORT`).
+fn listen_shared(port: u16) -> Result<Listener, str> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.unspecified(port)
+    let opened: Result<std.os.Fd, ()> = try {
+        .Ok(std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_port: true })?)
+    } catch { _ => .Err(()) }
+    let listener = match opened {
+        .Ok(f) => f,
+        .Err(_) => return .Err("cannot listen on ${port}"),
+    }
+    // Accept must be able to return "nothing yet" so the loop can check the stop flag.
+    let _: Result<(), ()> = try { .Ok(std.sys.Net.set_nonblocking(listener, true)?) } catch { _ => .Err(()) }
+    let actual: Result<u16, ()> = try { .Ok(std.sys.Net.local_port(listener)?) } catch { _ => .Err(()) }
+    let chosen = match actual {
+        .Ok(p) => p,
+        .Err(_) => port,
+    }
+    .Ok(Listener { listener, port: chosen })
+}
+
+/// Starts `acceptors` uplink workers and waits until `stop` is set.
+pub fn serve_fanout(port: u16, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool, acceptors: u64) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let k: u64 = 0
+        while k < acceptors {
+            tasks.push_linear(fork {
+                let sh = states.share()
+                let sl = slots.share()
+                let sp = stop.share()
+                serve_loop(port, share.clone(), sh, sl, max_uploads, peer_id, sp, quiet)
+                std.sync.Shared.release_mutex(move sh)
+                std.sync.Shared.release_mutex(move sl)
+                std.sync.Shared.release_mutex(move sp)
+            })
+            k += 1
+        }
+        join_all(tasks)
+    }
+}
+
+fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    std.Vec.drain_with(move tasks, { move t => { let _ = std.tasks.Task.join_ok(move t) } })
+}
+
+/// One whole piece from disk, or None when it is not there yet.
+pub fn read_piece(share: Share, index: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let len = baria2.torrent.piece_len(share.meta.clone(), index)
+    if len == 0 { return .None }
+    read_range(share, index, 0, len)
+}

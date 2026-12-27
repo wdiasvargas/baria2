@@ -1,0 +1,256 @@
+namespace baria2.cli
+
+/// Everything the downloader needs, with aria2c-compatible defaults.
+pub struct Config {
+    pub urls: Vec<str>,
+    pub max_conn_per_server: u64,
+    pub split: u64,
+    pub resume: bool,
+    pub dir: str,
+    pub out: Option<str>,
+    pub max_concurrent: u64,
+    pub min_split_size: u64,
+    /// PEM bundle used instead of the system anchors (private CA / self-signed test server).
+    pub ca_certificate: Option<str>,
+    /// Ceiling on simultaneous BitTorrent peers.
+    pub max_peers: u64,
+    /// `host:port[,host:port]` to use instead of the public DHT routers.
+    pub dht_bootstrap: Option<str>,
+    /// Inbound BitTorrent port (`0` = let the OS choose).
+    pub listen_port: u16,
+    /// Minutes to keep seeding after the download completes (0 = stop at once).
+    pub seed_time: u64,
+    /// How many peers may be unchoked at the same time.
+    pub max_uploads: u64,
+    /// Merge an external tracker list into every torrent/magnet.
+    pub default_trackers: bool,
+    /// Where that list comes from (URL or local file); None means the built-in default.
+    pub tracker_list: Option<str>,
+    pub quiet: bool,
+    pub help: bool,
+    pub version: bool,
+}
+
+const NOFIND: u64 = 18446744073709551615
+
+/// aria2c clamps `--max-connection-per-server` at 16; we mirror that ceiling.
+pub const MAX_CONNECTION_CEILING: u64 = 16
+
+pub const USAGE: str = """
+baria2 - parallel HTTP/1.1 downloader (aria2c-inspired)
+
+usage: baria2 [options] <url...>
+
+  -x, --max-connection-per-server=<N>  connections per file when the server
+                                       supports Accept-Ranges (default: 8, max: 16)
+  -s, --split=<N>                      segments to split the file into (default: 8)
+  -c, --continue                       resume from <file>.baria2 / <file>.part
+  -d, --dir=<DIR>                      output directory (default: .)
+  -o, --out=<FILE>                     output file name inside DIR
+  -j, --max-concurrent-downloads=<N>   simultaneous downloads (default: 4)
+      --min-split-size=<BYTES>         do not split below this size (default: 524288)
+      --ca-certificate=<FILE>          trust this PEM bundle instead of the system roots
+      --max-peers=<N>                  simultaneous BitTorrent peers (default 20)
+      --dht-bootstrap=<host:port,...>  DHT entry points (default: public routers)
+      --listen-port=<N>                inbound port for seeding (default 6881, 0 = any)
+      --seed-time=<MIN>                keep seeding this long after completion (default 0)
+      --max-uploads=<N>                peers unchoked at once (default 4)
+      --tracker-list=<URL|FILE>        extra trackers for every torrent (default: the
+                                       community list at cf.trackerslist.com)
+      --no-default-trackers            keep only the torrent's own trackers
+  -q, --quiet                          no progress output
+  -h, --help                           this text
+  -V, --version                        print version
+
+exit codes: 0 ok, 2 bad CLI, 3 bad URL/404, 6 network/DNS, 7 incomplete,
+            9 write/disk, 18 file validation
+"""
+
+pub fn parse(args: Vec<str>) -> Result<Config, str> {
+    let cfg = Config {
+        urls: Vec.new(),
+        max_conn_per_server: 8,
+        split: 8,
+        resume: false,
+        dir: ".".clone(),
+        out: Option<str>.None,
+        max_concurrent: 4,
+        min_split_size: 524288,
+        ca_certificate: Option<str>.None,
+        max_peers: 20,
+        dht_bootstrap: Option<str>.None,
+        listen_port: 6881,
+        seed_time: 0,
+        max_uploads: 4,
+        default_trackers: true,
+        tracker_list: Option<str>.None,
+        quiet: false,
+        help: false,
+        version: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" { cfg.help = true; i += 1; continue }
+        if a == "-V" || a == "--version" { cfg.version = true; i += 1; continue }
+        if a == "-c" || a == "--continue" { cfg.resume = true; i += 1; continue }
+        if a == "-q" || a == "--quiet" { cfg.quiet = true; i += 1; continue }
+        if a == "--no-default-trackers" { cfg.default_trackers = false; i += 1; continue }
+        if a == "--" {
+            // everything after -- is positional
+            i += 1
+            while i < args.len() {
+                cfg.urls.push(args[i].clone())
+                i += 1
+            }
+            continue
+        }
+        let eq = a.find("=") ?? NOFIND
+        let glued = short_value(a)
+        let name = if glued.is_some() { a[0..2].clone() } else if eq == NOFIND { a.clone() } else { a[0..eq].clone() }
+        let inline_val = if eq == NOFIND { Option<str>.None } else { Option.Some(a[eq + 1..].clone()) }
+        let short_attached = glued
+        if name.starts_with("--") || name.starts_with("-") {
+            let (value, consumed) = match value_for(name, inline_val, short_attached, args, i) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e) }
+            }
+            match flag_target(name) {
+                .Some(.MaxConn) => {
+                    match parse_positive(value) {
+                        .Some(n) => cfg.max_conn_per_server = n,
+                        .None => { return .Err(bad_value("--max-connection-per-server", value)) }
+                    }
+                }
+                .Some(.Split) => {
+                    match parse_positive(value) {
+                        .Some(n) => cfg.split = n,
+                        .None => { return .Err(bad_value("--split", value)) }
+                    }
+                }
+                .Some(.MaxConcurrent) => {
+                    match parse_positive(value) {
+                        .Some(n) => cfg.max_concurrent = n,
+                        .None => { return .Err(bad_value("--max-concurrent-downloads", value)) }
+                    }
+                }
+                .Some(.DhtBootstrap) => cfg.dht_bootstrap = Option.Some(value),
+                .Some(.TrackerList) => cfg.tracker_list = Option.Some(value),
+                .Some(.ListenPort) => {
+                    match parse_positive(value) {
+                        .Some(n) if n <= 65535 => cfg.listen_port = n.to_u16(),
+                        _ => { return .Err(bad_value("--listen-port", value)) }
+                    }
+                }
+                .Some(.SeedTime) => {
+                    match parse_positive(value) {
+                        .Some(n) => cfg.seed_time = n,
+                        .None => { return .Err(bad_value("--seed-time", value)) }
+                    }
+                }
+                .Some(.MaxUploads) => {
+                    match parse_positive(value) {
+                        .Some(n) => cfg.max_uploads = std.num.min(64, n),
+                        .None => { return .Err(bad_value("--max-uploads", value)) }
+                    }
+                }
+                .Some(.MaxPeers) => {
+                    match parse_positive(value) {
+                        .Some(n) => cfg.max_peers = std.num.min(200, n),
+                        .None => { return .Err(bad_value("--max-peers", value)) }
+                    }
+                }
+                .Some(.MinSplit) => {
+                    match parse_positive(value) {
+                        .Some(n) => cfg.min_split_size = n,
+                        .None => { return .Err(bad_value("--min-split-size", value)) }
+                    }
+                }
+                .Some(.Dir) => cfg.dir = value,
+                .Some(.Out) => cfg.out = Option.Some(value),
+                .Some(.CaCert) => cfg.ca_certificate = Option.Some(value),
+                .None => { return .Err("baria2: unknown option '${name}' (try --help)") }
+            }
+            i += consumed
+            continue
+        }
+        cfg.urls.push(a)
+        i += 1
+    }
+    if cfg.help || cfg.version { return .Ok(cfg) }
+    if cfg.urls.len() == 0 {
+        return .Err("baria2: no URL given (try --help)")
+    }
+    .Ok(cfg)
+}
+
+pub enum Target {
+    MaxConn,
+    Split,
+    MaxConcurrent,
+    MinSplit,
+    Dir,
+    Out,
+    CaCert,
+    MaxPeers,
+    DhtBootstrap,
+    TrackerList,
+    ListenPort,
+    SeedTime,
+    MaxUploads,
+}
+
+fn flag_target(name: str) -> Option<Target> {
+    match name {
+        "--max-connection-per-server" | "-x" => .Some(.MaxConn),
+        "--split" | "-s" => .Some(.Split),
+        "--max-concurrent-downloads" | "-j" => .Some(.MaxConcurrent),
+        "--min-split-size" => .Some(.MinSplit),
+        "--dir" | "-d" => .Some(.Dir),
+        "--out" | "-o" => .Some(.Out),
+        "--ca-certificate" => .Some(.CaCert),
+        "--max-peers" => .Some(.MaxPeers),
+        "--dht-bootstrap" => .Some(.DhtBootstrap),
+        "--tracker-list" => .Some(.TrackerList),
+        "--listen-port" => .Some(.ListenPort),
+        "--seed-time" => .Some(.SeedTime),
+        "--max-uploads" => .Some(.MaxUploads),
+        _ => .None,
+    }
+}
+
+/// Returns (value, args consumed). Accepts `--flag=v`, `--flag v`, `-xv`, `-x v`.
+fn value_for(name: str, inline_val: Option<str>, short_attached: Option<str>, args: Vec<str>, i: u64) -> Result<(str, u64), str> {
+    if !flag_target(name).is_some() { return .Err("baria2: unknown option '${name}' (try --help)") }
+    if inline_val.is_some() {
+        let v = inline_val.clone().unwrap_or("".clone())
+        return .Ok((v, 1))
+    }
+    if short_attached.is_some() {
+        let v = short_attached.clone().unwrap_or("".clone())
+        return .Ok((v, 1))
+    }
+    if i + 1 >= args.len() {
+        return .Err("baria2: option '${name}' needs a value")
+    }
+    .Ok((args[i + 1].clone(), 2))
+}
+
+/// `-x16` style: a single-dash short flag with its value glued on.
+fn short_value(a: str) -> Option<str> {
+    if a.len() < 3 { return .None }
+    if a.byte(0) != 45 || a.byte(1) == 45 { return .None }
+    let c = a.byte(1)
+    if c != 120 && c != 115 && c != 106 && c != 100 && c != 111 { return .None }
+    .Some(a[2..].clone())
+}
+
+fn parse_positive(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text.trim()) ?? 0
+    if n == 0 { return .None }
+    .Some(n)
+}
+
+fn bad_value(flag: str, value: str) -> str {
+    "baria2: invalid value for ${flag}: '${value}' (expected a positive integer)"
+}

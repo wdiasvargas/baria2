@@ -1,0 +1,319 @@
+namespace baria2.http
+
+const NOFIND: u64 = 18446744073709551615
+
+/// Status/header pair returned by the server.
+pub struct Head {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub minor: u8,
+}
+
+/// HTTP-level failure (bad response, refused status, redirect loop).
+@derive(std.Show)
+pub struct HttpError {
+    pub message: str,
+}
+
+pub struct Reply {
+    pub head: Head,
+    pub reader: baria2.net.Reader,
+    /// URL that produced this reply (after redirects).
+    pub url: baria2.url.Url,
+}
+
+/// Case-insensitive header lookup; returns the first match.
+pub fn header(h: Head, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < h.headers.len() {
+        let (k, v) = h.headers[i]
+        if eq_ignore_case(k, name) { return .Some(v.clone()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if lower(a.byte(i)) != lower(b.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+/// Parses `Content-Length`.
+pub fn content_length(h: Head) -> Option<u64> {
+    let raw = header(h, "content-length") ?? { return .None }
+    let n = std.num.parse_u64(raw.trim()) ?? { return .None }
+    .Some(n)
+}
+
+/// True when the server advertises byte ranges.
+pub fn accepts_ranges(h: Head) -> bool {
+    let raw = header(h, "accept-ranges") ?? { return false }
+    contains_token(raw, "bytes")
+}
+
+/// True when the body is transferred with chunked encoding.
+pub fn is_chunked(h: Head) -> bool {
+    let raw = header(h, "transfer-encoding") ?? { return false }
+    contains_token(raw, "chunked")
+}
+
+fn contains_token(value: str, token: str) -> bool {
+    let parts = value.split(",")
+    let i: u64 = 0
+    while i < parts.len() {
+        if eq_ignore_case(parts[i].trim(), token) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Parses `Content-Range: bytes start-end/total`; returns (start, end, total option).
+pub fn content_range(h: Head) -> Option<(u64, u64, Option<u64>)> {
+    let raw = header(h, "content-range") ?? { return .None }
+    let text = raw.trim()
+    if !text.starts_with("bytes ") { return .None }
+    let spec = text[6..]
+    let dash = spec.find("-") ?? { return .None }
+    let slash = spec.find("/") ?? { return .None }
+    let start = std.num.parse_u64(spec[0..dash]) ?? { return .None }
+    let end = std.num.parse_u64(spec[dash + 1..slash]) ?? { return .None }
+    let total_txt = spec[slash + 1..].trim()
+    if total_txt == "*" { return .Some((start, end, Option<u64>.None)) }
+    let total = std.num.parse_u64(total_txt) ?? { return .None }
+    .Some((start, end, Option.Some(total)))
+}
+
+/// Builds the request head. `extra` holds additional header lines (Range, If-Range...).
+fn request_text(method: str, target: str, host: str, extra: Vec<(str, str)>) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str(method)
+    b.push_str(" ")
+    b.push_str(target)
+    b.push_str(" HTTP/1.1\r\nHost: ")
+    b.push_str(host)
+    b.push_str("\r\nUser-Agent: baria2/0.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+    let i: u64 = 0
+    while i < extra.len() {
+        let (k, v) = extra[i]
+        b.push_str(k)
+        b.push_str(": ")
+        b.push_str(v)
+        b.push_str("\r\n")
+        i += 1
+    }
+    b.push_str("\r\n")
+    b.to_str() ?? ""
+}
+
+/// Sends one request on `c` and parses the response head.
+pub fn exchange(move sock: http.Socket, method: str, move u: baria2.url.Url, extra: Vec<(str, str)>) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, HttpError } {
+    let req = request_text(method, baria2.url.request_target(u), baria2.url.host_header(u), extra)
+
+    let sent: Result<(), std.sys.IoError> = try { .Ok(baria2.net.write_all(mut sock, req)?) } catch { e => .Err(e) }
+    match sent {
+        .Ok(_) => {}
+        .Err(e) => {
+            http.Socket.close(move sock)
+            fail e
+        }
+    }
+
+    let r = baria2.net.reader(move sock)
+    let read = try { baria2.net.read_head_bytes(mut r, 65536)? }
+    let raw = match read {
+        .Ok(b) => b,
+        .Err(e) => {
+            baria2.net.close_reader(move r)
+            fail e
+        }
+    }
+    let parsed = try { parse_head(raw)? }
+    match parsed {
+        .Ok(head) => Reply { head, reader: r, url: u },
+        .Err(e) => {
+            baria2.net.close_reader(move r)
+            fail e
+        }
+    }
+}
+
+pub fn parse_head(raw: std.bytes.Bytes) -> Head fails { std.Malformed } {
+    let text = std.text.from_utf8_slice(raw.view_of()) ?? { fail std.Malformed { at: 0 } }
+    let lines = text.lines()
+    if lines.len() == 0 { fail std.Malformed { at: 0 } }
+    let status = parse_status(lines[0]) ?? { fail std.Malformed { at: 0 } }
+    let minor = parse_minor(lines[0])
+    let headers = Vec.new()
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i]
+        if line.len() == 0 { i += 1; continue }
+        let colon = line.find(":") ?? NOFIND
+        if colon != NOFIND {
+            let name = line[0..colon].trim().clone()
+            let value = line[colon + 1..].trim().clone()
+            headers.push((name, value))
+        }
+        i += 1
+    }
+    Head { status, headers, minor }
+}
+
+fn parse_status(line: str) -> Option<u16> {
+    let line_text = line.trim()
+    if !line_text.starts_with("HTTP/") { return .None }
+    let sp = line_text.find(" ") ?? { return .None }
+    let rest = line_text[sp + 1..]
+    if rest.len() < 3 { return .None }
+    let n = std.num.parse_u64(rest[0..3]) ?? { return .None }
+    .Some(n.to_u16())
+}
+
+fn parse_minor(line: str) -> u8 {
+    let text = line.trim()
+    let dot = text.find(".") ?? { return 1u8 }
+    if dot + 1 >= text.len() { return 1u8 }
+    (std.num.parse_u64(text[dot + 1..dot + 2]) ?? 1u64).to_u8()
+}
+
+pub fn is_redirect(status: u16) -> bool {
+    match status {
+        301 | 302 | 303 | 307 | 308 => true,
+        _ => false,
+    }
+}
+
+pub fn is_success(status: u16) -> bool {
+    status >= 200 && status <= 299
+}
+
+/// Follows up to `max_hops` redirects and returns the final reply. Each hop opens its own
+/// connection, so a redirect never leaves a half-consumed body behind.
+pub fn fetch(move u: baria2.url.Url, method: str, extra: Vec<(str, str)>, max_hops: u64, policy: baria2.net.TlsPolicy) -> Reply needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots } fails { std.sys.IoError, std.sys.DnsError, std.Malformed, HttpError, baria2.net.OpenError } {
+    let reply = loop (target: baria2.url.Url = u, hops: u64 = 0) {
+        let base = target.clone()
+        let sock = baria2.net.open(target.clone(), policy.clone())?
+        let got = exchange(move sock, method, move target, extra.clone())?
+        if !is_redirect(get_status(got)) { break got }
+        let loc = header(got.head, "location")
+        let where_from = got.url.text.clone()
+        close_reply(move got)
+        if loc.is_none() {
+            fail HttpError { message: "baria2: redirect without Location from ${where_from}" }
+        }
+        if hops >= max_hops {
+            fail HttpError { message: "baria2: more than ${max_hops} redirects (last: ${where_from})" }
+        }
+        let next = baria2.url.resolve(base, loc.unwrap_or("".clone()))?
+        continue(next, hops + 1)
+    }
+    reply
+}
+
+pub fn get_status(r: Reply) -> u16 {
+    r.head.status
+}
+
+pub fn close_reply(move r: Reply) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    baria2.net.close_reader(move r.reader)
+}
+
+/// Streaming body state for the chunked transfer-encoding decoder.
+pub struct ChunkState {
+    pub remaining: u64,
+    pub done: bool,
+    pub finish_pending: bool,
+}
+
+pub fn chunk_state() -> ChunkState {
+    ChunkState { remaining: 0, done: false, finish_pending: false }
+}
+
+fn truncated(what: str) -> std.sys.IoError {
+    std.sys.IoError.with_path(std.sys.io(.UnexpectedEof, what), what)
+}
+
+/// Reads up to `max` body bytes, appending them to `out`. Returns how many were appended.
+/// Handles both `Content-Length` bodies and chunked transfer-encoding.
+pub fn read_body(mut r: baria2.net.Reader, mut out: std.bytes.Bytes, max: u64, chunked: bool, mut st: ChunkState) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let before = out.len()
+    if !chunked {
+        let _ = baria2.net.read_into(mut r, mut out, max)?
+        return out.len() - before
+    }
+    while (out.len() - before) < max && !st.done {
+        if st.remaining == 0 {
+            if st.finish_pending {
+                let crlf = std.bytes.Bytes.with_capacity(8)
+                let _ = baria2.net.read_line(mut r, mut crlf, 16)?
+                st.finish_pending = false
+            }
+            let line = std.bytes.Bytes.with_capacity(64)
+            let n = baria2.net.read_line(mut r, mut line, 256)?
+            if n == 0 { st.done = true; break }
+            let text = line.to_str() ?? ""
+            let semi = text.find(";") ?? NOFIND
+            let hex = if semi == NOFIND { text.clone() } else { text[0..semi].clone() }
+            let size = parse_hex(hex.trim()) ?? 0
+            if size == 0 {
+                // terminal chunk: swallow any trailer lines up to the blank one
+                let trailer = std.bytes.Bytes.with_capacity(64)
+                let i: u64 = 0
+                while i < 16 {
+                    let m = baria2.net.read_line(mut r, mut trailer, 4096)?
+                    if m == 0 { break }
+                    trailer.clear()
+                    i += 1
+                }
+                st.done = true
+                break
+            }
+            st.remaining = size
+        }
+        let want = std.num.min(max - (out.len() - before), st.remaining)
+        let got = baria2.net.read_into(mut r, mut out, want)?
+        if got == 0 { fail truncated("chunked body ended early") }
+        st.remaining -= got
+        if st.remaining == 0 { st.finish_pending = true }
+    }
+    out.len() - before
+}
+
+fn parse_hex(text: str) -> Option<u64> {
+    if text.len() == 0 { return .None }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let d = hex_digit(text.byte(i))
+        if d < 0 { return .None }
+        acc = acc * 16 + d.to_u64()
+        i += 1
+    }
+    .Some(acc)
+}
+
+fn hex_digit(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i32() }
+    if c >= 65 && c <= 70 { return (c - 65 + 10).to_i32() }
+    if c >= 97 && c <= 102 { return (c - 97 + 10).to_i32() }
+    -1
+}
+
+/// Raises `HttpError` unless `status` is one the caller accepts.
+pub fn expect_status(status: u16, want: [u16], what: str) -> () fails { HttpError } {
+    let i: u64 = 0
+    while i < want.len() {
+        if want[i] == status { return () }
+        i += 1
+    }
+    fail HttpError { message: "baria2: ${what}: unexpected HTTP status ${status}" }
+}

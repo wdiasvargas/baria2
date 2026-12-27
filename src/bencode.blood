@@ -1,0 +1,250 @@
+namespace baria2.bencode
+
+/// Offsets into the original document, so `info_hash` can be hashed over the exact bytes
+/// the torrent was published with (re-encoding would change them).
+pub struct Span {
+    pub start: u64,
+    pub len: u64,
+}
+
+pub enum Value {
+    Int { v: i64 },
+    Str { at: Span },
+    List { items: Vec<Value>, at: Span },
+    Dict { entries: Vec<(Span, Value)>, at: Span },
+}
+
+pub struct Doc {
+    pub raw: Vec<u8>,
+    pub root: Value,
+}
+
+@derive(std.Show)
+pub struct BenError {
+    pub at: u64,
+    pub why: str,
+}
+
+fn err(at: u64, why: str) -> BenError {
+    BenError { at, why: why.clone() }
+}
+
+/// Parses one bencoded document.
+pub fn parse(move raw: Vec<u8>) -> Result<Doc, BenError> {
+    let parsed = parse_value(raw, 0)
+    match parsed {
+        .Ok(pair) => {
+            let (root, used) = pair
+            if used != raw.len() {
+                return .Err(err(used, "trailing bytes after the document"))
+            }
+            .Ok(Doc { raw, root })
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn parse_value(b: Vec<u8>, at: u64) -> Result<(Value, u64), BenError> {
+    if at >= b.len() { return .Err(err(at, "unexpected end of input")) }
+    let c = b[at]
+    if c == 105 {
+        // 'i' integer
+        let end = find_byte(b, at + 1, 101) ?? { return .Err(err(at, "unterminated integer")) }
+        let text = std.text.from_utf8_slice(b[at + 1..end]) ?? { return .Err(err(at, "bad integer")) }
+        let v = std.num.parse_i64(text) ?? { return .Err(err(at, "bad integer")) }
+        return .Ok((Value.Int { v }, end + 1))
+    }
+    if c == 108 {
+        // 'l' list
+        let items = Vec.new()
+        let mut_at = at + 1
+        while true {
+            if mut_at >= b.len() { return .Err(err(mut_at, "unterminated list")) }
+            if b[mut_at] == 101 {
+                let span = Span { start: at, len: mut_at + 1 - at }
+                return .Ok((Value.List { items, at: span }, mut_at + 1))
+            }
+            let item = parse_value(b, mut_at)?
+            items.push(item.0)
+            mut_at = item.1
+        }
+    }
+    if c == 100 {
+        // 'd' dictionary
+        let entries = Vec.new()
+        let mut_at = at + 1
+        while true {
+            if mut_at >= b.len() { return .Err(err(mut_at, "unterminated dictionary")) }
+            if b[mut_at] == 101 {
+                let span = Span { start: at, len: mut_at + 1 - at }
+                return .Ok((Value.Dict { entries, at: span }, mut_at + 1))
+            }
+            let key = parse_value(b, mut_at)?
+            let key_span = match key.0 {
+                .Str { at } => at,
+                _ => return .Err(err(mut_at, "dictionary key is not a string")),
+            }
+            let val = parse_value(b, key.1)?
+            entries.push((key_span, val.0))
+            mut_at = val.1
+        }
+    }
+    if c >= 48 && c <= 57 {
+        // '<len>:<bytes>'
+        let colon = find_byte(b, at, 58) ?? { return .Err(err(at, "unterminated string length")) }
+        let text = std.text.from_utf8_slice(b[at..colon]) ?? { return .Err(err(at, "bad string length")) }
+        let len = std.num.parse_u64(text) ?? { return .Err(err(at, "bad string length")) }
+        let start = colon + 1
+        if start + len > b.len() { return .Err(err(start, "string runs past the end")) }
+        return .Ok((Value.Str { at: Span { start, len } }, start + len))
+    }
+    .Err(err(at, "unknown bencode tag"))
+}
+
+fn find_byte(b: [u8], from: u64, needle: u8) -> Option<u64> {
+    let i = from
+    while i < b.len() {
+        if b[i] == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Bytes behind a span (a view into the document).
+pub fn bytes_of(d: Doc, s: Span) -> [u8] {
+    d.raw[s.start..s.start + s.len]
+}
+
+/// UTF-8 text of a span, if it is valid.
+pub fn text_of(d: Doc, s: Span) -> Option<str> {
+    let parsed: Result<str, ()> = try { .Ok(std.text.from_utf8_slice(bytes_of(d, s))?) } catch { _ => .Err(()) }
+    match parsed {
+        .Ok(t) => .Some(t),
+        .Err(_) => .None,
+    }
+}
+
+/// First entry whose key matches.
+pub fn dict_get(d: Doc, v: Value, key: str) -> Option<Value> {
+    match v {
+        .Dict { entries, at } => {
+            let _unused = at
+            let entries = entries
+            let i: u64 = 0
+            while i < entries.len() {
+                let (k, val) = entries[i]
+                let name = text_of(d, k) ?? { i += 1; continue }
+                if name == key { return .Some(val.clone()) }
+                i += 1
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn dict_get_str(d: Doc, v: Value, key: str) -> Option<Span> {
+    let got = dict_get(d, v, key) ?? { return .None }
+    match got {
+        .Str { at } => .Some(at),
+        _ => .None,
+    }
+}
+
+pub fn dict_get_int(d: Doc, v: Value, key: str) -> Option<i64> {
+    let got = dict_get(d, v, key) ?? { return .None }
+    match got {
+        .Int { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn list_items(v: Value) -> Vec<Value> {
+    match v {
+        .List { items, at } => {
+            let _unused = at
+            items.clone()
+        }
+        _ => Vec.new(),
+    }
+}
+
+/// Span covering a whole list or dictionary value (used to hash `info` verbatim).
+pub fn span_of(v: Value) -> Option<Span> {
+    match v {
+        .Str { at } => .Some(at),
+        .List { items, at } => {
+            let _u = items
+            .Some(at)
+        }
+        .Dict { entries, at } => {
+            let _u = entries
+            .Some(at)
+        }
+        _ => .None,
+    }
+}
+
+/// Encodes an integer, a byte string, a list of byte strings, or a dictionary of
+/// byte strings — enough for tracker-style responses and for building tests.
+pub fn encode_int(mut out: std.bytes.Bytes, v: i64) {
+    out.push_byte(105)
+    out.push_i64(v)
+    out.push_byte(101)
+}
+
+pub fn encode_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u64(data.len())
+    out.push_byte(58)
+    out.push_bytes(data)
+}
+
+/// Every key of a dictionary, for diagnostics.
+pub fn keys(d: Doc, v: Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match v {
+        .Dict { entries, at } => {
+            let _u = at
+            let i: u64 = 0
+            while i < entries.len() {
+                let (k, _val) = entries[i]
+                match text_of(d, k) {
+                    .Some(t) => out.push(t),
+                    .None => {}
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// End offset of the bencoded value starting at `at` (used when a message carries a
+/// dictionary followed by raw payload, as ut_metadata data messages do).
+pub fn value_end(b: [u8], at: u64) -> Option<u64> {
+    if at >= b.len() { return .None }
+    let c = b[at]
+    if c == 105 {
+        let end = find_byte(b, at + 1, 101) ?? { return .None }
+        return .Some(end + 1)
+    }
+    if c == 108 || c == 100 {
+        let mut_at = at + 1
+        while mut_at < b.len() {
+            if b[mut_at] == 101 { return .Some(mut_at + 1) }
+            let next = value_end(b, mut_at) ?? { return .None }
+            mut_at = next
+        }
+        return .None
+    }
+    if c >= 48 && c <= 57 {
+        let colon = find_byte(b, at, 58) ?? { return .None }
+        let text = std.text.from_utf8_slice(b[at..colon]) ?? { return .None }
+        let len = std.num.parse_u64(text) ?? { return .None }
+        let start = colon + 1
+        if start + len > b.len() { return .None }
+        return .Some(start + len)
+    }
+    .None
+}

@@ -1,0 +1,309 @@
+#!/bin/bash
+# Functional suite for baria2: byte-exact checks against a local Range-capable server.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+
+BIN=./bin/baria2
+PORT=${PORT:-49081}
+BODY_SIZE=${SIZE:-5242880}      # 5 MiB keeps the suite quick
+WORK=$(mktemp -d)
+PASS=0; FAIL=0
+SRV=""
+TLSSRV=""
+SEED_PID=""
+SEEDJOB=""
+
+say() { printf '%s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); say "  ok   $*"; }
+bad() { FAIL=$((FAIL+1)); say "  FAIL $*"; }
+
+expect_code() { # name expected actual
+  if [ "$2" = "$3" ]; then ok "$1 (exit $3)"; else bad "$1 (exit $3, wanted $2)"; fi
+}
+
+cleanup() {
+  [ -n "$SRV" ] && kill "$SRV" 2>/dev/null
+  [ -n "$TLSSRV" ] && kill "$TLSSRV" 2>/dev/null
+  [ -n "$SEED_PID" ] && kill "$SEED_PID" 2>/dev/null
+  [ -n "${SEEDJOB:-}" ] && kill "$SEEDJOB" 2>/dev/null
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+python3 tests/server.py --port "$PORT" --size "$BODY_SIZE" >"$WORK/server.log" 2>&1 &
+SRV=$!
+for _ in $(seq 1 60); do
+  curl -sS -o /dev/null "http://127.0.0.1:$PORT/missing" 2>/dev/null && break
+  sleep 0.1
+done
+
+BASE="http://127.0.0.1:$PORT"
+curl -sS "$BASE/file.bin" -o "$WORK/ref.bin" || { say "reference download failed"; exit 1; }
+REF=$(shasum -a 256 "$WORK/ref.bin" | cut -d' ' -f1)
+
+cmp_hash() { # name file
+  if [ -f "$2" ] && [ "$(shasum -a 256 "$2" | cut -d' ' -f1)" = "$REF" ]; then
+    ok "$1"
+  else
+    bad "$1 (bytes differ)"
+  fi
+}
+
+say "== single connection =="
+$BIN -q -x 1 -s 1 -d "$WORK/a" -o f.bin "$BASE/file.bin"
+expect_code "exit" 0 $?
+cmp_hash "content matches curl" "$WORK/a/f.bin"
+
+say "== 8 connections / 8 segments =="
+$BIN -q -x 8 -s 8 -d "$WORK/b" -o f.bin "$BASE/file.bin"
+expect_code "exit" 0 $?
+cmp_hash "content matches curl" "$WORK/b/f.bin"
+
+say "== flag forms =="
+$BIN -q --max-connection-per-server=4 --split 4 --dir="$WORK/c" --out=f.bin "$BASE/file.bin"
+expect_code "--flag=value and --flag value" 0 $?
+cmp_hash "content matches curl" "$WORK/c/f.bin"
+$BIN -q -x4 -s4 -d"$WORK/d" -o f.bin "$BASE/file.bin"
+expect_code "glued short flags -x4 -s4" 0 $?
+
+say "== min-split-size floor =="
+$BIN -q -s 8 --min-split-size=999999999 -d "$WORK/e" -o f.bin "$BASE/file.bin"
+expect_code "huge floor -> single segment" 0 $?
+cmp_hash "content matches curl" "$WORK/e/f.bin"
+
+say "== redirects =="
+$BIN -q -d "$WORK/f" -o f.bin "$BASE/redirect"
+expect_code "302 followed" 0 $?
+cmp_hash "content matches curl" "$WORK/f/f.bin"
+$BIN -q -d "$WORK/g" -o f.bin "$BASE/hop?n=3"
+expect_code "3 chained 302s" 0 $?
+cmp_hash "content matches curl" "$WORK/g/f.bin"
+
+say "== fallback paths =="
+$BIN -q -d "$WORK/h" -o f.bin "$BASE/norange.bin"
+expect_code "no Accept-Ranges -> 1 connection" 0 $?
+cmp_hash "content matches curl" "$WORK/h/f.bin"
+$BIN -q -d "$WORK/i" -o f.bin "$BASE/chunked.bin"
+expect_code "chunked / unknown length" 0 $?
+cmp_hash "content matches curl" "$WORK/i/f.bin"
+
+say "== per-segment retry after a dropped connection =="
+$BIN -q -x 2 -s 2 -d "$WORK/l" -o f.bin "$BASE/flaky.bin"
+expect_code "two dropped bodies recovered" 0 $?
+cmp_hash "retried content matches curl" "$WORK/l/f.bin"
+
+say "== TLS (https) =="
+# Blood is TLS 1.3 only, so the TLS server must not be LibreSSL (system python here).
+TLSPY=""
+for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do
+  if command -v "$cand" >/dev/null 2>&1; then
+    ver=$("$cand" -c "import ssl;print(ssl.OPENSSL_VERSION)" 2>/dev/null)
+    case "$ver" in LibreSSL*) ;; *) TLSPY="$cand"; break ;; esac
+  fi
+done
+TLSPORT=$((PORT + 1))
+if [ -z "$TLSPY" ]; then
+  say "  skip TLS: no OpenSSL 1.1.1+/3.x python found (Blood speaks TLS 1.3 only)"
+else
+  TLS=$WORK/tls; mkdir -p "$TLS"
+  cat > "$TLS/ca.cnf" <<'CNF'
+[req]
+distinguished_name=dn
+x509_extensions=v3_ca
+prompt=no
+[dn]
+CN=baria2 test CA
+[v3_ca]
+basicConstraints=critical,CA:TRUE
+keyUsage=critical,keyCertSign,cRLSign
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid:always
+CNF
+  cat > "$TLS/leaf.cnf" <<'CNF'
+[req]
+distinguished_name=dn
+prompt=no
+[dn]
+CN=localhost
+[v3_leaf]
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:localhost,IP:127.0.0.1
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid:always
+CNF
+  # RSA leaf: the 0.0.25 validator rejects ECDSA anchors (see README).
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TLS/ca.key" -out "$TLS/ca.pem" -days 2 -config "$TLS/ca.cnf" >/dev/null 2>&1
+  openssl req -newkey rsa:2048 -nodes -keyout "$TLS/srv.key" -out "$TLS/srv.csr" -config "$TLS/leaf.cnf" >/dev/null 2>&1
+  openssl x509 -req -in "$TLS/srv.csr" -CA "$TLS/ca.pem" -CAkey "$TLS/ca.key" -CAcreateserial -out "$TLS/srv.pem" -days 2 -extfile "$TLS/leaf.cnf" -extensions v3_leaf >/dev/null 2>&1
+  "$TLSPY" tests/server.py --port "$TLSPORT" --size "$BODY_SIZE" --tls-cert "$TLS/srv.pem" --tls-key "$TLS/srv.key" >"$WORK/tls-server.log" 2>&1 &
+  TLSSRV=$!
+  for _ in $(seq 1 60); do
+    curl -sS --cacert "$TLS/ca.pem" -o /dev/null "https://localhost:$TLSPORT/missing" 2>/dev/null && break
+    sleep 0.1
+  done
+  SBASE="https://localhost:$TLSPORT"
+
+  $BIN -q -x 4 -s 4 --ca-certificate="$TLS/ca.pem" -d "$WORK/m" -o f.bin "$SBASE/file.bin"
+  expect_code "https ranged download (+ --ca-certificate)" 0 $?
+  cmp_hash "https content matches curl" "$WORK/m/f.bin"
+
+  $BIN -q --ca-certificate="$TLS/ca.pem" -d "$WORK/n" -o f.bin "$SBASE/chunked.bin"
+  expect_code "https chunked / unknown length" 0 $?
+  cmp_hash "https chunked content matches curl" "$WORK/n/f.bin"
+
+  $BIN -q --ca-certificate="$TLS/ca.pem" -d "$WORK/o" -o f.bin "$SBASE/redirect"
+  expect_code "https 302 followed" 0 $?
+  cmp_hash "https redirect content matches curl" "$WORK/o/f.bin"
+
+  $BIN -q -d "$WORK/p" -o f.bin "$SBASE/file.bin" >/dev/null 2>&1
+  expect_code "untrusted certificate rejected" 6 $?
+
+  kill "$TLSSRV" 2>/dev/null
+fi
+
+say "== BitTorrent =="
+# Local seeder + HTTP tracker: deterministic swarm, no internet needed.
+TOR=$WORK/tor; mkdir -p "$TOR"
+start_seed() { # payload torrent extra...
+  python3 tests/torrent_seed.py --payload "$1" --torrent "$2" "${@:3}" >"$WORK/seed.log" 2>&1 &
+  SEED_PID=$!
+  for _ in $(seq 1 50); do grep -q "seed:" "$WORK/seed.log" 2>/dev/null && break; sleep 0.1; done
+}
+stop_seed() { kill "$SEED_PID" 2>/dev/null; wait "$SEED_PID" 2>/dev/null; }
+
+start_seed "$TOR/src.bin" "$TOR/single.torrent" --size 524288 --piece 32768 --tracker-port 49300 --peer-port 49301
+BTSRC=$(shasum -a 256 "$TOR/src.bin" | cut -d' ' -f1)
+$BIN -q -d "$TOR/out1" "$TOR/single.torrent"
+expect_code "single-file torrent" 0 $?
+if [ "$(shasum -a 256 "$TOR/out1/src.bin" 2>/dev/null | cut -d' ' -f1)" = "$BTSRC" ]; then
+  ok "downloaded bytes match the seeder"
+else
+  bad "downloaded bytes differ"
+fi
+stop_seed
+
+start_seed "$TOR/m.bin" "$TOR/multi.torrent" --size 524288 --piece 16384 --multi --tracker-port 49310 --peer-port 49311
+MB=$(shasum -a 256 "$TOR/m.bin" | cut -d' ' -f1)
+$BIN -q -d "$TOR/out2" "$TOR/multi.torrent"
+expect_code "three-file torrent" 0 $?
+if [ -f "$TOR/out2/m.bin/part1.bin" ] && [ -f "$TOR/out2/m.bin/sub/part2.bin" ] && [ -f "$TOR/out2/m.bin/part3.bin" ]; then
+  cat "$TOR/out2/m.bin/part1.bin" "$TOR/out2/m.bin/sub/part2.bin" "$TOR/out2/m.bin/part3.bin" > "$TOR/joined.bin"
+  if [ "$(shasum -a 256 "$TOR/joined.bin" | cut -d' ' -f1)" = "$MB" ]; then
+    ok "files split across piece boundaries reassemble exactly"
+  else
+    bad "multi-file content differs"
+  fi
+else
+  bad "multi-file layout is wrong"
+fi
+stop_seed
+
+start_seed "$TOR/bad.bin" "$TOR/bad.torrent" --size 262144 --piece 32768 --corrupt 2 --tracker-port 49320 --peer-port 49321
+$BIN -q -d "$TOR/out3" "$TOR/bad.torrent" >/dev/null 2>&1
+expect_code "corrupted piece is rejected (incomplete)" 7 $?
+stop_seed
+
+say "== magnet + DHT =="
+# The seeder also speaks ut_metadata (BEP 9/10) and answers DHT get_peers (BEP 5),
+# so both discovery paths can be exercised without touching the internet.
+start_seed "$TOR/mag.bin" "$TOR/mag.torrent" --size 524288 --piece 32768 --tracker-port 49330 --peer-port 49331 --dht-port 49332
+MAG_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)
+MAG_SRC=$(shasum -a 256 "$TOR/mag.bin" | cut -d' ' -f1)
+
+$BIN -q -d "$TOR/out4" "magnet:?xt=urn:btih:${MAG_HASH}&dn=mag.bin&tr=http://127.0.0.1:49330/announce"
+expect_code "magnet via tracker + ut_metadata" 0 $?
+if [ "$(shasum -a 256 "$TOR/out4/mag.bin" 2>/dev/null | cut -d' ' -f1)" = "$MAG_SRC" ]; then
+  ok "magnet download matches the seeder"
+else
+  bad "magnet download differs"
+fi
+
+$BIN -q -d "$TOR/out5" --no-default-trackers --dht-bootstrap 127.0.0.1:49332 "magnet:?xt=urn:btih:${MAG_HASH}&dn=mag.bin"
+expect_code "magnet via DHT only (no tracker)" 0 $?
+if [ "$(shasum -a 256 "$TOR/out5/mag.bin" 2>/dev/null | cut -d' ' -f1)" = "$MAG_SRC" ]; then
+  ok "DHT-only download matches the seeder"
+else
+  bad "DHT-only download differs"
+fi
+stop_seed
+
+$BIN -q -d "$TOR/out6" "magnet:?xt=urn:btih:zzzz&dn=x" >/dev/null 2>&1
+expect_code "invalid magnet hash" 3 $?
+
+say "== seeding =="
+start_seed "$TOR/sw.bin" "$TOR/sw.torrent" --size 393216 --piece 32768 --tracker-port 49360 --peer-port 49361
+SW_SRC=$(shasum -a 256 "$TOR/sw.bin" | cut -d' ' -f1)
+
+# Download with an open seed window, then pull the payload back out of baria2 itself.
+$BIN -q -d "$TOR/seedout" --seed-time 1 --listen-port 49370 "$TOR/sw.torrent" &
+SEEDJOB=$!
+for _ in $(seq 1 150); do [ -f "$TOR/seedout/sw.bin" ] && break; sleep 0.2; done
+sleep 1
+BACK=$(python3 tests/torrent_leech.py --torrent "$TOR/sw.torrent" --port 49370 --out "$TOR/leech1.bin" 2>/dev/null)
+if [ "$BACK" = "$SW_SRC" ]; then ok "baria2 serves pieces to another peer"; else bad "seeding returned wrong bytes"; fi
+kill "$SEEDJOB" 2>/dev/null; wait "$SEEDJOB" 2>/dev/null
+
+# A torrent already on disk must seed without downloading anything.
+mkdir -p "$TOR/seedonly"
+cp "$TOR/sw.bin" "$TOR/seedonly/sw.bin"
+$BIN -q -d "$TOR/seedonly" --seed-time 1 --listen-port 49371 "$TOR/sw.torrent" &
+SEEDJOB=$!
+sleep 3
+BACK2=$(python3 tests/torrent_leech.py --torrent "$TOR/sw.torrent" --port 49371 --out "$TOR/leech2.bin" 2>/dev/null)
+if [ "$BACK2" = "$SW_SRC" ]; then ok "seeds a torrent already complete on disk"; else bad "already-complete seeding failed"; fi
+kill "$SEEDJOB" 2>/dev/null; wait "$SEEDJOB" 2>/dev/null
+stop_seed
+
+say "== community tracker list =="
+# A magnet with no tr= can only be resolved through the merged list, so a hit here
+# proves the list was parsed and used for the announce.
+start_seed "$TOR/tl.bin" "$TOR/tl.torrent" --size 262144 --piece 32768 --tracker-port 49340 --peer-port 49341
+TL_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)
+TL_SRC=$(shasum -a 256 "$TOR/tl.bin" | cut -d' ' -f1)
+
+# list in aria2 form: bt-tracker=..., with a udp:// entry that must be skipped
+printf 'bt-tracker=udp://127.0.0.1:1/announce,http://127.0.0.1:49340/announce\n' > "$TOR/list.txt"
+$BIN -q -d "$TOR/out7" --tracker-list "$TOR/list.txt" "magnet:?xt=urn:btih:${TL_HASH}&dn=tl.bin"
+expect_code "magnet resolved only via --tracker-list" 0 $?
+if [ "$(shasum -a 256 "$TOR/out7/tl.bin" 2>/dev/null | cut -d' ' -f1)" = "$TL_SRC" ]; then
+  ok "tracker-list download matches the seeder"
+else
+  bad "tracker-list download differs"
+fi
+
+# with the list disabled and no tracker in the magnet, discovery must fail cleanly
+$BIN -q -d "$TOR/out8" --no-default-trackers --dht-bootstrap 127.0.0.1:9 "magnet:?xt=urn:btih:${TL_HASH}&dn=tl.bin" >/dev/null 2>&1
+expect_code "--no-default-trackers leaves nothing to announce to" 7 $?
+stop_seed
+
+say "== exit codes =="
+$BIN -q -d "$WORK/j" "$BASE/missing" >/dev/null 2>&1; expect_code "404 -> 3" 3 $?
+$BIN --nope=1 "$BASE/file.bin" >/dev/null 2>&1; expect_code "bad flag -> 2" 2 $?
+$BIN >/dev/null 2>&1; expect_code "no URL -> 2" 2 $?
+$BIN -s abc "$BASE/file.bin" >/dev/null 2>&1; expect_code "bad value -> 2" 2 $?
+$BIN -q https://nonexistent.invalid./x >/dev/null 2>&1; expect_code "unresolvable host -> 6" 6 $?
+
+say "== resume (-c) =="
+$BIN -q -x 4 -s 4 -d "$WORK/k" -o f.bin "$BASE/file.bin?delay=0.2" &
+DL=$!
+sleep 1.5
+kill -9 "$DL" 2>/dev/null
+wait "$DL" 2>/dev/null
+if [ -f "$WORK/k/f.bin.baria2" ] && [ -f "$WORK/k/f.bin.part" ]; then
+  ok "control file and .part left behind"
+  PARTBEFORE=$(stat -f%z "$WORK/k/f.bin.part")
+  DONEBEFORE=$(awk '$1=="0"{print $4}' "$WORK/k/f.bin.baria2" 2>/dev/null)
+  $BIN -q -c -x 4 -s 4 -d "$WORK/k" -o f.bin "$BASE/file.bin?delay=0.2"
+  expect_code "resumed download" 0 $?
+  cmp_hash "resumed content matches curl" "$WORK/k/f.bin"
+  if [ ! -f "$WORK/k/f.bin.baria2" ]; then ok "control file removed after success"; else bad "control file still present"; fi
+  say "     (.part was $PARTBEFORE bytes, segment 0 had $DONEBEFORE bytes when killed)"
+else
+  bad "no resume state produced by interruption"
+fi
+
+say ""
+say "passed: $PASS   failed: $FAIL"
+[ "$FAIL" -eq 0 ]

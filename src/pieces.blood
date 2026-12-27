@@ -1,0 +1,12 @@
+namespace baria2.pieces
+
+/// Per-piece state shared by the downloader and the uploader.
+pub const FREE: u8 = 0
+pub const CLAIMED: u8 = 1
+pub const DONE: u8 = 2
+
+pub struct State {
+    pub pieces: Vec<u8>,
+    pub done: u64,
+    pub bytes: u64,
+}
