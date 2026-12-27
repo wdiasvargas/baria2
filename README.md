@@ -232,7 +232,8 @@ Design points worth calling out:
   which is what lets a restart resume and a complete torrent seed without re-downloading.
 
 More detail: [`docs/architecture.md`](docs/architecture.md),
-[`docs/protocols.md`](docs/protocols.md).
+[`docs/protocols.md`](docs/protocols.md), and the engineering backlog in
+[`docs/backlog.md`](docs/backlog.md).
 
 ## Verification
 
