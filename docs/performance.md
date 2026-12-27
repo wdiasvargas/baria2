@@ -63,6 +63,19 @@ dropped the floor to ~27 ms:
 A benchmark that only averaged one large payload would never have shown this: at 256 MiB the old
 code was still "faster than aria2c", and the defect lived entirely in the cells nobody runs.
 
+### Replication on a second machine (GitHub `ubuntu-latest`, 64 MiB, 5 runs)
+
+The same harness, dispatched by hand, on a completely different box — the point is that the
+ranking survives a change of hardware:
+
+| connections | baria2 | aria2c | curl | verdict |
+|---|---|---|---|---|
+| 1 | 0.154 s | 0.344 s | 0.056 s | baria2 **2.23x** faster than aria2c |
+| 8 | 0.083 s | 0.353 s | 0.057 s | baria2 **4.25x** faster than aria2c |
+
+Every download in both cells passed the SHA-256 check. `curl` still wins on a cached loopback
+file for the same reason as above: one sequential stream, no range bookkeeping.
+
 ## WAN, where the parallelism actually pays
 
 Single run per cell, no warm-up, home link — indicative only, kept as the reason the engine
