@@ -42,6 +42,11 @@ jobs:
           sh /tmp/install-blood.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      # package.lock carries provenance receipts for the deps (http, tls, tls.io): a fresh
+      # machine has no store, so they must be fetched before building.
+      - name: Fetch dependencies
+        run: blood pkg fetch
+
       - name: Build
         run: make
 
