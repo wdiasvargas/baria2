@@ -3,6 +3,22 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [0.7.0] - 2026-12-27
+
+### Added
+- **Batch mode**: `-i, --input-file=<FILE|->` reads URIs in aria2's input-file dialect — one
+  download per line, TAB-separated mirrors, indented `key=value` options per entry
+  (`dir`, `out`, `split`, `max-connection-per-server`, `min-split-size`, `continue`), `#`
+  comments, blank lines, and `-` for stdin.
+- Mirror fallback: when the first URI of an entry fails before writing anything, the next one
+  is tried, so a dead host no longer costs the download.
+- One failing entry does not abort the batch; the exit code reports the first failure.
+- Unknown options in the input file are rejected with the offending key named.
+
+### Changed
+- The download queue works on entries (`download.run_batch`) instead of a bare URL list, which
+  is what makes per-entry output directories possible; `run_all` is now a thin adapter.
+
 ## [0.6.0] - 2026-12-27
 
 ### Added

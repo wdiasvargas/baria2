@@ -22,7 +22,7 @@ for by hand.
 - ~5.1k lines of Blood across 19 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
-- 50 black-box tests that assert on bytes and exit codes, against local servers.
+- 58 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -48,12 +48,13 @@ for by hand.
 | 4 | 0.4.0 | Magnet links, BEP 9 metadata exchange, DHT (BEP 5) |
 | 5 | 0.5.0 | Community tracker list, cached and merged into every torrent |
 | 6 | 0.6.0 | Seeding: inbound listener, unchoke slots, disk-backed uploads, `--seed-time` |
+| 7 | 0.7.0 | Batch mode: `-i/--input-file`, mirrors per line, per-entry options, stdin |
 
 Working on macOS (arm64) with Blood `0.0.25`. The suite is green:
 
 ```
 $ make test
-passed: 50   failed: 0
+passed: 58   failed: 0
 ```
 
 ## Build
@@ -92,6 +93,10 @@ baria2 -d /tmp/dl "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10"
 # seed what you have: verify from disk, serve for an hour
 baria2 -d /tmp/iso --seed-time 60 --listen-port 6881 debian.torrent
 
+# a batch file: one entry per line, TAB-separated mirrors, indented options
+baria2 -i downloads.txt
+baria2 -i -              # read the list from stdin
+
 # a private CA
 baria2 --ca-certificate ./ca.pem https://internal/file.bin
 ```
@@ -106,6 +111,7 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 | `-d, --dir=<DIR>` | `.` | output directory |
 | `-o, --out=<FILE>` | URL basename | output file name inside `DIR` |
 | `-j, --max-concurrent-downloads=<N>` | 4 | URLs downloaded at the same time |
+| `-i, --input-file=<FILE\|->` | — | read URIs from a file (`-` = stdin) |
 | `--min-split-size=<BYTES>` | 524288 | do not split files smaller than this |
 | `--ca-certificate=<FILE>` | system roots | trust this PEM bundle instead |
 | `--max-peers=<N>` | 20 | simultaneous BitTorrent peers |
@@ -143,6 +149,12 @@ main.blood ──► download.blood ──► segment.blood ──► worker.blo
 Two engines share one transport layer: `net.open` returns the same buffered socket whether
 the connection is plain or TLS, so the HTTP parser, the range engine, the tracker client and
 the peer wire never branch on transport.
+
+Batch mode deserves a note of its own: an input file is the same format aria2 uses — one
+download per line, extra URIs on that line separated by a TAB are mirrors, and indented
+`key=value` lines (`dir`, `out`, `split`, `max-connection-per-server`, `min-split-size`,
+`continue`) apply to the entry above them. A failing entry does not stop the batch; the exit
+code reports the first failure and every other entry still completes.
 
 Design points worth calling out:
 
@@ -208,7 +220,7 @@ missing.
 
 ## Roadmap
 
-- `--input-file` batch downloads and per-download checksum verification.
+- Per-download checksum verification (`--checksum=sha-256=…`).
 - UDP trackers (BEP 15) and `announce_peer`, so the DHT node can contribute.
 - Rarest-first piece picking and an endgame mode.
 - Rate limits (`--max-overall-download-limit`) and a JSON-RPC surface.

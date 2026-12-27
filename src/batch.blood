@@ -1,0 +1,115 @@
+namespace baria2.batch
+
+/// One download from an input file: the URIs are mirrors for the same output, and the
+/// optional fields are the per-entry overrides aria2c allows on indented lines.
+pub struct Entry {
+    pub urls: Vec<str>,
+    pub dir: Option<str>,
+    pub out: Option<str>,
+    pub split: Option<u64>,
+    pub conns: Option<u64>,
+    pub min_split: Option<u64>,
+    pub resume: bool,
+}
+
+@derive(std.Show)
+pub struct BatchError {
+    pub why: str,
+}
+
+fn bad(why: str) -> BatchError {
+    BatchError { why: why.clone() }
+}
+
+/// Parses the aria2c input-file dialect:
+///
+/// ```text
+/// # comment
+/// http://a/file.iso    http://mirror/file.iso     <- TAB separates mirrors
+///   dir=/tmp/iso                                   <- indented: options for that entry
+///   out=file.iso
+/// ```
+pub fn parse(text: str) -> Result<Vec<Entry>, BatchError> {
+    let entries: Vec<Entry> = Vec.new()
+    let lines = text.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines[i].clone()
+        i += 1
+        let line = strip_cr(raw.clone())
+        let trimmed = line.trim()
+        if trimmed.len() == 0 { continue }
+        if trimmed.starts_with("#") { continue }
+
+        let indented = line.starts_with(" ") || line.starts_with("\t")
+        if indented {
+            if entries.len() == 0 {
+                return .Err(bad("option line before any URI: '${trimmed}'"))
+            }
+            let applied = apply_option(mut entries, trimmed)
+            match applied {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e),
+            }
+            continue
+        }
+
+        // a URI line: TAB-separated mirrors, whitespace inside a URI is not allowed
+        let urls: Vec<str> = Vec.new()
+        let parts = line.split("\t")
+        let j: u64 = 0
+        while j < parts.len() {
+            let url = parts[j].clone().trim()
+            j += 1
+            if url.len() == 0 { continue }
+            urls.push(url)
+        }
+        if urls.len() == 0 { continue }
+        entries.push(Entry { urls, dir: Option.None, out: Option.None, split: Option.None, conns: Option.None, min_split: Option.None, resume: false })
+    }
+    if entries.len() == 0 { return .Err(bad("no URIs in the input file")) }
+    .Ok(entries)
+}
+
+fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") { return line[0..line.len() - 1].clone() }
+    line.clone()
+}
+
+/// `key=value` into the last entry. Unknown keys are rejected rather than ignored: a typo
+/// silently changing nothing is worse than a clear error.
+fn apply_option(mut entries: Vec<Entry>, text: str) -> Result<(), BatchError> {
+    let last = entries.len() - 1
+    let eq: Result<u64, ()> = try { .Ok(text.find("=")?) } catch { _ => .Err(()) }
+    let at = match eq {
+        .Ok(v) => v,
+        .Err(_) => return .Err(bad("option without '=': '${text}'")),
+    }
+    let key = text[0..at].clone().trim()
+    let value = text[at + 1..].clone().trim()
+    if key == "dir" {
+        entries[last].dir = Option.Some(value)
+        return .Ok(())
+    }
+    if key == "out" {
+        entries[last].out = Option.Some(value)
+        return .Ok(())
+    }
+    if key == "continue" {
+        entries[last].resume = value == "true" || value == "1"
+        return .Ok(())
+    }
+    if key == "split" || key == "max-connection-per-server" || key == "min-split-size" {
+        let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(value)?) } catch { _ => .Err(()) }
+        let n = match parsed {
+            .Ok(v) if v > 0 => v,
+            .Ok(_) => return .Err(bad("'${key}' must be at least 1")),
+            .Err(_) => return .Err(bad("'${key}' is not a number: '${value}'")),
+        }
+        if key == "split" { entries[last].split = Option.Some(n) }
+        if key == "max-connection-per-server" { entries[last].conns = Option.Some(n) }
+        if key == "min-split-size" { entries[last].min_split = Option.Some(n) }
+        return .Ok(())
+    }
+    .Err(bad("unknown option '${key}'"))
+}

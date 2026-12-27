@@ -45,7 +45,22 @@ pub fn policy_from(cfg: baria2.cli.Config) -> Result<baria2.net.TlsPolicy, ()> n
 }
 
 /// Drains the command line in batches of `-j` connections.
+/// The plain command line: one entry per URL, global settings.
 pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let entries: Vec<baria2.batch.Entry> = Vec.with_capacity(cfg.urls.len())
+    let i: u64 = 0
+    while i < cfg.urls.len() {
+        let urls: Vec<str> = Vec.new()
+        urls.push(cfg.urls[i].clone())
+        entries.push(baria2.batch.Entry { urls, dir: Option.None, out: Option.None, split: Option.None, conns: Option.None, min_split: Option.None, resume: false })
+        i += 1
+    }
+    run_batch(entries, cfg)
+}
+
+/// Batch mode: each entry is its own download, `-j` of them at a time. URIs on one line are
+/// mirrors — the next one is tried when an earlier one fails before writing anything.
+pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let made: Result<(), ()> = try { .Ok(std.sys.Fs.make_dir_all(cfg.dir)?) } catch { _ => .Err(()) }
     match made {
         .Ok(_) => {}
@@ -63,14 +78,14 @@ pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, s
     }
     let worst: u16 = 0
     let start: u64 = 0
-    let count = cfg.urls.len()
+    let count = entries.len()
     while start < count {
         let stop = std.num.min(start + cfg.max_concurrent, count)
         let codes = Vec.new()
         scope {
             let i = start
             while i < stop {
-                let code = run_one(cfg.urls[i].clone(), cfg, policy.clone())
+                let code = run_entry(entries[i], cfg, policy.clone())
                 codes.push(code)
                 i += 1
             }
@@ -84,6 +99,53 @@ pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, s
         start = stop
     }
     worst
+}
+
+/// Applies the entry's overrides, then tries its mirrors in order.
+fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let eff = cfg.clone()
+    match entry.dir.clone() {
+        .Some(d) => eff.dir = d,
+        .None => {}
+    }
+    match entry.out.clone() {
+        .Some(o) => eff.out = Option.Some(o),
+        .None => {}
+    }
+    match entry.split {
+        .Some(n) => eff.split = n,
+        .None => {}
+    }
+    match entry.conns {
+        .Some(n) => eff.max_conn_per_server = std.num.min(baria2.cli.MAX_CONNECTION_CEILING, n),
+        .None => {}
+    }
+    match entry.min_split {
+        .Some(n) => eff.min_split_size = n,
+        .None => {}
+    }
+    if entry.resume { eff.resume = true }
+    let made: Result<(), ()> = try { .Ok(std.sys.Fs.make_dir_all(eff.dir.clone())?) } catch { _ => .Err(()) }
+    match made {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Stdio.eprintln("baria2: cannot create output directory '${eff.dir}'")
+            return 9u16
+        }
+    }
+
+    let code: u16 = 0
+    let i: u64 = 0
+    while i < entry.urls.len() {
+        if i > 0 && !eff.quiet {
+            std.sys.Stdio.eprintln("baria2: trying mirror ${i + 1}/${entry.urls.len()}")
+        }
+        let c = run_one(entry.urls[i].clone(), eff, policy.clone())
+        if c == 0 { return 0 }
+        if code == 0 { code = c }
+        i += 1
+    }
+    code
 }
 
 fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {

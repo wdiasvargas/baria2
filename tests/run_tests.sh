@@ -163,6 +163,49 @@ CNF
   kill "$TLSSRV" 2>/dev/null
 fi
 
+say "== input file (-i) =="
+BATCH="$WORK/batch.txt"
+cat > "$BATCH" <<EOF
+# comments and blank lines are ignored
+
+$BASE/file.bin
+  dir=$WORK/bt1
+  out=one.bin
+  split=4
+  max-connection-per-server=4
+EOF
+# the mirror pair needs a real tab between the URIs
+printf '%s\t%s\n  dir=%s\n  out=two.bin\n' \
+  "http://127.0.0.1:9/dead.bin" "$BASE/chunked.bin" "$WORK/bt2" >> "$BATCH"
+$BIN -q -i "$BATCH"
+expect_code "batch file: two entries, per-entry options, dead mirror" 0 $?
+cmp_hash "batch entry 1 matches curl" "$WORK/bt1/one.bin"
+if [ -f "$WORK/bt2/two.bin" ] && [ "$(shasum -a 256 "$WORK/bt2/two.bin" | cut -d' ' -f1)" = "$REF" ]; then
+  ok "mirror fallback downloaded the second URI"
+else
+  bad "mirror fallback failed"
+fi
+
+printf '%s\n  dir=%s\n  out=stdin.bin\n' "$BASE/file.bin" "$WORK/bt3" | $BIN -q -i -
+expect_code "stdin (-i -)" 0 $?
+cmp_hash "stdin entry matches curl" "$WORK/bt3/stdin.bin"
+
+# one bad entry must not stop the rest, and the exit code reports the failure
+cat > "$WORK/batch-mixed.txt" <<EOF
+$BASE/missing.bin
+  dir=$WORK/bt4
+$BASE/file.bin
+  dir=$WORK/bt4
+  out=ok.bin
+EOF
+$BIN -q -i "$WORK/batch-mixed.txt" >/dev/null 2>&1
+expect_code "one failing entry is reported (3)" 3 $?
+cmp_hash "the other entry still completed" "$WORK/bt4/ok.bin"
+
+printf '%s\n  bogus=1\n' "$BASE/file.bin" > "$WORK/batch-bad.txt"
+$BIN -i "$WORK/batch-bad.txt" >/dev/null 2>&1
+expect_code "unknown option in the input file" 2 $?
+
 say "== BitTorrent =="
 # Local seeder + HTTP tracker: deterministic swarm, no internet needed.
 TOR=$WORK/tor; mkdir -p "$TOR"

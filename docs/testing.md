@@ -18,6 +18,10 @@ make test       # ./tests/run_tests.sh  -> "passed: N failed: 0"
 | `tests/run_tests.sh` | Orchestrates servers, runs the binary, asserts exit codes and SHA-256 equality |
 | `tests/bench.sh` | 100 MiB comparison against `aria2c` and `curl` |
 
+Batch mode is covered by feeding the suite a generated input file (comments, per-entry
+options, a dead first mirror, stdin) and asserting the same hashes as a single-URL download;
+one entry deliberately 404s to prove the batch continues and the exit code still reports it.
+
 ## Conventions
 
 - Every test asserts on **bytes** (`shasum -a 256`) or on an **exit code**, never on log text.

@@ -16,7 +16,7 @@ pub fn main() -> u8 {
                     return 0u8
                 }
                 if cfg.version {
-                    write("baria2 0.6.0 (Blood)\n")
+                    write("baria2 0.7.0 (Blood)\n")
                     return 0u8
                 }
                 run(mut cfg)
@@ -33,6 +33,12 @@ fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Net, std
         }
         cfg.max_conn_per_server = baria2.cli.MAX_CONNECTION_CEILING
     }
+    // Batch mode: URIs come from a file (or stdin) instead of the command line.
+    match cfg.input_file.clone() {
+        .Some(source) => return run_batch(source, cfg),
+        .None => {}
+    }
+
     // BitTorrent: a `.torrent` (path or URL) or a magnet link.
     let first = if cfg.urls.len() > 0 { cfg.urls[0].clone() } else { "" }
     if first.ends_with(".torrent") || first.starts_with("magnet:") {
@@ -49,6 +55,38 @@ fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Net, std
         return baria2.torrent_engine.run(first, cfg, policy).to_u8()
     }
     baria2.download.run_all(cfg).to_u8()
+}
+
+/// `-i <FILE>` / `-i -`: read the list, parse it, hand the entries to the queue.
+fn run_batch(source: str, cfg: baria2.cli.Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let text: Result<str, ()> = try {
+        if source == "-" {
+            let bytes = std.sys.Stdio.read_all_bytes(8388608u64)?
+            .Ok(bytes.to_str() ?? "")
+        } else {
+            let bytes = std.sys.Fs.read(source.clone())?
+            .Ok(std.text.from_utf8_slice(bytes.view_of())?)
+        }
+    } catch { _ => .Err(()) }
+    let body = match text {
+        .Ok(t) => t,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("baria2: cannot read --input-file '${source}'")
+            return 2u8
+        }
+    }
+    let parsed = baria2.batch.parse(body)
+    let entries = match parsed {
+        .Ok(e) => e,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("baria2: input file: ${e.why}")
+            return 2u8
+        }
+    }
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: ${entries.len()} entrie(s) from ${source}")
+    }
+    baria2.download.run_batch(entries, cfg).to_u8()
 }
 
 /// Best-effort stdout write: a closed pipe must not change the exit code.

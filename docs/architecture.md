@@ -32,7 +32,8 @@ torrent path can reuse the same transport, progress and exit-code rules.
 | `segment.blood` | Split planning (`-s`, `--min-split-size`), `.baria2` control file |
 | `worker.blood` | One HTTP segment/stream downloader, `pwrite` at the right offset |
 | `progress.blood` | Shared counters, throttled single-line progress renderer |
-| `download.blood` | Queue with `-j` concurrency, checkpointing, rename and cleanup |
+| `batch.blood` | Input-file dialect: entries, mirrors, per-entry options |
+| `download.blood` | Queue with `-j` concurrency over entries, checkpointing, rename and cleanup |
 | `bencode.blood` | Bencode decoder that keeps byte spans, plus a minimal encoder |
 | `torrent.blood` | Metainfo: info hash, piece hashes, file layout with absolute offsets |
 | `tracker.blood` | HTTP(S) announce, compact peer lists, tracker tiers |
@@ -59,6 +60,10 @@ the hash is taken over the original buffer; re-encoding would silently change th
 positioned writes into the final file, so a piece that spans two files of a multi-file
 torrent is written by walking the file table and splitting the write. Nothing is buffered in
 memory beyond one piece.
+
+**Entries, not URLs.** The queue schedules *entries*; a plain command line is just one entry
+per URL with no overrides. That is what lets a batch file give each download its own directory,
+name and segment count without a second code path.
 
 **Workers own their peers.** Every peer is a task that claims a piece, requests its blocks,
 verifies the SHA-1 and only then writes. A piece that fails verification is put back on the

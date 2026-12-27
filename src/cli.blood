@@ -9,6 +9,8 @@ pub struct Config {
     pub dir: str,
     pub out: Option<str>,
     pub max_concurrent: u64,
+    /// aria2c-style batch file (`-` reads stdin).
+    pub input_file: Option<str>,
     pub min_split_size: u64,
     /// PEM bundle used instead of the system anchors (private CA / self-signed test server).
     pub ca_certificate: Option<str>,
@@ -48,6 +50,8 @@ usage: baria2 [options] <url...>
   -d, --dir=<DIR>                      output directory (default: .)
   -o, --out=<FILE>                     output file name inside DIR
   -j, --max-concurrent-downloads=<N>   simultaneous downloads (default: 4)
+  -i, --input-file=<FILE>              read URIs from FILE (one per line, TAB-separated
+                                       mirrors, indented key=value options; '-' = stdin)
       --min-split-size=<BYTES>         do not split below this size (default: 524288)
       --ca-certificate=<FILE>          trust this PEM bundle instead of the system roots
       --max-peers=<N>                  simultaneous BitTorrent peers (default 20)
@@ -75,6 +79,7 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
         dir: ".".clone(),
         out: Option<str>.None,
         max_concurrent: 4,
+        input_file: Option<str>.None,
         min_split_size: 524288,
         ca_certificate: Option<str>.None,
         max_peers: 20,
@@ -128,6 +133,7 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
                         .None => { return .Err(bad_value("--split", value)) }
                     }
                 }
+                .Some(.InputFile) => cfg.input_file = Option.Some(value),
                 .Some(.MaxConcurrent) => {
                     match parse_positive(value) {
                         .Some(n) => cfg.max_concurrent = n,
@@ -178,7 +184,7 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
         i += 1
     }
     if cfg.help || cfg.version { return .Ok(cfg) }
-    if cfg.urls.len() == 0 {
+    if cfg.urls.len() == 0 && cfg.input_file.is_none() {
         return .Err("baria2: no URL given (try --help)")
     }
     .Ok(cfg)
@@ -188,6 +194,7 @@ pub enum Target {
     MaxConn,
     Split,
     MaxConcurrent,
+    InputFile,
     MinSplit,
     Dir,
     Out,
@@ -205,6 +212,7 @@ fn flag_target(name: str) -> Option<Target> {
         "--max-connection-per-server" | "-x" => .Some(.MaxConn),
         "--split" | "-s" => .Some(.Split),
         "--max-concurrent-downloads" | "-j" => .Some(.MaxConcurrent),
+        "--input-file" | "-i" => .Some(.InputFile),
         "--min-split-size" => .Some(.MinSplit),
         "--dir" | "-d" => .Some(.Dir),
         "--out" | "-o" => .Some(.Out),
