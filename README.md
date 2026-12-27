@@ -22,7 +22,7 @@ for by hand.
 - ~5.1k lines of Blood across 19 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
-- 80 black-box tests that assert on bytes and exit codes, against local servers.
+- 85 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -51,12 +51,13 @@ for by hand.
 | 7 | 0.7.0 | Batch mode: `-i/--input-file`, mirrors per line, per-entry options, stdin |
 | 8 | 0.8.0 | Checksums: `--checksum=type=hex` (sha-1, sha-256, md5), per entry too |
 | 9 | 0.9.0 | Rate limits: overall and per-download, download and upload |
+| 10 | 0.10.0 | Per-entry overrides in batch mode, bandwidth limits included |
 
 Working on macOS (arm64) with Blood `0.0.25`. The suite is green:
 
 ```
 $ make test
-passed: 80   failed: 0
+passed: 85   failed: 0
 ```
 
 ## Build
@@ -167,7 +168,8 @@ the peer wire never branch on transport.
 Batch mode deserves a note of its own: an input file is the same format aria2 uses — one
 download per line, extra URIs on that line separated by a TAB are mirrors, and indented
 `key=value` lines (`dir`, `out`, `split`, `max-connection-per-server`, `min-split-size`,
-`continue`) apply to the entry above them. A failing entry does not stop the batch; the exit
+`continue`, `checksum` and the four rate limits) apply to the entry above them, overriding the
+matching command-line flag for that download only. A failing entry does not stop the batch; the exit
 code reports the first failure and every other entry still completes.
 
 Checksums follow aria2's syntax (`--checksum=sha-256=…`) and apply per download; in a batch
@@ -247,7 +249,6 @@ missing.
 
 ## Roadmap
 
-- `--input-file` entries carrying their own rate limits (the flags are global today).
 - UDP trackers (BEP 15) and `announce_peer`, so the DHT node can contribute.
 - Rarest-first piece picking and an endgame mode.
 - Rate limits (`--max-overall-download-limit`) and a JSON-RPC surface.

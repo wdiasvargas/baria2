@@ -11,6 +11,12 @@ pub struct Entry {
     pub min_split: Option<u64>,
     pub resume: bool,
     pub checksum: Option<str>,
+    /// Per-entry rate limits in bytes/second. Each one overrides the matching CLI flag for
+    /// this download only; 0 means "inherited from the command line".
+    pub dl_overall: Option<u64>,
+    pub dl_local: Option<u64>,
+    pub ul_overall: Option<u64>,
+    pub ul_local: Option<u64>,
 }
 
 @derive(std.Show)
@@ -66,7 +72,7 @@ pub fn parse(text: str) -> Result<Vec<Entry>, BatchError> {
             urls.push(url)
         }
         if urls.len() == 0 { continue }
-        entries.push(Entry { urls, dir: Option.None, out: Option.None, split: Option.None, conns: Option.None, min_split: Option.None, resume: false, checksum: Option.None })
+        entries.push(Entry { urls, dir: Option.None, out: Option.None, split: Option.None, conns: Option.None, min_split: Option.None, resume: false, checksum: Option.None, dl_overall: Option.None, dl_local: Option.None, ul_overall: Option.None, ul_local: Option.None })
     }
     if entries.len() == 0 { return .Err(bad("no URIs in the input file")) }
     .Ok(entries)
@@ -94,6 +100,17 @@ fn apply_option(mut entries: Vec<Entry>, text: str) -> Result<(), BatchError> {
     }
     if key == "out" {
         entries[last].out = Option.Some(value)
+        return .Ok(())
+    }
+    if key == "max-download-limit" || key == "max-overall-download-limit" || key == "max-upload-limit" || key == "max-overall-upload-limit" {
+        let n = match baria2.limit.parse_rate(value) {
+            .Some(v) => v,
+            .None => return .Err(bad("'${key}' is not a speed: '${value}'")),
+        }
+        if key == "max-download-limit" { entries[last].dl_local = Option.Some(n) }
+        if key == "max-overall-download-limit" { entries[last].dl_overall = Option.Some(n) }
+        if key == "max-upload-limit" { entries[last].ul_local = Option.Some(n) }
+        if key == "max-overall-upload-limit" { entries[last].ul_overall = Option.Some(n) }
         return .Ok(())
     }
     if key == "checksum" {

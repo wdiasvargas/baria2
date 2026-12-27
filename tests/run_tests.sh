@@ -275,6 +275,32 @@ expect_code "malformed download rate" 2 $?
 $BIN -q --max-overall-upload-limit=1Z "$BASE/file.bin" >/dev/null 2>&1
 expect_code "malformed upload rate" 2 $?
 
+# per-entry limits: one entry throttled, the other free, in the same batch
+printf '%s\n  dir=%s\n  max-download-limit=2M\n%s\n  dir=%s\n  out=free.bin\n' \
+  "$BASE/file.bin" "$WORK/rle1" "$BASE/file.bin" "$WORK/rle2" > "$WORK/rl-entry.txt"
+read rc secs <<< "$(timed "$BIN" -q -i "$WORK/rl-entry.txt")"
+expect_code "batch with a per-entry limit" 0 "$rc"
+if awk -v s="$secs" 'BEGIN{exit !(s >= 1.5)}'; then
+  ok "the throttled entry held the batch back (${secs}s)"
+else
+  bad "per-entry limit not applied (${secs}s)"
+fi
+cmp_hash "the unthrottled entry is byte-exact" "$WORK/rle2/free.bin"
+
+# an entry may override the run-wide cap for itself only
+printf '%s\n  dir=%s\n  max-overall-download-limit=2M\n' \
+  "$BASE/file.bin" "$WORK/rle3" > "$WORK/rl-override.txt"
+read rc secs <<< "$(timed "$BIN" -q -i "$WORK/rl-override.txt" --max-overall-download-limit=8M)"
+if awk -v s="$secs" 'BEGIN{exit !(s >= 1.5)}'; then
+  ok "entry limit overrode the 8M global cap (${secs}s)"
+else
+  bad "entry limit did not override the global (${secs}s)"
+fi
+
+printf '%s\n  max-download-limit=fast\n' "$BASE/file.bin" > "$WORK/rl-bad.txt"
+$BIN -q -i "$WORK/rl-bad.txt" >/dev/null 2>&1
+expect_code "malformed rate in the input file" 2 $?
+
 say "== BitTorrent =="
 # Local seeder + HTTP tracker: deterministic swarm, no internet needed.
 TOR=$WORK/tor; mkdir -p "$TOR"

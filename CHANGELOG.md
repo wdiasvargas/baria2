@@ -3,6 +3,19 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [0.10.0] - 2026-12-27
+
+### Added
+- **Per-entry rate limits in batch mode**: `max-download-limit`, `max-overall-download-limit`,
+  `max-upload-limit` and `max-overall-upload-limit` on an indented line override the matching
+  command-line flag for that download only, so one file can be throttled while the rest of the
+  list runs at full speed.
+- A bad speed in the input file is rejected with the key and value named.
+
+### Changed
+- `batch.Entry` carries the four rates; `run_entry` builds the gate set from entry-then-flag
+  precedence instead of flags alone.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added

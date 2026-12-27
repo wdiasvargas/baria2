@@ -52,7 +52,7 @@ pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, s
     while i < cfg.urls.len() {
         let urls: Vec<str> = Vec.new()
         urls.push(cfg.urls[i].clone())
-        entries.push(baria2.batch.Entry { urls, dir: Option.None, out: Option.None, split: Option.None, conns: Option.None, min_split: Option.None, resume: false, checksum: Option.None })
+        entries.push(baria2.batch.Entry { urls, dir: Option.None, out: Option.None, split: Option.None, conns: Option.None, min_split: Option.None, resume: false, checksum: Option.None, dl_overall: Option.None, dl_local: Option.None, ul_overall: Option.None, ul_local: Option.None })
         i += 1
     }
     run_batch(entries, cfg)
@@ -143,11 +143,28 @@ fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.n
 
     // Aggregate gates come from run_batch (shared handles); the per-download ones live
     // only for this entry and are closed before returning.
+    // An entry that names a limit overrides the CLI flag for that download only.
+    let dl_overall_rate = match entry.dl_overall {
+        .Some(v) => v,
+        .None => eff.max_overall_download,
+    }
+    let dl_local_rate = match entry.dl_local {
+        .Some(v) => v,
+        .None => eff.max_download,
+    }
+    let ul_overall_rate = match entry.ul_overall {
+        .Some(v) => v,
+        .None => eff.max_overall_upload,
+    }
+    let ul_local_rate = match entry.ul_local {
+        .Some(v) => v,
+        .None => eff.max_upload,
+    }
     let limits = baria2.limit.Limits {
-        dl_overall: baria2.limit.take(overall.dl_overall),
-        dl_local: if eff.max_download > 0 { Option.Some(baria2.limit.make(eff.max_download)) } else { Option.None },
-        ul_overall: baria2.limit.take(overall.ul_overall),
-        ul_local: if eff.max_upload > 0 { Option.Some(baria2.limit.make(eff.max_upload)) } else { Option.None },
+        dl_overall: if dl_overall_rate > 0 { Option.Some(baria2.limit.make(dl_overall_rate)) } else { baria2.limit.take(overall.dl_overall) },
+        dl_local: if dl_local_rate > 0 { Option.Some(baria2.limit.make(dl_local_rate)) } else { Option.None },
+        ul_overall: if ul_overall_rate > 0 { Option.Some(baria2.limit.make(ul_overall_rate)) } else { baria2.limit.take(overall.ul_overall) },
+        ul_local: if ul_local_rate > 0 { Option.Some(baria2.limit.make(ul_local_rate)) } else { Option.None },
     }
 
     let code: u16 = 0
