@@ -13,9 +13,22 @@ jobs:
 
       # Blood is pre-alpha and installs to ~/.blood/bin. The compiler version is pinned in
       # package.lock; if the installer's HEAD moves ahead of it, pin the tag here instead.
+      # `curl ... | sh` hides a failed download (sh runs an empty script and exits 0), so the
+      # installer is fetched first, with retries for the 503s raw.githubusercontent throws.
       - name: Install the Blood toolchain
         run: |
-          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
+          set -euo pipefail
+          url="https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh"
+          for attempt in 1 2 3 4 5; do
+            if curl -fsSL --retry 3 --retry-delay 2 "$url" -o /tmp/install-blood.sh; then
+              break
+            fi
+            echo "installer fetch failed (attempt $attempt), waiting"
+            sleep $((attempt * 3))
+          done
+          test -s /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          test -x "$HOME/.blood/bin/blood"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Toolchain version
