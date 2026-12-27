@@ -272,6 +272,24 @@ checksums — no mocks, no assertions on log text.
 | Community tracker list | 140 entries parsed, 139 usable (HTTP + UDP) trackers merged, 37 peers on a live torrent |
 | DHT against the live network | 103 peers for a popular hash in one lookup |
 
+### Large remote file (3.7 GiB, 1/8/16 connections)
+
+One Debian DVD-1 ISO (3,964,551,168 bytes) from a remote mirror. Two runs at 1 connection,
+one run at 8/16, no warm-up; the cells are sequential, so the 8/16 rows are single-run
+readings, not replicated intervals.
+
+| connections | baria2 | aria2c | verdict |
+|---|---|---|---|
+| 1  | 201.237 s — 18.8 MiB/s | 200.308 s — 18.9 MiB/s | parity (aria2c 1.005×) |
+| 8  | 90.902 s — 41.6 MiB/s | 84.426 s — 44.8 MiB/s | aria2c 1.077× faster |
+| 16 | 88.033 s — 42.9 MiB/s | 84.204 s — 44.9 MiB/s | aria2c 1.046× faster |
+
+Every run matched the expected size; there was no reference SHA for this remote cell, so
+integrity here is size-based, not hash-based — the local suite is byte-exact. Both tools
+scale ~2.3× from 1 to 8 connections and then plateau near 45 MiB/s: that is the link/mirror,
+not the client. The 5–8% edge for aria2c at 8/16 is small and comes from single runs; at
+1 connection the difference is within noise.
+
 `make bench` and the TLS fixtures skip gracefully when `aria2c` or a TLS 1.3-capable Python is
 missing.
 
