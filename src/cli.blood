@@ -11,6 +11,8 @@ pub struct Config {
     pub max_concurrent: u64,
     /// aria2c-style batch file (`-` reads stdin).
     pub input_file: Option<str>,
+    /// Expected digest of the finished file (`--checksum=type=hex`).
+    pub checksum: Option<baria2.checksum.Spec>,
     pub min_split_size: u64,
     /// PEM bundle used instead of the system anchors (private CA / self-signed test server).
     pub ca_certificate: Option<str>,
@@ -62,12 +64,13 @@ usage: baria2 [options] <url...>
       --tracker-list=<URL|FILE>        extra trackers for every torrent (default: the
                                        community list at cf.trackerslist.com)
       --no-default-trackers            keep only the torrent's own trackers
+      --checksum=<TYPE=HEX>            verify the finished file (sha-1, sha-256, md5)
   -q, --quiet                          no progress output
   -h, --help                           this text
   -V, --version                        print version
 
 exit codes: 0 ok, 2 bad CLI, 3 bad URL/404, 6 network/DNS, 7 incomplete,
-            9 write/disk, 18 file validation
+            9 write/disk, 18 file validation, 32 checksum mismatch
 """
 
 pub fn parse(args: Vec<str>) -> Result<Config, str> {
@@ -80,6 +83,7 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
         out: Option<str>.None,
         max_concurrent: 4,
         input_file: Option<str>.None,
+        checksum: Option<baria2.checksum.Spec>.None,
         min_split_size: 524288,
         ca_certificate: Option<str>.None,
         max_peers: 20,
@@ -134,6 +138,13 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
                     }
                 }
                 .Some(.InputFile) => cfg.input_file = Option.Some(value),
+                .Some(.Checksum) => {
+                    let parsed = baria2.checksum.parse(value)
+                    match parsed {
+                        .Ok(spec) => cfg.checksum = Option.Some(spec),
+                        .Err(e) => { return .Err("baria2: ${e.why}") }
+                    }
+                }
                 .Some(.MaxConcurrent) => {
                     match parse_positive(value) {
                         .Some(n) => cfg.max_concurrent = n,
@@ -195,6 +206,7 @@ pub enum Target {
     Split,
     MaxConcurrent,
     InputFile,
+    Checksum,
     MinSplit,
     Dir,
     Out,
@@ -213,6 +225,7 @@ fn flag_target(name: str) -> Option<Target> {
         "--split" | "-s" => .Some(.Split),
         "--max-concurrent-downloads" | "-j" => .Some(.MaxConcurrent),
         "--input-file" | "-i" => .Some(.InputFile),
+        "--checksum" => .Some(.Checksum),
         "--min-split-size" => .Some(.MinSplit),
         "--dir" | "-d" => .Some(.Dir),
         "--out" | "-o" => .Some(.Out),

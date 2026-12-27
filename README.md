@@ -22,7 +22,7 @@ for by hand.
 - ~5.1k lines of Blood across 19 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
-- 58 black-box tests that assert on bytes and exit codes, against local servers.
+- 69 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -49,12 +49,13 @@ for by hand.
 | 5 | 0.5.0 | Community tracker list, cached and merged into every torrent |
 | 6 | 0.6.0 | Seeding: inbound listener, unchoke slots, disk-backed uploads, `--seed-time` |
 | 7 | 0.7.0 | Batch mode: `-i/--input-file`, mirrors per line, per-entry options, stdin |
+| 8 | 0.8.0 | Checksums: `--checksum=type=hex` (sha-1, sha-256, md5), per entry too |
 
 Working on macOS (arm64) with Blood `0.0.25`. The suite is green:
 
 ```
 $ make test
-passed: 58   failed: 0
+passed: 69   failed: 0
 ```
 
 ## Build
@@ -93,6 +94,9 @@ baria2 -d /tmp/dl "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10"
 # seed what you have: verify from disk, serve for an hour
 baria2 -d /tmp/iso --seed-time 60 --listen-port 6881 debian.torrent
 
+# verify the result before trusting it
+baria2 --checksum=sha-256=9f86d0…8e55 -d /tmp/dl https://mirror/file.iso
+
 # a batch file: one entry per line, TAB-separated mirrors, indented options
 baria2 -i downloads.txt
 baria2 -i -              # read the list from stdin
@@ -112,6 +116,7 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 | `-o, --out=<FILE>` | URL basename | output file name inside `DIR` |
 | `-j, --max-concurrent-downloads=<N>` | 4 | URLs downloaded at the same time |
 | `-i, --input-file=<FILE\|->` | — | read URIs from a file (`-` = stdin) |
+| `--checksum=<TYPE=HEX>` | — | verify the finished file: `sha-1`, `sha-256` or `md5` |
 | `--min-split-size=<BYTES>` | 524288 | do not split files smaller than this |
 | `--ca-certificate=<FILE>` | system roots | trust this PEM bundle instead |
 | `--max-peers=<N>` | 20 | simultaneous BitTorrent peers |
@@ -138,6 +143,7 @@ Compatible with aria2c, so wrappers and cron jobs keep working:
 | 7 | download incomplete, peer failure |
 | 9 | disk or write error |
 | 18 | file size does not match `Content-Length` |
+| 32 | checksum mismatch (the file is removed) |
 
 ## How it works
 
@@ -155,6 +161,11 @@ download per line, extra URIs on that line separated by a TAB are mirrors, and i
 `key=value` lines (`dir`, `out`, `split`, `max-connection-per-server`, `min-split-size`,
 `continue`) apply to the entry above them. A failing entry does not stop the batch; the exit
 code reports the first failure and every other entry still completes.
+
+Checksums follow aria2's syntax (`--checksum=sha-256=…`) and apply per download; in a batch
+file each entry can carry its own `checksum=` line. The digest is computed over the finished
+file in 1 MiB chunks (constant memory), and a mismatch deletes the payload — a wrong file left
+on disk is worse than no file.
 
 Design points worth calling out:
 
@@ -214,13 +225,15 @@ missing.
   endgame, no rarest-first picking, no encryption (MSE/PE).
 - The DHT is per-run and read-only: no node-table persistence, no `announce_peer`.
 - Choking is a fixed slot count (`--max-uploads`), not tit-for-tat.
-- No HTTP proxy support and no credential handling; batch mode has no per-entry checksums yet.
+- No HTTP proxy support and no credential handling.
+- `md5` verification reads the file whole in this build (sha-1 and sha-256 stream in 1 MiB
+  chunks), so it is refused above 512 MiB.
 - Real-swarm behaviour depends on peers actually being reachable; a lookup can return dozens
   of peers that are all behind NAT.
 
 ## Roadmap
 
-- Per-download checksum verification (`--checksum=sha-256=…`).
+- `--max-overall-download-limit` and per-peer upload limits.
 - UDP trackers (BEP 15) and `announce_peer`, so the DHT node can contribute.
 - Rarest-first piece picking and an endgame mode.
 - Rate limits (`--max-overall-download-limit`) and a JSON-RPC surface.

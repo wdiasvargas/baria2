@@ -52,7 +52,7 @@ pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, s
     while i < cfg.urls.len() {
         let urls: Vec<str> = Vec.new()
         urls.push(cfg.urls[i].clone())
-        entries.push(baria2.batch.Entry { urls, dir: Option.None, out: Option.None, split: Option.None, conns: Option.None, min_split: Option.None, resume: false })
+        entries.push(baria2.batch.Entry { urls, dir: Option.None, out: Option.None, split: Option.None, conns: Option.None, min_split: Option.None, resume: false, checksum: Option.None })
         i += 1
     }
     run_batch(entries, cfg)
@@ -141,11 +141,63 @@ fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.n
             std.sys.Stdio.eprintln("baria2: trying mirror ${i + 1}/${entry.urls.len()}")
         }
         let c = run_one(entry.urls[i].clone(), eff, policy.clone())
-        if c == 0 { return 0 }
+        if c == 0 {
+            return check_output(entry.urls[i].clone(), eff, entry.checksum.clone())
+        }
         if code == 0 { code = c }
         i += 1
     }
     code
+}
+
+/// `--checksum`: hash the finished file and compare. A mismatch removes the file (as aria2c
+/// does) so a bad payload never sits on disk pretending to be complete.
+fn check_output(url_text: str, cfg: baria2.cli.Config, raw: Option<str>) -> u16 needs { std.sys.Fs, std.sys.Stdio } {
+    let spec: Option<baria2.checksum.Spec> = match raw {
+        .Some(text) => {
+            let parsed = baria2.checksum.parse(text)
+            match parsed {
+                .Ok(s) => Option.Some(s),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("baria2: ${e.why}")
+                    return 2u16
+                }
+            }
+        }
+        .None => cfg.checksum.clone(),
+    }
+    let wanted = match spec {
+        .Some(s) => s,
+        .None => return 0u16,
+    }
+
+    let parsed_url: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(url_text)?) } catch { _ => .Err(()) }
+    let u = match parsed_url {
+        .Ok(v) => v,
+        .Err(_) => return 0u16,
+    }
+    let name = baria2.worker.output_name(u, cfg.out.clone())
+    let path = std.path.join(cfg.dir, name)
+
+    let verdict = baria2.checksum.verify(path.clone(), wanted.clone())
+    match verdict {
+        .Ok(true) => {
+            if !cfg.quiet {
+                std.sys.Stdio.eprintln("baria2: ${baria2.checksum.label(wanted)} matches ${path}")
+            }
+            0u16
+        }
+        .Ok(false) => {
+            let removed: Result<(), ()> = try { .Ok(std.sys.Fs.remove(path.clone())?) } catch { _ => .Err(()) }
+            let _ = removed
+            std.sys.Stdio.eprintln("baria2: checksum mismatch on ${path} — file removed")
+            32u16
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("baria2: cannot verify ${path}: ${e.why}")
+            9u16
+        }
+    }
 }
 
 fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {

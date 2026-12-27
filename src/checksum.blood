@@ -1,0 +1,210 @@
+namespace baria2.checksum
+
+/// Hash used to validate a finished download. `--checksum` follows aria2's
+/// `type=hex` syntax: `sha-1=…`, `sha-256=…`, `md5=…`.
+pub enum Algo {
+    Sha1,
+    Sha256,
+    Md5,
+}
+
+pub struct Spec {
+    pub algo: Algo,
+    pub hex: str,
+}
+
+@derive(std.Show)
+pub struct SumError {
+    pub why: str,
+}
+
+fn bad(why: str) -> SumError {
+    SumError { why: why.clone() }
+}
+
+/// md5 has no streaming implementation in the stdlib; read the file whole, but not blindly.
+const MD5_MAX_BYTES: u64 = 536870912
+
+fn hex_val(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i32() }
+    if c >= 65 && c <= 70 { return (c - 55).to_i32() }
+    if c >= 97 && c <= 102 { return (c - 87).to_i32() }
+    -1
+}
+
+pub fn parse(text: str) -> Result<Spec, SumError> {
+    let trimmed = text.trim()
+    let eq: Result<u64, ()> = try { .Ok(trimmed.find("=")?) } catch { _ => .Err(()) }
+    let at = match eq {
+        .Ok(v) => v,
+        .Err(_) => return .Err(bad("--checksum wants type=hex, got '${trimmed}'")),
+    }
+    let name = trimmed[0..at].clone().trim()
+    let hex = trimmed[at + 1..].clone().trim()
+    let algo = if name == "sha-1" || name == "sha1" {
+        Algo.Sha1
+    } else if name == "sha-256" || name == "sha256" {
+        Algo.Sha256
+    } else if name == "md5" {
+        Algo.Md5
+    } else {
+        return .Err(bad("unknown checksum type '${name}' (sha-1, sha-256, md5)"))
+    }
+    let want = match algo {
+        .Sha1 => 40u64,
+        .Sha256 => 64u64,
+        .Md5 => 32u64,
+    }
+    if hex.len() != want {
+        return .Err(bad("${name} checksum must be ${want} hex characters, got ${hex.len()}"))
+    }
+    let i: u64 = 0
+    while i < hex.len() {
+        if hex_val(hex.byte(i)) < 0 {
+            return .Err(bad("checksum has a non-hex character at position ${i}"))
+        }
+        i += 1
+    }
+    .Ok(Spec { algo, hex })
+}
+
+pub fn hex_of(data: [u8]) -> str {
+    let alphabet = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+    let i: u64 = 0
+    while i < data.len() {
+        out.push_byte(alphabet.byte((data[i] / 16).to_u64()))
+        out.push_byte(alphabet.byte((data[i] % 16).to_u64()))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn read_chunk(fd: std.os.Fd, at: u64, want: u64) -> Result<Vec<u8>, SumError> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let got: Result<u64, ()> = try { .Ok(std.sys.Fs.read_at(fd, at, want, mut buf)?) } catch {
+        _ => .Err(()),
+    }
+    match got {
+        .Ok(n) => {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            let i: u64 = 0
+            let view = buf.view_of()
+            while i < n {
+                out.push(view[i])
+                i += 1
+            }
+            .Ok(out)
+        }
+        .Err(_) => .Err(bad("cannot read the downloaded file")),
+    }
+}
+
+/// Reads the whole file (md5 path only).
+fn read_whole(fd: std.os.Fd, size: u64) -> Result<Vec<u8>, SumError> needs { std.sys.Fs } {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let at: u64 = 0
+    while at < size {
+        let want = std.num.min(1048576, size - at)
+        let chunk = read_chunk(fd, at, want)?
+        let i: u64 = 0
+        while i < chunk.len() {
+            out.push(chunk[i])
+            i += 1
+        }
+        at += want
+    }
+    .Ok(out)
+}
+
+/// Hashes the file at `path` and compares with the expected digest.
+pub fn verify(path: str, spec: Spec) -> Result<bool, SumError> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)?) } catch {
+        _ => .Err(()),
+    }
+    let fd = match opened {
+        .Ok(h) => h,
+        .Err(_) => return .Err(bad("cannot open ${path} for verification")),
+    }
+    let size_result: Result<u64, ()> = try { .Ok(std.sys.Fs.stat_fd(fd)?.len) } catch { _ => .Err(()) }
+    let size = match size_result {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(bad("cannot size ${path}"))
+        }
+    }
+
+    let computed = match spec.algo {
+        .Sha1 => {
+            let h = std.crypto.Sha1.new()
+            let at: u64 = 0
+            while at < size {
+                let want = std.num.min(1048576, size - at)
+                let chunk = match read_chunk(fd, at, want) {
+                    .Ok(c) => c,
+                    .Err(e) => {
+                        std.sys.Fs.close_quiet(move fd)
+                        return .Err(e)
+                    }
+                }
+                std.crypto.Sha1.update(mut h, chunk.view_of())
+                at += want
+            }
+            hex_of(std.crypto.Sha1.finish(mut h))
+        }
+        .Sha256 => {
+            let h = std.crypto.Sha256.new()
+            let at: u64 = 0
+            while at < size {
+                let want = std.num.min(1048576, size - at)
+                let chunk = match read_chunk(fd, at, want) {
+                    .Ok(c) => c,
+                    .Err(e) => {
+                        std.sys.Fs.close_quiet(move fd)
+                        return .Err(e)
+                    }
+                }
+                std.crypto.Sha256.update(mut h, chunk.view_of())
+                at += want
+            }
+            hex_of(std.crypto.Sha256.finish(mut h))
+        }
+        .Md5 => {
+            if size > MD5_MAX_BYTES {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err(bad("md5 is read-whole in this build; file is over 512 MiB"))
+            }
+            let body = match read_whole(fd, size) {
+                .Ok(b) => b,
+                .Err(e) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    return .Err(e)
+                }
+            }
+            hex_of(std.crypto.md5(body.view_of()))
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+
+    let i: u64 = 0
+    while i < 64 {
+        if i >= computed.len() || i >= spec.hex.len() { break }
+        if lower(computed.byte(i)) != lower(spec.hex.byte(i)) { return .Ok(false) }
+        i += 1
+    }
+    .Ok(computed.len() == spec.hex.len())
+}
+
+/// Name used in messages: "sha-256", "sha-1", "md5".
+pub fn label(spec: Spec) -> str {
+    match spec.algo {
+        .Sha1 => "sha-1",
+        .Sha256 => "sha-256",
+        .Md5 => "md5",
+    }
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= 65 && c <= 70 { c + 32 } else { c }
+}

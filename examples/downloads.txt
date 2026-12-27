@@ -4,7 +4,7 @@
 #   * extra URIs on the same line, separated by a TAB, are mirrors for that download
 #   * an indented "key=value" line applies to the entry above it
 #
-# Keys: dir, out, split, max-connection-per-server, min-split-size, continue
+# Keys: dir, out, split, max-connection-per-server, min-split-size, continue, checksum
 #
 # Usage:  baria2 -i examples/downloads.txt
 #         baria2 -i - < examples/downloads.txt
@@ -18,6 +18,13 @@ https://mirror.a/file.iso	https://mirror.b/file.iso	https://mirror.c/file.iso
   out=file.iso
   split=16
   max-connection-per-server=8
+
+# verify the payload before keeping it (sha-1, sha-256 or md5).
+# The digest below is a placeholder: replace it with the one published for the file,
+# otherwise the download succeeds and is then removed as a mismatch (exit 32).
+https://example.org/distro.iso
+  dir=/srv/iso
+#  checksum=sha-256=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 
 # an interrupted download: continue from the control file
 https://example.org/big.img

@@ -3,6 +3,19 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [0.8.0] - 2026-12-27
+
+### Added
+- **`--checksum=<TYPE=HEX>`**: verify the finished file with `sha-1`, `sha-256` or `md5`,
+  aria2 syntax. The digest is computed over the file in 1 MiB chunks (constant memory);
+  `md5` is read-whole and refused above 512 MiB.
+- Per-entry `checksum=` in the input file, so a batch can carry a digest per download.
+- Exit code **32** on mismatch, matching aria2, and the bad payload is removed from disk.
+- Malformed specs are rejected at parse time: unknown type, wrong hex length, non-hex byte.
+
+### Changed
+- The exit-code table in `--help` now lists 32.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added

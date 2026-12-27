@@ -22,6 +22,10 @@ Batch mode is covered by feeding the suite a generated input file (comments, per
 options, a dead first mirror, stdin) and asserting the same hashes as a single-URL download;
 one entry deliberately 404s to prove the batch continues and the exit code still reports it.
 
+Checksum cases compare against digests computed by `shasum`/`hashlib` on a reference download,
+and assert the two halves of the contract separately: a matching digest exits 0, a mismatching
+one exits 32 **and** leaves no file behind.
+
 ## Conventions
 
 - Every test asserts on **bytes** (`shasum -a 256`) or on an **exit code**, never on log text.

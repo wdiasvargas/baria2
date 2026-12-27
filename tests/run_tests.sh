@@ -206,6 +206,45 @@ printf '%s\n  bogus=1\n' "$BASE/file.bin" > "$WORK/batch-bad.txt"
 $BIN -i "$WORK/batch-bad.txt" >/dev/null 2>&1
 expect_code "unknown option in the input file" 2 $?
 
+say "== checksum =="
+REF256=$(shasum -a 256 "$WORK/ref.bin" | cut -d' ' -f1)
+REF1=$(shasum -a 1 "$WORK/ref.bin" | cut -d' ' -f1)
+REFMD5=$(python3 -c 'import hashlib,sys;print(hashlib.md5(open(sys.argv[1],"rb").read()).hexdigest())' "$WORK/ref.bin")
+
+$BIN -q -d "$WORK/ck1" --checksum=sha-256="$REF256" "$BASE/file.bin"
+expect_code "sha-256 matches" 0 $?
+cmp_hash "verified file is byte-exact" "$WORK/ck1/file.bin"
+
+$BIN -q -d "$WORK/ck2" --checksum=sha-1="$REF1" "$BASE/file.bin"
+expect_code "sha-1 matches" 0 $?
+
+$BIN -q -d "$WORK/ck3" --checksum=md5="$REFMD5" "$BASE/file.bin"
+expect_code "md5 matches" 0 $?
+
+ZERO64=$(python3 -c 'print("0"*64)')
+$BIN -q -d "$WORK/ck4" --checksum=sha-256="$ZERO64" "$BASE/file.bin" >/dev/null 2>&1
+expect_code "wrong checksum is reported (32)" 32 $?
+if [ -e "$WORK/ck4/file.bin" ]; then
+  bad "mismatched file was left on disk"
+else
+  ok "mismatched file removed"
+fi
+
+$BIN -q --checksum=bogus "$BASE/file.bin" >/dev/null 2>&1
+expect_code "malformed checksum spec" 2 $?
+
+printf '%s\n  dir=%s\n  out=good.bin\n  checksum=sha-256=%s\n' \
+  "$BASE/file.bin" "$WORK/ck5" "$REF256" > "$WORK/ckb.txt"
+$BIN -q -i "$WORK/ckb.txt"
+expect_code "batch entry checksum passes" 0 $?
+cmp_hash "batch-verified file is byte-exact" "$WORK/ck5/good.bin"
+
+printf '%s\n  dir=%s\n  out=bad.bin\n  checksum=sha-1=%s\n' \
+  "$BASE/file.bin" "$WORK/ck6" "0000000000000000000000000000000000000000" > "$WORK/ckc.txt"
+$BIN -q -i "$WORK/ckc.txt" >/dev/null 2>&1
+expect_code "batch entry checksum fails (32)" 32 $?
+if [ -e "$WORK/ck6/bad.bin" ]; then bad "batch mismatch left the file"; else ok "batch mismatch removed the file"; fi
+
 say "== BitTorrent =="
 # Local seeder + HTTP tracker: deterministic swarm, no internet needed.
 TOR=$WORK/tor; mkdir -p "$TOR"

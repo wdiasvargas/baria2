@@ -10,6 +10,7 @@ pub struct Entry {
     pub conns: Option<u64>,
     pub min_split: Option<u64>,
     pub resume: bool,
+    pub checksum: Option<str>,
 }
 
 @derive(std.Show)
@@ -65,7 +66,7 @@ pub fn parse(text: str) -> Result<Vec<Entry>, BatchError> {
             urls.push(url)
         }
         if urls.len() == 0 { continue }
-        entries.push(Entry { urls, dir: Option.None, out: Option.None, split: Option.None, conns: Option.None, min_split: Option.None, resume: false })
+        entries.push(Entry { urls, dir: Option.None, out: Option.None, split: Option.None, conns: Option.None, min_split: Option.None, resume: false, checksum: Option.None })
     }
     if entries.len() == 0 { return .Err(bad("no URIs in the input file")) }
     .Ok(entries)
@@ -93,6 +94,10 @@ fn apply_option(mut entries: Vec<Entry>, text: str) -> Result<(), BatchError> {
     }
     if key == "out" {
         entries[last].out = Option.Some(value)
+        return .Ok(())
+    }
+    if key == "checksum" {
+        entries[last].checksum = Option.Some(value)
         return .Ok(())
     }
     if key == "continue" {
