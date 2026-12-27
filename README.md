@@ -1,5 +1,8 @@
 # baria2
 
+[![ci](https://github.com/wdiasvargas/baria2/actions/workflows/ci.yml/badge.svg)](https://github.com/wdiasvargas/baria2/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A small, fast `aria2c` work-alike for **HTTP/1.1 multi-connection downloads** and
 **BitTorrent** — `.torrent` files, magnet links, DHT and seeding — written in
 [Blood](https://github.com/anomalyco/blood), a pre-alpha systems language.
