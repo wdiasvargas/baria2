@@ -20,8 +20,16 @@ pub struct Node {
 }
 
 /// One UDP socket plus the little state a lookup needs.
+/// A write token handed out by a `get_peers` reply; `announce_peer` is refused without one.
+pub struct Token {
+    pub host: str,
+    pub port: u16,
+    pub token: Vec<u8>,
+}
+
 pub struct Dht {
     pub fd: std.os.Fd,
+    pub tokens: Vec<Token>,
     pub id: [u8; 20],
     pub nodes: Vec<Node>,
     pub tx: u8,
@@ -100,7 +108,7 @@ pub fn start() -> Result<Dht, DhtError> needs { std.sys.Net, std.sys.Random } {
         id[i] = if i < raw.len() { raw[i] } else { 0 }
         i += 1
     }
-    .Ok(Dht { fd, id, nodes: Vec.new(), tx: 0, sent: 0, recv: 0, last_error: "" })
+    .Ok(Dht { fd, tokens: Vec.new(), id, nodes: Vec.new(), tx: 0, sent: 0, recv: 0, last_error: "" })
 }
 
 pub fn close(move d: Dht) needs { std.sys.Net } {
@@ -239,18 +247,25 @@ fn matches_tx(raw: [u8], tx: u8) -> bool {
 }
 
 /// Pulls `nodes` and `values` out of a response.
-fn read_answer(move raw: Vec<u8>) -> (Vec<Node>, Vec<baria2.tracker.Peer>) {
+pub struct Answer {
+    pub nodes: Vec<Node>,
+    pub peers: Vec<baria2.tracker.Peer>,
+    pub token: Option<Vec<u8>>,
+}
+
+fn read_answer(move raw: Vec<u8>) -> Answer {
     let nodes: Vec<Node> = Vec.new()
     let peers: Vec<baria2.tracker.Peer> = Vec.new()
+    let empty = Answer { nodes: Vec.new(), peers: Vec.new(), token: Option.None }
     let parsed = baria2.bencode.parse(raw)
     let doc = match parsed {
         .Ok(d) => d,
-        .Err(_) => return (nodes, peers),
+        .Err(_) => return empty,
     }
     let root = doc.root.clone()
     let r = match baria2.bencode.dict_get(doc, root, "r") {
         .Some(v) => v,
-        .None => return (nodes, peers),
+        .None => return Answer { nodes, peers, token: Option.None },
     }
     let nodes_span = baria2.bencode.dict_get_str(doc, r.clone(), "nodes")
     match nodes_span {
@@ -287,7 +302,21 @@ fn read_answer(move raw: Vec<u8>) -> (Vec<Node>, Vec<baria2.tracker.Peer>) {
         }
         .None => {}
     }
-    (nodes, peers)
+    // `r.token` is what an announce_peer will need.
+    let token: Option<Vec<u8>> = match baria2.bencode.dict_get_str(doc, r, "token") {
+        .Some(span) => {
+            let raw_token = baria2.bencode.bytes_of(doc, span)
+            let copy: Vec<u8> = Vec.with_capacity(raw_token.len())
+            let i: u64 = 0
+            while i < raw_token.len() {
+                copy.push(raw_token[i])
+                i += 1
+            }
+            Option.Some(copy)
+        }
+        .None => Option.None,
+    }
+    Answer { nodes, peers, token }
 }
 
 /// Asks the routers who they know, so the first `get_peers` has somewhere to go.
@@ -324,8 +353,8 @@ pub fn bootstrap(mut d: Dht, wait_ms: u64, override: Option<str>) needs { std.sy
         let answer = exchange(mut d, host, port, query, tx, wait_ms)
         match answer {
             .Some(raw) => {
-                let (nodes, _peers) = read_answer(raw)
-                add_nodes(mut d, nodes)
+                let answer = read_answer(raw)
+                add_nodes(mut d, answer.nodes)
             }
             .None => {}
         }
@@ -414,16 +443,22 @@ pub fn get_peers(mut d: Dht, info_hash: [u8; 20], budget: u64, wait_ms: u64) -> 
         let answer = exchange(mut d, node.host, node.port, query, tx, wait_ms)
         match answer {
             .Some(raw) => {
-                let (nodes, found) = read_answer(raw)
+                let answer = read_answer(raw)
+                let nodes = answer.nodes.clone()
                 let k: u64 = 0
                 while k < nodes.len() {
                     insert_sorted(mut frontier, nodes[k].clone(), info_hash)
                     k += 1
                 }
                 let j: u64 = 0
-                while j < found.len() {
-                    peers.push(found[j].clone())
+                while j < answer.peers.len() {
+                    peers.push(answer.peers[j].clone())
                     j += 1
+                }
+                // Keep the token: without it this peer cannot be announced to later.
+                match answer.token {
+                    .Some(t) => d.tokens.push(Token { host: node.host.clone(), port: node.port, token: t }),
+                    .None => {}
                 }
             }
             .None => {}
@@ -432,4 +467,189 @@ pub fn get_peers(mut d: Dht, info_hash: [u8; 20], budget: u64, wait_ms: u64) -> 
         if peers.len() >= 32 { break }
     }
     peers
+}
+
+fn announce_query(id: [u8; 20], info_hash: [u8; 20], port: u16, token: Vec<u8>, tx: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(160)
+    b.push_str("d1:ad2:id20:")
+    b.push_bytes(id)
+    b.push_str("9:info_hash20:")
+    b.push_bytes(info_hash)
+    b.push_str("4:porti")
+    b.push_u64(port.to_u64())
+    b.push_str("e5:token")
+    b.push_u64(token.len())
+    b.push_byte(58)
+    b.push_bytes(token.view_of())
+    b.push_str("e1:q13:announce_peer1:t2:")
+    b.push_str(tx_tag(tx))
+    b.push_str("1:y1:qe")
+    b.into_vec()
+}
+
+/// Tells the nodes that handed us a token that we serve this torrent on `port`.
+pub fn announce_peer(mut d: Dht, info_hash: [u8; 20], port: u16, wait_ms: u64) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    let tokens = d.tokens.clone()
+    let acknowledged: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() && i < 16 {
+        let t = tokens[i].clone()
+        i += 1
+        let tx = next_tx(mut d)
+        let query = announce_query(d.id, info_hash, port, t.token.clone(), tx)
+        let answer = exchange(mut d, t.host.clone(), t.port, query, tx, wait_ms)
+        match answer {
+            .Some(raw) => {
+                // A node answers with y:r when it accepted the announcement; y:e is a refusal.
+                let parsed = baria2.bencode.parse(raw)
+                match parsed {
+                    .Ok(doc) => {
+                        match baria2.bencode.dict_get_str(doc, doc.root.clone(), "y") {
+                            .Some(span) => {
+                                let text = baria2.bencode.text_of(doc, span) ?? ""
+                                if text == "r" { acknowledged += 1 }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    acknowledged
+}
+
+pub fn nodes_path() -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? { return .None }
+    .Some("${home}/.cache/baria2/dht-nodes.txt")
+}
+
+/// Persists the node table so the next run starts warm: `id_hex host:port` per line.
+pub fn save_nodes(d: Dht, path: str) -> u64 needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.with_capacity(d.nodes.len() * 48)
+    let i: u64 = 0
+    let written: u64 = 0
+    while i < d.nodes.len() && i < 200 {
+        let n = d.nodes[i].clone()
+        b.push_str(baria2.torrent.hex_hash(n.id))
+        b.push_byte(32)
+        b.push_str(n.host.clone())
+        b.push_byte(58)
+        b.push_u64(n.port.to_u64())
+        b.push_byte(10)
+        written += 1
+        i += 1
+    }
+    if written == 0 { return 0 }
+    let wrote: Result<(), ()> = try { .Ok(std.sys.Fs.write(path, b.into_vec())?) } catch { _ => .Err(()) }
+    match wrote {
+        .Ok(_) => {}
+        .Err(_) => return 0,
+    }
+    written
+}
+
+fn hex_nibble(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i32() }
+    if c >= 97 && c <= 102 { return (c - 87).to_i32() }
+    if c >= 65 && c <= 70 { return (c - 55).to_i32() }
+    -1
+}
+
+/// Reads a previously saved table; malformed lines are skipped, never fatal.
+pub fn load_nodes(mut d: Dht, path: str) -> u64 needs { std.sys.Fs } {
+    let raw: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(path.clone())?) } catch { _ => .Err(()) }
+    let bytes = match raw {
+        .Ok(b) => b,
+        .Err(_) => return 0,
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? { return 0 }
+    let lines = text.split("\n")
+    let loaded: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone().trim()
+        i += 1
+        if line.len() < 42 { continue }
+        let id = [0u8; 20]
+        let k: u64 = 0
+        let ok = true
+        while k < 20 {
+            let hi = hex_nibble(line.byte(k * 2))
+            let lo = hex_nibble(line.byte(k * 2 + 1))
+            if hi < 0 || lo < 0 { ok = false; break }
+            id[k] = (hi * 16 + lo).to_u8()
+            k += 1
+        }
+        if !ok { continue }
+        let rest = line[41..].clone().trim()
+        let colon: Result<u64, ()> = try { .Ok(rest.find(":")?) } catch { _ => .Err(()) }
+        let at = match colon {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let host = rest[0..at].clone()
+        let port_text = rest[at + 1..].clone()
+        let parsed: Result<u16, ()> = try { .Ok(std.num.parse_u64(port_text)?.to_u16()) } catch { _ => .Err(()) }
+        let port = match parsed {
+            .Ok(v) if v > 0 => v,
+            .Ok(_) => continue,
+            .Err(_) => continue,
+        }
+        let node = Node { id, host, port }
+        if !d.nodes.contains(node.clone()) {
+            d.nodes.push(node)
+            loaded += 1
+        }
+    }
+    loaded
+}
+
+/// A short contribution session: warm the table from disk, look the torrent up (which is what
+/// hands out write tokens), announce ourselves as a source, then persist the table again.
+pub fn contribute(info_hash: [u8; 20], port: u16, bootstrap: Option<str>, quiet: bool) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    contribute_with(nodes_path(), info_hash, port, bootstrap, quiet)
+}
+
+/// Same, with the cache path already resolved: `Env` is not shareable, so a worker cannot
+/// look it up itself.
+pub fn contribute_with(path: Option<str>, info_hash: [u8; 20], port: u16, bootstrap: Option<str>, quiet: bool) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let started = start()
+    let d = match started {
+        .Ok(v) => v,
+        .Err(e) => {
+            if !quiet { std.sys.Stdio.eprintln("baria2: DHT: ${e.why}") }
+            return 0
+        }
+    }
+    let dd = d
+    match path.clone() {
+        .Some(p) => {
+            let loaded = load_nodes(mut dd, p)
+            if !quiet && loaded > 0 {
+                std.sys.Stdio.eprintln("baria2: ${loaded} DHT node(s) from the saved table")
+            }
+        }
+        .None => {}
+    }
+    if dd.nodes.len() < 8 {
+        baria2.dht.bootstrap(mut dd, 1000, bootstrap.clone())
+    }
+    // get_peers is what earns the tokens announce_peer needs.
+    let found = get_peers(mut dd, info_hash, 8, 800)
+    let ack = announce_peer(mut dd, info_hash, port, 1000)
+    match path {
+        .Some(p) => {
+            let saved = save_nodes(dd, p)
+            if !quiet && saved > 0 {
+                std.sys.Stdio.eprintln("baria2: saved ${saved} DHT node(s) for next time")
+            }
+        }
+        .None => {}
+    }
+    close(move dd)
+    let _ = found
+    ack
 }

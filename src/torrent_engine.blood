@@ -443,6 +443,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     let stop = std.sync.Shared.new_mutex<bool>(false)
     let slots = std.sync.Shared.new_mutex<u64>(0)
     let share = baria2.seeder.Share { meta: meta.clone(), dir: cfg.dir.clone() }
+    let warm_path = baria2.dht.nodes_path()
     let uplink = listen_port > 0
     if !cfg.quiet && uplink {
         std.sys.Stdio.eprintln("baria2: seeding on port ${listen_port}")
@@ -465,6 +466,20 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
                 std.sync.Shared.release_mutex(move sh)
                 std.sync.Shared.release_mutex(move sl)
                 std.sync.Shared.release_mutex(move sp)
+            })
+        }
+
+        // Publishing ourselves takes network waits; it must not hold up the listener.
+        if uplink && cfg.dht_announce {
+            tasks.push_linear(fork {
+                let ack = baria2.dht.contribute_with(warm_path.clone(), meta.info_hash, listen_port, cfg.dht_bootstrap.clone(), cfg.quiet)
+                if !cfg.quiet {
+                    if ack > 0 {
+                        std.sys.Stdio.eprintln("baria2: announced to ${ack} DHT node(s)")
+                    } else {
+                        std.sys.Stdio.eprintln("baria2: DHT announcement not acknowledged")
+                    }
+                }
             })
         }
 

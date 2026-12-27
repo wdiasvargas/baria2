@@ -22,7 +22,7 @@ for by hand.
 - ~5.1k lines of Blood across 19 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
-- 90 black-box tests that assert on bytes and exit codes, against local servers.
+- 96 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -53,12 +53,13 @@ for by hand.
 | 9 | 0.9.0 | Rate limits: overall and per-download, download and upload |
 | 10 | 0.10.0 | Per-entry overrides in batch mode, bandwidth limits included |
 | 11 | 0.11.0 | UDP trackers (BEP 15), unlocking the 84 `udp://` entries of the community list |
+| 12 | 0.12.0 | DHT `announce_peer` and a node table persisted between runs |
 
 Working on macOS (arm64) with Blood `0.0.25`. The suite is green:
 
 ```
 $ make test
-passed: 90   failed: 0
+passed: 96   failed: 0
 ```
 
 ## Build
@@ -136,6 +137,7 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 | `--dht-bootstrap=<host:port,...>` | public routers | DHT entry points |
 | `--tracker-list=<URL\|FILE>` | `cf.trackerslist.com` | extra trackers merged into every torrent |
 | `--no-default-trackers` | off | keep only the torrent's own trackers |
+| `--no-dht-announce` | off | do not publish a seeded torrent to the DHT |
 | `-q, --quiet` | off | no progress output |
 
 Both `--flag=value` and `--flag value` are accepted, as are glued short forms (`-x8`, `-s4`).
@@ -240,7 +242,8 @@ missing.
   handshake; RSA trust anchors only.
 - BitTorrent is v1 only: no v2/hybrid torrents, no WebSocket trackers, no `ut_pex`, no
   endgame, no rarest-first picking, no encryption (MSE/PE).
-- The DHT is per-run and read-only: no node-table persistence, no `announce_peer`.
+- The DHT client announces but does not serve: it answers no `get_peers` queries, so it is a
+  contributor, not a full node. The saved node table is capped at 200 entries.
 - Choking is a fixed slot count (`--max-uploads`), not tit-for-tat.
 - No HTTP proxy support and no credential handling.
 - `md5` verification reads the file whole in this build (sha-1 and sha-256 stream in 1 MiB
@@ -250,7 +253,6 @@ missing.
 
 ## Roadmap
 
-- `announce_peer` and a persisted DHT node table, so the node can contribute back.
 - Rarest-first piece picking and an endgame mode.
 - Rate limits (`--max-overall-download-limit`) and a JSON-RPC surface.
 - Windows/ARM Linux CI once the toolchain supports those targets reliably.

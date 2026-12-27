@@ -3,6 +3,20 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [0.12.0] - 2026-12-27
+
+### Added
+- **`announce_peer` (BEP 5)**: `get_peers` replies carry a write token, and while seeding those
+  tokens are spent announcing the torrent at the listening port, so other clients can find the
+  seed. `--no-dht-announce` turns it off.
+- **Persisted node table**: `~/.cache/baria2/dht-nodes.txt` keeps up to 200 `id host:port` lines
+  and is loaded before bootstrapping, so successive runs start warm.
+- The test seeder hands out tokens and records accepted announcements; the suite asserts the
+  announcement reached it, that the table round-trips, and that the flag suppresses it.
+
+### Fixed
+- `--seed-time=0` was rejected ("expected a positive integer") even though 0 is its default.
+
 ## [0.11.0] - 2026-12-27
 
 ### Added

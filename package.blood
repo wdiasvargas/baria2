@@ -1,6 +1,6 @@
 Package {
     name: "baria2"
-    version: "0.11.0"
+    version: "0.12.0"
     entry: "baria2.main"
     caps: [.Fs, .Net, .Clock, .Stdio, .Env, .Process, .Random, .Scheduler]
     deps: [

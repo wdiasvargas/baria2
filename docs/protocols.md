@@ -61,6 +61,12 @@ KRPC queries over UDP: `find_node` against the routers, then closest-first `get_
 sorted by XOR distance to the target, ~24 queries). Replies are correlated with the query by
 the `t` transaction id, because `DatagramInfo` does not expose the sender address.
 
+The client also contributes: `get_peers` replies carry a `token`, and while seeding those tokens
+are used to `announce_peer` the torrent at the listening port, so other clients can find us. The
+node table is saved to `~/.cache/baria2/dht-nodes.txt` (`id host:port` per line, 200 entries) and
+loaded on the next run, which is what turns the first lookup from a cold bootstrap into a warm
+walk. We answer no queries ourselves — this is a contributor, not a DHT node.
+
 ## Deliberately out of scope
 
 | Feature | Why |

@@ -36,6 +36,8 @@ pub struct Config {
     pub default_trackers: bool,
     /// Where that list comes from (URL or local file); None means the built-in default.
     pub tracker_list: Option<str>,
+    /// Announce the torrent to the DHT while seeding.
+    pub dht_announce: bool,
     pub quiet: bool,
     pub help: bool,
     pub version: bool,
@@ -70,6 +72,7 @@ usage: baria2 [options] <url...>
       --tracker-list=<URL|FILE>        extra trackers for every torrent (default: the
                                        community list at cf.trackerslist.com)
       --no-default-trackers            keep only the torrent's own trackers
+      --no-dht-announce                do not publish the torrent to the DHT
       --checksum=<TYPE=HEX>            verify the finished file (sha-1, sha-256, md5)
       --max-overall-download-limit=<SPEED>  total download cap, e.g. 5M, 800K (0 = off)
       --max-download-limit=<SPEED>     cap for one download (0 = off)
@@ -107,6 +110,7 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
         max_uploads: 4,
         default_trackers: true,
         tracker_list: Option<str>.None,
+        dht_announce: true,
         quiet: false,
         help: false,
         version: false,
@@ -119,6 +123,7 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
         if a == "-c" || a == "--continue" { cfg.resume = true; i += 1; continue }
         if a == "-q" || a == "--quiet" { cfg.quiet = true; i += 1; continue }
         if a == "--no-default-trackers" { cfg.default_trackers = false; i += 1; continue }
+        if a == "--no-dht-announce" { cfg.dht_announce = false; i += 1; continue }
         if a == "--" {
             // everything after -- is positional
             i += 1
@@ -198,7 +203,7 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
                     }
                 }
                 .Some(.SeedTime) => {
-                    match parse_positive(value) {
+                    match parse_non_negative(value) {
                         .Some(n) => cfg.seed_time = n,
                         .None => { return .Err(bad_value("--seed-time", value)) }
                     }
@@ -310,6 +315,17 @@ fn short_value(a: str) -> Option<str> {
     let c = a.byte(1)
     if c != 120 && c != 115 && c != 106 && c != 100 && c != 111 { return .None }
     .Some(a[2..].clone())
+}
+
+/// Like `parse_positive`, but 0 is meaningful ("do not seed after the download").
+fn parse_non_negative(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.len() == 0 { return .None }
+    let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(t)?) } catch { _ => .Err(()) }
+    match parsed {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
 }
 
 fn parse_positive(text: str) -> Option<u64> {

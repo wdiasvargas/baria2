@@ -448,6 +448,45 @@ fi
 kill "$SEEDJOB" 2>/dev/null; wait "$SEEDJOB" 2>/dev/null
 stop_seed
 
+say "== dht announce + node table =="
+start_seed "$TOR/ap.bin" "$TOR/ap.torrent" --size 262144 --piece 32768 --tracker-port 49390 --peer-port 49391 --dht-port 49392
+AP_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)
+mkdir -p "$TOR/apseed" && cp "$TOR/ap.bin" "$TOR/apseed/ap.bin"
+rm -f "$HOME/.cache/baria2/dht-nodes.txt"
+
+$BIN -q -d "$TOR/apseed" --seed-time 0 --listen-port 49393 --dht-bootstrap 127.0.0.1:49392 --no-default-trackers "$TOR/ap.torrent"
+expect_code "seed-only run with a DHT announce" 0 $?
+if grep -q "announce_peer accepted: ${AP_HASH} port=49393" "$WORK/seed.log"; then
+  ok "the DHT node accepted our announce_peer"
+else
+  bad "announce_peer never reached the node"
+fi
+TABLE="$HOME/.cache/baria2/dht-nodes.txt"
+if [ -s "$TABLE" ] && grep -qE '^[0-9a-f]{40} 127\.0\.0\.1:49392$' "$TABLE"; then
+  ok "node table persisted (id + address)"
+else
+  bad "node table missing or malformed"
+fi
+
+# the next run must start from the saved table instead of bootstrapping blind
+OUT=$($BIN -d "$TOR/apseed" --seed-time 0 --listen-port 49394 --dht-bootstrap 127.0.0.1:49392 --no-default-trackers "$TOR/ap.torrent" 2>&1)
+if printf '%s' "$OUT" | grep -q "DHT node(s) from the saved table"; then
+  ok "second run loaded the saved table"
+else
+  bad "saved table was not reused"
+fi
+
+# and the flag turns the announcement off
+: > "$WORK/seed.log"
+$BIN -q -d "$TOR/apseed" --seed-time 0 --listen-port 49395 --dht-bootstrap 127.0.0.1:49392 --no-default-trackers --no-dht-announce "$TOR/ap.torrent"
+expect_code "--no-dht-announce run" 0 $?
+if grep -q "announce_peer accepted" "$WORK/seed.log"; then
+  bad "--no-dht-announce still announced"
+else
+  ok "--no-dht-announce suppressed the announce"
+fi
+stop_seed
+
 say "== community tracker list =="
 # A magnet with no tr= can only be resolved through the merged list, so a hit here
 # proves the list was parsed and used for the announce.

@@ -96,10 +96,26 @@ def dht_responder(sock):
             continue
         tx = req.get(b"t", b"aa")
         q = req.get(b"q")
+        sys.stderr.write("dht query: %s\n" % (q,))
+        sys.stderr.flush()
         if q == b"get_peers":
-            body = (b"d1:rd2:id20:" + DHT_ID + b"6:valuesl6:" + compact_peer +
-                    b"e5:nodes26:" + compact_node + b"e1:t" + str(len(tx)).encode() + b":" + tx +
-                    b"1:y1:re")
+            # a token is what lets the client announce itself back to us
+            body = (b"d1:rd2:id20:" + DHT_ID + b"5:nodes26:" + compact_node +
+                    b"5:token4:tokn" + b"6:valuesl6:" + compact_peer + b"e" +
+                    b"e1:t" + str(len(tx)).encode() + b":" + tx + b"1:y1:re")
+        elif q == b"announce_peer":
+            args = req.get(b"a", {})
+            ih = args.get(b"info_hash", b"")
+            prt = args.get(b"port", 0)
+            tok = args.get(b"token", b"")
+            if tok == b"tokn":
+                sys.stderr.write("announce_peer accepted: %s port=%d\n" % (ih.hex(), prt))
+                sys.stderr.flush()
+                body = (b"d1:rd2:id20:" + DHT_ID + b"e1:t" + str(len(tx)).encode() +
+                        b":" + tx + b"1:y1:re")
+            else:
+                body = (b"d1:ed2:t" + str(len(tx)).encode() + b":" + tx +
+                        b"1:y1:ee")
         elif q == b"find_node":
             body = (b"d1:rd2:id20:" + DHT_ID + b"5:nodes26:" + compact_node + b"e1:t" +
                     str(len(tx)).encode() + b":" + tx + b"1:y1:re")
