@@ -13,7 +13,8 @@ favour whichever tool happens to go first. One warm-up round is discarded. It re
 - **median** wall time, with a **95% bootstrap interval** (2000 resamples, no distribution
   assumption);
 - mean ± stdev, min/max, throughput in MiB/s and CPU seconds (user+sys of the child);
-- **integrity**: every download is SHA-256 checked against a reference fetched once up front.
+- **integrity**: every download is SHA-256 checked against a reference when one is available
+  (the remote large-file cell is size-checked, no reference).
 
 Two rules make the output meaningful:
 
@@ -87,6 +88,24 @@ exists.
 
 All three produced the published SHA-256. On a 100 ms link the eight connections hide the
 round-trip cost that curl pays eight times in sequence.
+
+### Large single file, remote (3.7 GiB, 1/8/16 connections)
+
+One Debian DVD-1 ISO (3,964,551,168 bytes), downloaded from a remote mirror. Two runs at
+1 connection, one run at 8/16, no warm-up; the cells are sequential, so the 8/16 rows are
+single-run readings, not replicated intervals.
+
+| connections | baria2 | aria2c | verdict |
+|---|---|---|---|
+| 1  | 201.237 s — 18.8 MiB/s | 200.308 s — 18.9 MiB/s | parity (aria2c 1.005×) |
+| 8  | 90.902 s — 41.6 MiB/s | 84.426 s — 44.8 MiB/s | aria2c 1.077× faster |
+| 16 | 88.033 s — 42.9 MiB/s | 84.204 s — 44.9 MiB/s | aria2c 1.046× faster |
+
+Every run matched the expected size (`size_ok`); there was no reference SHA for this remote
+cell, so integrity here is size-based, not hash-based — the local suite is byte-exact.
+Both tools scale ~2.3× from 1 to 8 connections and then plateau near 45 MiB/s, which is the
+link/mirror rather than either client. The 5–8% edge for aria2c at 8/16 is small and comes
+from single runs; at 1 connection the difference is within noise.
 
 ## Upload (chunked) vs curl
 

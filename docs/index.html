@@ -249,7 +249,8 @@ footer { padding: var(--band) 0 calc(var(--band) / 2); border-top: 1px solid var
     <h2><span class="num">02</span>measured, not claimed</h2>
     <p class="lede">Every number below comes from the harness in this repository, which runs the tools
       in interleaved rounds, discards a warm-up, reports medians with 95% bootstrap intervals, and
-      hashes each download. A difference is only printed when the intervals do not overlap.</p>
+      hashes each download when a reference is available. A difference is only printed when the
+      intervals do not overlap.</p>
 
     <h3 style="margin:2.6rem 0 .6rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted-2);font-size:calc(var(--fs)*.84)">download, loopback, 4 connections, 3 runs each</h3>
     <table>
@@ -268,6 +269,23 @@ footer { padding: var(--band) 0 calc(var(--band) / 2); border-top: 1px solid var
       256 MiB cell that compared all three at 4 connections: plain <code>curl</code> did it in
       <span class="win">0.151 s</span>, ahead of both downloaders (baria2 0.254 s, aria2c 0.612 s),
       because one cached sequential stream has nothing to hide and no bookkeeping to pay for.</p>
+
+    <h3 style="margin:2.6rem 0 .6rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted-2);font-size:calc(var(--fs)*.84)">large file, 3.7 GiB, remote, 1/8/16 connections</h3>
+    <table>
+      <thead><tr><th>connections</th><th class="num">baria2</th><th class="num">aria2c</th><th>verdict</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td class="num">201.2 s · 18.8 MiB/s</td><td class="num">200.3 s · 18.9 MiB/s</td><td>parity (aria2c 1.005×)</td></tr>
+        <tr><td>8</td><td class="num">90.9 s · 41.6 MiB/s</td><td class="num win">84.4 s · 44.8 MiB/s</td><td>aria2c 1.077× faster</td></tr>
+        <tr><td>16</td><td class="num">88.0 s · 42.9 MiB/s</td><td class="num win">84.2 s · 44.9 MiB/s</td><td>aria2c 1.046× faster</td></tr>
+      </tbody>
+    </table>
+    <p class="note" style="margin-top:1rem">One 3.7 GiB Debian DVD-1 ISO (3,964,551,168 bytes), remote,
+      two runs at 1 connection and one run at 8/16, no warm-up. Every run matched the expected
+      size; the remote harness has no reference SHA for this cell, so it is a size check, not a
+      hash check — the local suite is byte-exact. Both tools scale ~2.3× from 1 to 8 connections
+      and then plateau near 45 MiB/s: that is the link/mirror, not the client. At 8/16 the
+      5–8% edge for aria2c is small and comes from single runs, so treat it as indicative; at
+      1 connection the two are within noise.</p>
 
     <h3 style="margin:2.6rem 0 .6rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted-2);font-size:calc(var(--fs)*.84)">upload, 32 MiB, loopback</h3>
     <table>
