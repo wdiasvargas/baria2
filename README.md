@@ -128,7 +128,7 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 | Flag | Default | Meaning |
 |---|---|---|
 | `-x, --max-connection-per-server=<N>` | 8 (max 16) | connections per file when the server supports `Accept-Ranges` |
-| `-s, --split=<N>` | 8 | segments to split the file into |
+| `-s, --split=<N>` | 8 | how many ways to split the file; the planner adds work units on top (see *How it works*) |
 | `-c, --continue` | off | resume from `<file>.baria2` |
 | `-d, --dir=<DIR>` | `.` | output directory |
 | `-o, --out=<FILE>` | URL basename | output file name inside `DIR` |
@@ -139,7 +139,7 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 | `--max-download-limit=<SPEED>` | 0 (off) | cap on one download |
 | `--max-overall-upload-limit=<SPEED>` | 0 (off) | cap on total upload throughput |
 | `--max-upload-limit=<SPEED>` | 0 (off) | cap on one torrent's upload |
-| `--min-split-size=<BYTES>` | 524288 | do not split files smaller than this |
+| `--min-split-size=<BYTES>` | 524288 | never plan a work unit smaller than this |
 | `--ca-certificate=<FILE>` | system roots | trust this PEM bundle instead |
 | `--max-peers=<N>` | 20 | simultaneous BitTorrent peers |
 | `--listen-port=<N>` | 6881 | inbound port for seeding (`0` = any) |
@@ -244,6 +244,14 @@ main.blood ──► download.blood ──► segment.blood ──► worker.blo
 Two engines share one transport layer: `net.open` returns the same buffered socket whether
 the connection is plain or TLS, so the HTTP parser, the range engine, the tracker client and
 the peer wire never branch on transport.
+
+Segmentation is adaptive. The file is cut into work units of at least `--min-split-size`
+bytes — roughly four per `-s` segment, so a 5 MiB file at the default 512 KiB floor is ten
+units — and the fixed pool of `-x` connections pulls units from one shared queue. A
+connection that finishes a unit takes the next one, so a fast connection ends up carrying
+more of the file and a connection the server throttles holds only its own unit instead of
+capping the whole download at its speed. `-s 1` still means "do not split", and a resumed
+run keeps the unit layout recorded in `<file>.baria2`, so its offsets stay valid.
 
 Batch mode deserves a note of its own: an input file is the same format aria2 uses — one
 download per line, extra URIs on that line separated by a TAB are mirrors, and indented

@@ -155,6 +155,74 @@ else
   bad "B-02: close-on-response reused a dead socket ($CL_REQS requests, $CL_CONNS connections)"
 fi
 
+say "== adaptive splitting (B-03) =="
+# The pool is fixed and pulls smaller work units from one queue. /uneven*/file.bin
+# throttles the first connection that asks for a range to ~320 KiB/s, so a client that
+# pins one large segment per connection can only finish at that connection's share of the
+# file. The server's own byte counter is the honest measure: with N connections a static
+# split hands the throttled one 1/N of the body, an adaptive plan hands it one unit.
+range_count() { # header-log line count before the run
+  tail -n +$(( $1 + 1 )) "$WORK/hdr.log" | grep -c '^Range: bytes='
+}
+adaptive_case() { # conns split path dir
+  local conns=$1 split=$2 path=$3 dir=$4 before t0 t1
+  before=$(wc -l < "$WORK/hdr.log")
+  stats_reset "$path"
+  t0=$(date +%s%N)
+  "$BIN" -q -x "$conns" -s "$split" -d "$dir" -o f.bin "$BASE$path"
+  AC_RC=$?
+  t1=$(date +%s%N)
+  AC_SECS=$(( (t1 - t0) / 1000000000 ))
+  AC_SLOW=$(stats_field "$path" slow_bytes)
+  AC_BYTES=$(stats_field "$path" bytes)
+  AC_RANGES=$(range_count "$before")
+}
+
+# `-s 1` keeps its old meaning: no splitting, one unit, one range request.
+adaptive_case 1 1 /ka/file.bin "$WORK/ad0"
+expect_code "B-03: -s 1 stays a single unit" 0 "$AC_RC"
+cmp_hash "B-03: -s 1 content" "$WORK/ad0/f.bin"
+if [ "$AC_RANGES" -eq 1 ]; then
+  ok "B-03: -s 1 made exactly one range request"
+else
+  bad "B-03: -s 1 made $AC_RANGES range requests"
+fi
+
+# Two connections, two segments: a static plan gives the throttled connection half of the
+# body, and nothing can finish before that half arrives.
+adaptive_case 2 2 /uneven-a/file.bin "$WORK/ad1"
+expect_code "B-03: 2 connections, one throttled" 0 "$AC_RC"
+cmp_hash "B-03: 2-connection content is byte-exact" "$WORK/ad1/f.bin"
+if [ "$AC_BYTES" -eq "$BODY_SIZE" ]; then
+  ok "B-03: every byte fetched once ($AC_BYTES)"
+else
+  bad "B-03: server served $AC_BYTES bytes for a $BODY_SIZE-byte file"
+fi
+if [ "$AC_RANGES" -gt 2 ]; then
+  ok "B-03: -s 2 planned $AC_RANGES work units"
+else
+  bad "B-03: -s 2 planned only $AC_RANGES unit(s)"
+fi
+if [ "$AC_SLOW" -lt $(( BODY_SIZE / 4 )) ]; then
+  ok "B-03: throttled connection carried $AC_SLOW of $BODY_SIZE bytes (<25%; a static split gives it 50%)"
+else
+  bad "B-03: throttled connection carried $AC_SLOW bytes — the download is pinned to it"
+fi
+if [ "$AC_SECS" -lt 12 ]; then
+  ok "B-03: finished in ${AC_SECS}s despite the throttled connection"
+else
+  bad "B-03: took ${AC_SECS}s — throughput was capped by the throttled connection"
+fi
+
+adaptive_case 4 4 /uneven-b/file.bin "$WORK/ad2"
+expect_code "B-03: 4 connections, one throttled" 0 "$AC_RC"
+cmp_hash "B-03: 4-connection content is byte-exact" "$WORK/ad2/f.bin"
+if [ "$AC_SLOW" -lt $(( BODY_SIZE / 5 )) ]; then
+  ok "B-03: throttled connection carried $AC_SLOW of $BODY_SIZE bytes (<20%; a static split gives it 25%)"
+else
+  bad "B-03: throttled connection carried $AC_SLOW bytes (a static split gives it 25%)"
+fi
+
 say "== per-segment retry after a dropped connection =="
 $BIN -q -x 2 -s 2 -d "$WORK/l" -o f.bin "$BASE/flaky.bin"
 expect_code "two dropped bodies recovered" 0 $?
@@ -561,7 +629,9 @@ EOF
 cfg_run "-" "$WORK/cfg1/home" "$BASE/file.bin"
 expect_code "config: exit 0" 0 "$CFG_RC"
 cmp_hash "config: dir/split/connections content" "$WORK/cfg1/out/f.bin"
-expect_code "config: split/connections 4 (range requests)" 4 "$CFG_RANGES"
+# `-s` is the plan's floor now (B-03 adds work units on top), so assert the split happened
+# at least that many ways instead of counting an exact number of range requests.
+if [ "$CFG_RANGES" -ge 4 ]; then ok "config: 4-way split planned ($CFG_RANGES range requests)"; else bad "config: only $CFG_RANGES range request(s)"; fi
 if [ "$CFG_SECS" -ge 1200 ]; then ok "config: rate limit 2M applied (${CFG_SECS}ms)"; else bad "config: rate limit not applied (${CFG_SECS}ms)"; fi
 grep -q "^User-Agent: cfg-agent/1$" "$WORK/hdr.log" && ok "config: user-agent sent" || bad "config: user-agent missing"
 
@@ -576,7 +646,7 @@ cfg_run "$WORK/cli1" "$WORK/cfg2/home" "$BASE/file.bin" --split 2 --max-connecti
 expect_code "CLI: exit 0" 0 "$CFG_RC"
 cmp_hash "CLI: content with overrides" "$WORK/cli1/f.bin"
 if [ -f "$WORK/cfg2/out/f.bin" ]; then bad "CLI: -d did not override config dir"; else ok "CLI: -d overrides config dir"; fi
-expect_code "CLI: split/connections 2 (range requests)" 2 "$CFG_RANGES"
+if [ "$CFG_RANGES" -ge 2 ]; then ok "CLI: 2-way split planned ($CFG_RANGES range requests)"; else bad "CLI: only $CFG_RANGES range request(s)"; fi
 if [ "$CFG_SECS" -lt 1200 ]; then ok "CLI: 8M overrode config 2M (${CFG_SECS}ms)"; else bad "CLI: rate override did not apply (${CFG_SECS}ms)"; fi
 grep -q "^User-Agent: cli-agent/2$" "$WORK/hdr.log" && ok "CLI: user-agent overrides config" || bad "CLI: user-agent did not override"
 
@@ -591,7 +661,7 @@ mkdir -p "$WORK/cfg3/out"
 cfg_run "-" "$WORK/cfg3/home" "$BASE/file.bin"
 expect_code "config: underscore keys exit 0" 0 "$CFG_RC"
 cmp_hash "config: underscore keys content" "$WORK/cfg3/out/f.bin"
-expect_code "config: underscore split 2 (range requests)" 2 "$CFG_RANGES"
+if [ "$CFG_RANGES" -ge 2 ]; then ok "config: underscore split 2 planned ($CFG_RANGES range requests)"; else bad "config: only $CFG_RANGES range request(s)"; fi
 if [ "$CFG_SECS" -lt 1200 ]; then ok "config: underscore rate 8M applied (${CFG_SECS}ms)"; else bad "config: underscore rate not applied (${CFG_SECS}ms)"; fi
 
 mkdir -p "$WORK/bad1/home" "$WORK/bad2/home" "$WORK/bad3/home" "$WORK/bad4/home" "$WORK/bad5/home"
@@ -933,9 +1003,24 @@ if [ -f "$WORK/k/f.bin.baria2" ] && [ -f "$WORK/k/f.bin.part" ]; then
   ok "control file and .part left behind"
   PARTBEFORE=$(stat -f%z "$WORK/k/f.bin.part")
   DONEBEFORE=$(awk '$1=="0"{print $4}' "$WORK/k/f.bin.baria2" 2>/dev/null)
+  SEGS=$(awk '$1=="segments"{print $2}' "$WORK/k/f.bin.baria2" 2>/dev/null)
+  # B-03: the plan is many small work units, and the control file has to record all of
+  # them or a resumed run would write at the wrong offsets.
+  if [ "${SEGS:-0}" -gt 4 ]; then
+    ok "B-03: control file records $SEGS work units for -s 4"
+  else
+    bad "B-03: control file records ${SEGS:-0} work unit(s) for -s 4"
+  fi
+  stats_reset /file.bin
   $BIN -q -c -x 4 -s 4 -d "$WORK/k" -o f.bin "$BASE/file.bin?delay=0.2"
   expect_code "resumed download" 0 $?
   cmp_hash "resumed content matches curl" "$WORK/k/f.bin"
+  REFETCH=$(stats_field /file.bin bytes)
+  if [ "$REFETCH" -lt "$BODY_SIZE" ]; then
+    ok "B-03: resume fetched only the missing $REFETCH bytes"
+  else
+    bad "B-03: resume fetched $REFETCH bytes (a full re-download)"
+  fi
   if [ ! -f "$WORK/k/f.bin.baria2" ]; then ok "control file removed after success"; else bad "control file still present"; fi
   say "     (.part was $PARTBEFORE bytes, segment 0 had $DONEBEFORE bytes when killed)"
 else

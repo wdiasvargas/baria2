@@ -21,9 +21,15 @@ exercise the fallback paths a downloader needs:
   /ka/file.bin    like /file.bin; its own counter, for the keep-alive reuse tests (B-02)
   /close/file.bin like /file.bin but answers `Connection: close`, so every request is a
                   fresh TCP connection (keep-alive must degrade, not break)
-  /stats          ?path=/file.bin -> {"path", "connections", "requests"} from the server's
-                  side; `&reset=1` zeroes that path first. Connections are counted by
-                  (path, client port), so reuse shows up as fewer connections than requests.
+  /uneven*/file.bin  Range-capable, but the first connection to ask for a range on a given
+                  /uneven* path is throttled to ~320 KiB/s for the whole response while
+                  every other connection runs at full speed; /stats reports how many bytes
+                  that connection served (B-03: a slow connection must not cap a pool that
+                  can pull from a longer queue)
+  /stats          ?path=/file.bin -> {"path", "connections", "requests", "bytes", "slow_bytes"}
+                  from the server's side; `&reset=1` zeroes that path first. Connections are
+                  counted by (path, client port), so reuse shows up as fewer connections than
+                  requests.
 
 Usage: python3 server.py [--port 8080] [--size 1048576] [--chunk-delay 0.05]
 """
@@ -45,28 +51,71 @@ BODY = b""
 ETAG = ""
 FLAKY = {"n": 0}
 LAST_MODIFIED = "Wed, 01 Jan 2025 00:00:00 GMT"
-STATS = {}                 # path -> {"conns": set(port), "reqs": int}
+STATS = {}                 # path -> {"conns": set(port), "reqs": int, "bytes": int, "slow_bytes": int}
 STATS_LOCK = threading.Lock()
+# B-03: one connection per path is deliberately slow, so a client that pins a range to its
+# first connection cannot finish faster than that connection's share. Path -> its slow port.
+SLOW_PORTS = {}
+SLOW_LOCK = threading.Lock()
+SLOW_CHUNK = 32 * 1024
+SLOW_DELAY = 0.1           # ~320 KiB/s
 
 
 def stats_snapshot(path, reset=False):
     with STATS_LOCK:
         entry = STATS.get(path)
         if entry is None:
-            entry = {"conns": set(), "reqs": 0}
+            entry = {"conns": set(), "reqs": 0, "bytes": 0, "slow_bytes": 0}
             STATS[path] = entry
-        out = {"path": path, "connections": len(entry["conns"]), "requests": entry["reqs"]}
+        out = {
+            "path": path,
+            "connections": len(entry["conns"]),
+            "requests": entry["reqs"],
+            "bytes": entry["bytes"],
+            "slow_bytes": entry["slow_bytes"],
+        }
         if reset:
             entry["conns"] = set()
             entry["reqs"] = 0
+            entry["bytes"] = 0
+            entry["slow_bytes"] = 0
+            with SLOW_LOCK:
+                SLOW_PORTS.pop(path, None)
     return out
+
+
+def stat_entry(path):
+    """STATS entry for `path`; caller holds STATS_LOCK."""
+    return STATS.setdefault(path, {"conns": set(), "reqs": 0, "bytes": 0, "slow_bytes": 0})
 
 
 def stats_note(path, port):
     with STATS_LOCK:
-        entry = STATS.setdefault(path, {"conns": set(), "reqs": 0})
+        entry = stat_entry(path)
         entry["conns"].add(port)
         entry["reqs"] += 1
+
+
+def stats_bytes(path, n):
+    if n <= 0:
+        return
+    with STATS_LOCK:
+        stat_entry(path)["bytes"] += n
+
+
+def stats_slow_bytes(path, n):
+    if n <= 0:
+        return
+    with STATS_LOCK:
+        stat_entry(path)["slow_bytes"] += n
+
+
+def slow_port_for(path, port):
+    """First ranged request on a path marks its connection as the slow one (B-03)."""
+    with SLOW_LOCK:
+        if path not in SLOW_PORTS:
+            SLOW_PORTS[path] = port
+        return SLOW_PORTS[path] == port
 
 
 def build_body(size: int) -> bytes:
@@ -178,13 +227,24 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "HEAD":
             return
         delay = getattr(self, "delay", 0.0)
+        step = 65536
+        slow = getattr(self, "slow", False)
+        stat_path = self.path.split("?")[0]
+        if slow:
+            # One connection per /uneven* path is deliberately slow (B-03).
+            step = SLOW_CHUNK
+            delay = SLOW_DELAY
         if delay <= 0:
             self.wfile.write(BODY[start:end + 1])
+            stats_bytes(stat_path, length)
             return
-        step = 65536
         for off in range(start, end + 1, step):
-            self.wfile.write(BODY[off:min(off + step, end + 1)])
+            piece = BODY[off:min(off + step, end + 1)]
+            self.wfile.write(piece)
             self.wfile.flush()
+            stats_bytes(stat_path, len(piece))
+            if slow:
+                stats_slow_bytes(stat_path, len(piece))
             time.sleep(delay)
 
     def _redirect(self, location, status=302):
@@ -272,6 +332,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         stats_note(path, self.client_address[1])
         self.force_close = path.startswith("/close/")
+        # B-03: the first connection to request a range on an /uneven* path serves it
+        # slowly; every other connection of the same path runs at full speed.
+        self.slow = False
+        if path.startswith("/uneven") and self.headers.get("Range") is not None:
+            self.slow = slow_port_for(path, self.client_address[1])
         if path.startswith("/basic/") or path.startswith("/digest"):
             if not self._auth_ok(path):
                 return
@@ -406,7 +471,7 @@ class Handler(BaseHTTPRequestHandler):
                 n = int(q.get("n", "3"))
             self._redirect(f"/hop?n={n - 1}" if n > 1 else "/file.bin")
             return
-        if path.startswith("/slow-stall/") or path.startswith("/basic/") or path.startswith("/digest"):
+        if path.startswith("/slow-stall/") or path.startswith("/basic/") or path.startswith("/digest") or path.startswith("/uneven"):
             rng = self._parse_range()
             if rng is None:
                 self._send_body(0, len(BODY) - 1, 200, {"Accept-Ranges": "bytes"})

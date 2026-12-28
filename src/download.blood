@@ -376,6 +376,10 @@ fn segmented(
     limits: baria2.limit.Limits,
     creds: Option<baria2.auth.Credentials>,
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { baria2.worker.Failure } {
+    // Many small work units over a fixed pool (B-03): a connection that ends a unit takes
+    // the next one from the queue, so a fast connection does more of the file and a
+    // connection the server throttles holds only its own unit. A resumed run keeps the
+    // unit layout recorded in the control file so its offsets stay valid.
     let plan = baria2.segment.plan(total, cfg.split, cfg.min_split_size, cfg.max_conn_per_server)
     let resumed = saved.is_some()
     let segments: Vec<baria2.segment.Segment> = match saved {
@@ -607,7 +611,8 @@ fn size_of(path: str) -> Option<u64> needs { std.sys.Fs } {
     }
 }
 
-/// The fork target: pull segment indices until the queue is drained.
+/// The fork target: pull work-unit indices from the shared queue until it is drained. The
+/// units are small on purpose (B-03), so the pool never waits on one slow connection.
 fn bridge(
     part: str,
     u: baria2.url.Url,
