@@ -15,3 +15,39 @@ pub struct State {
     /// `pieces.len()`, and completion is measured against it.
     pub need: u64,
 }
+
+/// B-13: how many connected peers advertise each piece, which is what rarest-first reads.
+/// A peer adds its whole bitfield when it is unchoked and drops it again when it leaves, so
+/// the counts follow the connections rather than the tracker's word.
+pub struct Avail {
+    pub counts: Vec<u32>,
+}
+
+pub fn avail_new(count: u64) -> Avail {
+    Avail { counts: Vec.filled(count, 0u32) }
+}
+
+/// Counts one bitfield in: every piece the peer set a bit for gains a copy.
+pub fn avail_add(mut a: Avail, bits: Vec<u8>) {
+    let i: u64 = 0
+    while i < bits.len() * 8 && i < a.counts.len() {
+        if bit_at(bits, i) { a.counts[i] += 1u32 }
+        i += 1
+    }
+}
+
+/// Counts a leaving peer out. Saturating, so a lost `have` cannot make the count negative.
+pub fn avail_drop(mut a: Avail, bits: Vec<u8>) {
+    let i: u64 = 0
+    while i < bits.len() * 8 && i < a.counts.len() {
+        if bit_at(bits, i) && a.counts[i] > 0u32 { a.counts[i] -= 1u32 }
+        i += 1
+    }
+}
+
+fn bit_at(bits: Vec<u8>, piece: u64) -> bool {
+    let at = piece / 8
+    if at >= bits.len() { return false }
+    let mask = 128 >> (piece % 8).to_u8()
+    (bits[at] & mask) != 0
+}

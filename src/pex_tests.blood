@@ -1,0 +1,190 @@
+namespace baria2.pex
+
+/// The BEP 11 fixture: two added peers with one flags byte each and one dropped peer.
+/// 127.0.0.1:6881, 10.0.0.5:51413 added; 192.168.1.9:6881 dropped.
+fn fixture() -> Update {
+    let added: Vec<(u64, u64)> = Vec.new()
+    added.push((2130706433u64, 6881u64))
+    added.push((167772165u64, 51413u64))
+    let flags: Vec<u8> = Vec.new()
+    flags.push(1)
+    flags.push(0)
+    let dropped: Vec<(u64, u64)> = Vec.new()
+    dropped.push((3232235785u64, 6881u64))
+    Update { added, flags, dropped }
+}
+
+/// "d5:added12:", two compact addresses, "5:added.f2:", two flags, "7:dropped6:", one
+/// compact address, "e".
+fn fixture_bytes() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(100)  // 'd'
+    out.push(53)   // '5'
+    out.push(58)   // ':'
+    out.push(97)
+    out.push(100)
+    out.push(100)
+    out.push(101)
+    out.push(100)
+    out.push(49)   // '1'
+    out.push(50)   // '2'
+    out.push(58)   // ':'
+    out.push(127)
+    out.push(0)
+    out.push(0)
+    out.push(1)
+    out.push(26)   // 6881 >> 8
+    out.push(225)  // 6881 & 0xff
+    out.push(10)
+    out.push(0)
+    out.push(0)
+    out.push(5)
+    out.push(200)  // 51413 >> 8
+    out.push(213)  // 51413 & 0xff
+    out.push(55)   // '7': "added.f" is seven bytes, so "7:added.f"
+    out.push(58)
+    out.push(97)
+    out.push(100)
+    out.push(100)
+    out.push(101)
+    out.push(100)
+    out.push(46)
+    out.push(102)
+    out.push(50)
+    out.push(58)
+    out.push(1)
+    out.push(0)
+    out.push(55)   // '7'
+    out.push(58)
+    out.push(100)
+    out.push(114)
+    out.push(111)
+    out.push(112)
+    out.push(112)
+    out.push(101)
+    out.push(100)
+    out.push(54)   // '6'
+    out.push(58)
+    out.push(192)
+    out.push(168)
+    out.push(1)
+    out.push(9)
+    out.push(26)
+    out.push(225)
+    out.push(101)  // 'e'
+    out
+}
+
+fn same_bytes(msg: std.bytes.Bytes, want: Vec<u8>) -> bool {
+    let got = msg.view_of()
+    if got.len() != want.len() { return false }
+    let i: u64 = 0
+    while i < got.len() {
+        if got[i] != want[i] { return false }
+        i += 1
+    }
+    true
+}
+
+test "ut_pex encodes the BEP 11 fixture byte for byte" {
+    let msg = encode(1, fixture())
+    // The wire body is our extension id, then the dictionary the fixture spells out.
+    let want: Vec<u8> = Vec.new()
+    want.push(1)
+    let dict = fixture_bytes()
+    let i: u64 = 0
+    while i < dict.len() {
+        want.push(dict[i])
+        i += 1
+    }
+    assert same_bytes(msg, want)
+}
+
+test "ut_pex decodes the BEP 11 fixture" {
+    let msg = encode(1, fixture())
+    let got = decode(msg) ?? { return assert false }
+    assert got.added.len() == 2
+    let (ip0, port0) = got.added[0]
+    assert ip0 == 2130706433u64
+    assert port0 == 6881u64
+    let (ip1, port1) = got.added[1]
+    assert ip1 == 167772165u64
+    assert port1 == 51413u64
+    assert got.flags.len() == 2
+    assert got.flags[0] == 1
+    assert got.flags[1] == 0
+    assert got.dropped.len() == 1
+    let (dip, dport) = got.dropped[0]
+    assert dip == 3232235785u64
+    assert dport == 6881u64
+}
+
+test "a ut_pex message without dropped still decodes" {
+    let u = empty()
+    u.added.push((16777343u64, 51413u64))
+    u.flags.push(0)
+    let msg = encode(1, u)
+    let got = decode(msg) ?? { return assert false }
+    assert got.added.len() == 1
+    assert got.dropped.len() == 0
+    let (ip, port) = got.added[0]
+    assert ip == 16777343u64
+    assert port == 51413u64
+}
+
+test "a ut_pex message with a flag count that disagrees is refused" {
+    let body = std.bytes.Bytes.with_capacity(40)
+    // id 1, "d5:added6:" + one peer + "5:added.f2:" + two flags + "e"
+    body.push_byte(1)
+    body.push_str("d5:added6:")
+    body.push_bytes(fixture_bytes().view_of()[8..14])
+    body.push_str("5:added.f2:\x01\x00")
+    body.push_str("e")
+    assert decode(body).is_none()
+}
+
+test "a non-pex or truncated ut_pex body is refused" {
+    let short = std.bytes.Bytes.with_capacity(4)
+    short.push_byte(1)
+    short.push_str("de")
+    assert decode(short).is_none()
+
+    let empty_body = std.bytes.Bytes.with_capacity(2)
+    empty_body.push_byte(0)
+    empty_body.push_str("de")
+    assert decode(empty_body).is_none()
+}
+
+test "the added list is bounded, so one message cannot flood the roster" {
+    let u = empty()
+    let i: u64 = 0
+    while i < 60 {
+        u.added.push((2130706433u64 + i, 6881u64 + i))
+        u.flags.push(0)
+        i += 1
+    }
+    let got = decode(encode(1, u)) ?? { return assert false }
+    assert got.added.len() == MAX_ENTRIES
+}
+
+test "the extended handshake names ut_pex with the message id we chose" {
+    // The body starts with the BEP 10 extension id byte (0 = the handshake itself).
+    let hello = handshake(1)
+    assert (hello.to_str() ?? "") == "\x00d1:md6:ut_pexi1eee"
+
+    let other = handshake(7)
+    assert (other.to_str() ?? "") == "\x00d1:md6:ut_pexi7eee"
+}
+
+test "ip text and value round trip" {
+    assert (ip_of("127.0.0.1") ?? 0u64) == 2130706433u64
+    assert (ip_of("10.0.0.5") ?? 0u64) == 167772165u64
+    assert (ip_of("192.168.1.9") ?? 0u64) == 3232235785u64
+    assert ip_text(2130706433u64) == "127.0.0.1"
+    assert ip_text(3232235785u64) == "192.168.1.9"
+    // A host name is not an address, and neither is a fifth octet or an empty part.
+    assert ip_of("example.test").is_none()
+    assert ip_of("10.0.0.5.7").is_none()
+    assert ip_of("10.0..5").is_none()
+    assert ip_of("10.0.0.256").is_none()
+}

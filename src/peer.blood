@@ -12,6 +12,8 @@ pub const ID_BITFIELD: u8 = 5
 pub const ID_REQUEST: u8 = 6
 pub const ID_PIECE: u8 = 7
 pub const ID_CANCEL: u8 = 8
+/// BEP 10: the extended message that carries every extension (handshake, ut_metadata, ut_pex).
+pub const ID_EXTENDED: u8 = 20
 
 @derive(std.Show)
 pub struct WireError {
