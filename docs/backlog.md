@@ -275,10 +275,17 @@ and server-chain verification is unconditional (`TrustStore` is the only trust i
 `insecure`/`skip_verify` option). This needs new std-lib TLS client API (client identity plus a
 verification policy). No baria2 code was changed; revisit when the compiler exposes those knobs.
 
-### B-34 — Proxy bypass and per-scheme proxies (P1, S)
-`--no-proxy` (comma-separated hosts and CIDR ranges) and `--http-proxy` / `--https-proxy` as
-separate settings. Needed the moment `--socks` covers more than HTTP (B-15, B-16): routing LAN
-traffic through a proxy is wrong, and wanting a different proxy per scheme is normal.
+### B-34 — Proxy bypass and per-scheme proxies (P1, S) — DONE
+
+`src/proxy.blood` picks the transport per request: `--https-proxy`/`--http-proxy` for the target
+scheme, else `--all-proxy`, else the legacy `--socks`; a host matching `--proxy-bypass` (names,
+`.domains`, IPv4/CIDR, comma/space separated) or any host under `--no-proxy` dials directly.
+`net.open` and `worker.open_conn` ask it, so every redirect hop is re-evaluated. All proxies are
+SOCKS5 endpoints (`host:port` or `socks5://…`; `http://…` exits 2); bad ports, an empty bypass list
+and bad CIDRs exit 2 at parse time and for the config keys. `.onion` always goes through the proxy
+(a bypass entry is ignored; `--no-proxy` + `.onion` exits 2), and a torrent over any configured
+proxy is still refused (B-15). 40 suite checks (including a CONNECT log proving a bypassed host
+never reaches the proxy) plus 7 unit tests.
 
 ### B-35 — A JSON-RPC subset for interoperability (P1, L)
 `aria2.addUri`, `aria2.tellStatus`, `aria2.pause`, `aria2.remove`, `aria2.getVersion` with

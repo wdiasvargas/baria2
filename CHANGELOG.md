@@ -91,6 +91,13 @@ phase lands with tests that prove the behaviour end to end.
   resolves a magnet only from B-28's saved .torrent (else 3). `torrent_engine.scan_pieces`/
   `verify_only` list corrupted/missing piece indexes (exit 7 incomplete, 0 complete) without
   announce/peer/seed or writing a .part. 21 suite checks + 1 unit test (401 total).
+- B-34: proxy bypass and per-scheme proxies — `--http-proxy`, `--https-proxy`, `--all-proxy`
+  (SOCKS5 endpoints; an `http://` spec exits 2), `--proxy-bypass` (names, `.domains`, IPv4/CIDR)
+  and `--no-proxy`, with config keys. Selection per request: scheme-specific → all-proxy → legacy
+  `--socks`; a bypass/no-proxy host dials directly; every redirect hop is re-evaluated. `.onion`
+  always goes through the proxy (a bypass entry is ignored; `--no-proxy` + `.onion` exits 2), and a
+  torrent over any proxy is still refused (B-15). New `src/proxy.blood`; 40 suite checks + 7 unit
+  tests (433 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and
