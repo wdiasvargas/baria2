@@ -17,6 +17,7 @@ RPC_PID=""
 RPC_SRV=""
 B35_OFF_PID=""
 V6_SRV=""
+NNTP_PID=""
 
 say() { printf '%s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); say "  ok   $*"; }
@@ -40,6 +41,7 @@ cleanup() {
   [ -n "${B35_OFF_PID:-}" ] && kill "$B35_OFF_PID" 2>/dev/null
   [ -n "${V6_SRV:-}" ] && kill "$V6_SRV" 2>/dev/null
   [ -n "${B26_SRV:-}" ] && kill "$B26_SRV" 2>/dev/null
+  [ -n "${NNTP_PID:-}" ] && kill "$NNTP_PID" 2>/dev/null
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -325,6 +327,119 @@ CNF
   fi
 
   kill "$TLSSRV" 2>/dev/null
+fi
+
+# B-38: NNTP/NZB. The fixture is a deterministic yEnc-encoded payload behind implicit TLS,
+# with RFC 4643 auth, dot-stuffing, a 430 article and a one-shot truncated article for
+# resume. Counters in stats.json prove the connection pool from the server's side.
+if [ -n "$TLSPY" ] && [ -f "$TLS/ca.pem" ]; then
+  nntp_stat() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2],0))' "$1" "$2"; }
+  start_nntp() { # dir [extra fixture args...]
+    local dir=$1
+    shift
+    NNTPPORT=$(free_port)
+    "$TLSPY" tests/nntp_server.py --port "$NNTPPORT" --cert "$TLS/srv.pem" --key "$TLS/srv.key" \
+      --user baria2 --pass s3cret \
+      --nzb-out "$dir/good.nzb" --nzb-missing-out "$dir/missing.nzb" \
+      --expect-out "$dir/expected.bin" --stats-out "$dir/stats.json" "$@" \
+      >"$dir/server.log" 2>&1 &
+    NNTP_PID=$!
+    for _ in $(seq 1 60); do
+      [ -s "$dir/stats.json" ] && break
+      sleep 0.1
+    done
+    sleep 0.2
+  }
+
+  say "== NNTP / NZB (B-38) =="
+  NT="$WORK/nntp1"
+  mkdir -p "$NT"
+  start_nntp "$NT"
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --nntp-connections=2 --ca-certificate="$TLS/ca.pem" -d "$NT/out" -o got.bin --nzb="$NT/good.nzb"
+  expect_code "B-38: NZB assembled over NNTP+TLS" 0 $?
+  if cmp -s "$NT/out/got.bin" "$NT/expected.bin"; then
+    ok "B-38: assembled file is byte-exact (yEnc escapes + dot-stuffing + CRLF)"
+  else
+    bad "B-38: assembled file differs from the decoded payload"
+  fi
+  NT_ESCAPED=$(nntp_stat "$NT/stats.json" escaped_bytes)
+  NT_DOTS=$(nntp_stat "$NT/stats.json" dot_stuffed_lines)
+  if [ "$NT_ESCAPED" -gt 0 ] && [ "$NT_DOTS" -gt 0 ]; then
+    ok "B-38: fixture carried $NT_ESCAPED yEnc escape(s) and $NT_DOTS dot-stuffed line(s)"
+  else
+    bad "B-38: fixture did not exercise escapes ($NT_ESCAPED) and dot-stuffing ($NT_DOTS)"
+  fi
+  NT_MAX=$(nntp_stat "$NT/stats.json" max_active)
+  NT_CONNS=$(nntp_stat "$NT/stats.json" connections)
+  if [ "$NT_MAX" -le 2 ] && [ "$NT_CONNS" -eq 2 ]; then
+    ok "B-38: 8 articles pooled over 2 persistent connections (server saw $NT_CONNS, max $NT_MAX)"
+  else
+    bad "B-38: pool ignored --nntp-connections=2 (server saw $NT_CONNS connections, max $NT_MAX)"
+  fi
+
+  # The positional form is the documented convenience for `--nzb=`.
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --ca-certificate="$TLS/ca.pem" -d "$NT/out2" -o got.bin "$NT/good.nzb"
+  expect_code "B-38: positional FILE.nzb" 0 $?
+  if cmp -s "$NT/out2/got.bin" "$NT/expected.bin"; then
+    ok "B-38: positional NZB is byte-exact"
+  else
+    bad "B-38: positional NZB differs"
+  fi
+  kill "$NNTP_PID" 2>/dev/null
+
+  NT2="$WORK/nntp2"
+  mkdir -p "$NT2"
+  start_nntp "$NT2"
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=wrong \
+    --ca-certificate="$TLS/ca.pem" -d "$NT2/out" -o got.bin --nzb="$NT2/good.nzb" >/dev/null 2>&1
+  expect_code "B-38: AUTHINFO PASS rejected" 6 $?
+  if [ "$(nntp_stat "$NT2/stats.json" auth_failures)" -ge 1 ]; then
+    ok "B-38: server recorded the rejected password"
+  else
+    bad "B-38: auth failure was not recorded"
+  fi
+  kill "$NNTP_PID" 2>/dev/null
+
+  NT3="$WORK/nntp3"
+  mkdir -p "$NT3"
+  start_nntp "$NT3"
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --max-tries=2 --ca-certificate="$TLS/ca.pem" -d "$NT3/out" -o got.bin --nzb="$NT3/missing.nzb" >/dev/null 2>&1
+  expect_code "B-38: 430 missing article fails (exit 3)" 3 $?
+  NT_MISS=$(nntp_stat "$NT3/stats.json" missing_bodies)
+  if [ "$NT_MISS" -eq 2 ]; then
+    ok "B-38: 430 was retried twice (--max-tries=2)"
+  else
+    bad "B-38: 430 attempts were $NT_MISS, wanted 2"
+  fi
+  kill "$NNTP_PID" 2>/dev/null
+
+  NT4="$WORK/nntp4"
+  mkdir -p "$NT4"
+  start_nntp "$NT4" --drop-id "part5@baria2.test" --drop-after 200
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --nntp-connections=2 --max-tries=1 --ca-certificate="$TLS/ca.pem" \
+    -d "$NT4/out" -o got.bin --nzb="$NT4/good.nzb" >/dev/null 2>&1
+  expect_code "B-38: truncated article leaves a resumable run (exit 7)" 7 $?
+  if [ -f "$NT4/out/got.bin.part" ] && [ -f "$NT4/out/got.bin.baria2" ]; then
+    ok "B-38: .part and .baria2 sidecar kept for resume"
+  else
+    bad "B-38: interrupted run did not keep its .part/sidecar"
+  fi
+  $BIN -q -c --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --nntp-connections=2 --ca-certificate="$TLS/ca.pem" \
+    -d "$NT4/out" -o got.bin --nzb="$NT4/good.nzb"
+  expect_code "B-38: -c resumes the NZB" 0 $?
+  if cmp -s "$NT4/out/got.bin" "$NT4/expected.bin"; then
+    ok "B-38: resumed file is byte-exact"
+  else
+    bad "B-38: resumed file differs"
+  fi
+  kill "$NNTP_PID" 2>/dev/null
+else
+  say "  skip B-38 NNTP: needs an OpenSSL 3 python (TLS 1.3) and the suite's test certificate"
 fi
 
 say "== input file (-i) =="

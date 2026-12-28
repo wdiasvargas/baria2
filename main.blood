@@ -65,6 +65,12 @@ fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Signals,
     if cfg.enable_rpc {
         return baria2.rpc.run(cfg)
     }
+    // B-38: an NZB is a local index of NNTP articles, not a URL. It owns its own provider
+    // pool and sidecar; the HTTP range engine, proxies and `-x` do not apply.
+    let first_arg = if cfg.urls.len() > 0 { cfg.urls[0].clone() } else { "".clone() }
+    if cfg.nzb_file.is_some() || baria2.nntp.is_nzb_arg(first_arg.clone()) {
+        return baria2.nntp.run(cfg).to_u8()
+    }
     // A SOCKS proxy carries TCP only, so BitTorrent (DHT/udp/peers) would bypass it: refuse
     // a torrent over any configured proxy instead of leaking (B-15, B-34). B-16's explicit
     // --allow-torrent-over-socks lifts the refusal and tunnels each peer instead.

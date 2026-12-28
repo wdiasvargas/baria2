@@ -1,0 +1,1339 @@
+namespace baria2.nntp
+
+// B-38: Usenet downloads. An NZB names articles by Message-ID and gives the decoded byte
+// count of each; the provider is asked `BODY <message-id>` over implicit TLS (RFC 3977),
+// the yEnc payload is decoded here, checked against its per-part CRC32 and written at the
+// article's byte offset in the output file. This is deliberately a Usenet path of its own:
+// aria2 has no NNTP client, and HTTP ranges do not apply to an article store.
+//
+// This module keeps the project's contract: a `.part` file plus a `.baria2` sidecar while
+// running, renamed to the target only when every announced byte is on disk.
+
+const NOFIND: u64 = 18446744073709551615
+pub const DEFAULT_PORT: u16 = 563
+/// Persistent connections are cheap, but a provider bills a session; aria2's `-x` is a
+/// different concept and does not drive this pool.
+pub const MAX_CONNECTIONS: u64 = 16
+const LINE_LIMIT: u64 = 1048576
+
+/// One `BODY` command failed; the code is the process exit code this failure maps to.
+pub struct NntpError {
+    pub code: u16,
+    pub message: str,
+}
+
+fn oops(code: u16, message: str) -> NntpError {
+    NntpError { code, message: message.clone() }
+}
+
+/// A `<segment>`: `bytes` decoded bytes, `number` its position in the file (1-based in the
+/// NZB), `id` the Message-ID to fetch.
+pub struct Segment {
+    pub bytes: u64,
+    pub number: u64,
+    pub id: str,
+}
+
+pub struct NzbFile {
+    pub subject: str,
+    pub poster: str,
+    pub segments: Vec<Segment>,
+    pub groups: Vec<str>,
+}
+
+pub struct Nzb {
+    pub files: Vec<NzbFile>,
+}
+
+pub struct Part {
+    pub bytes: Vec<u8>,
+    /// CRC32 from `=yend`/`=ypart`, when the poster supplied one.
+    pub crc: Option<u32>,
+    /// The `name=` field of `=ybegin`, when there was one.
+    pub name: Option<str>,
+}
+
+/// The article body: raw (already dot-unstuffed) lines between the 222 status and the
+/// terminating `"."`.
+pub struct Article {
+    pub lines: Vec<Vec<u8>>,
+}
+
+// ---------------------------------------------------------------- strings
+
+fn skip_ws(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let c = text.byte(i)
+        if c != 32 && c != 9 && c != 10 && c != 13 { return i }
+        i += 1
+    }
+    i
+}
+
+fn find_from(text: str, needle: str, from: u64) -> u64 {
+    if from >= text.len() { return NOFIND }
+    let found: Result<u64, ()> = try { .Ok(std.text.find_from(text, needle, from)?) } catch { _ => .Err(()) }
+    match found {
+        .Ok(i) => i,
+        .Err(_) => NOFIND,
+    }
+}
+
+fn starts_at(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() { return false }
+    std.text.matches_at(text, at, needle)
+}
+
+fn trim(text: str) -> str {
+    let start = skip_ws(text, 0)
+    let end = text.len()
+    while end > start {
+        let c = text.byte(end - 1)
+        if c != 32 && c != 9 && c != 10 && c != 13 { break }
+        end -= 1
+    }
+    if end <= start { return "".clone() }
+    text[start..end].clone()
+}
+
+/// XML entities in element text and attribute values. Named entities plus `&#N;` and
+/// `&#xH;`; an unknown entity is kept verbatim rather than silently dropped.
+fn decode_entities(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    let out = "".clone()
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c != 38 {
+            // Copy the run up to the next entity in one push: bytes are UTF-8 already.
+            let next = find_from(text, "&", i)
+            if next == NOFIND {
+                out.push(text[i..].clone())
+                i = text.len()
+            } else {
+                out.push(text[i..next].clone())
+                i = next
+            }
+            continue
+        }
+        let semi = find_from(text, ";", i + 1)
+        if semi == NOFIND || semi - i > 12 {
+            out.push_ascii(38)
+            i += 1
+            continue
+        }
+        let body = text[i + 1..semi].clone()
+        let replacement: Option<str> = if body == "amp" {
+            Option.Some("&".clone())
+        } else if body == "lt" {
+            Option.Some("<".clone())
+        } else if body == "gt" {
+            Option.Some(">".clone())
+        } else if body == "quot" {
+            Option.Some("\"".clone())
+        } else if body == "apos" {
+            Option.Some("'".clone())
+        } else if body.starts_with("#") {
+            let numeric = body[1..].clone()
+            let radix: u8 = if numeric.starts_with("x") || numeric.starts_with("X") { 16 } else { 10 }
+            let digits = if radix == 16 { numeric[1..].clone() } else { numeric.clone() }
+            let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64_radix(digits, radix)?) } catch { _ => .Err(()) }
+            match parsed {
+                .Ok(v) => {
+                    // A scalar out of range is not worth failing an NZB over: keep the text.
+                    if v < 1114112 && (v < 55296 || v > 57343) && v != 0 {
+                        let s = "".clone()
+                        std.text.push_scalar(mut s, v.to_u32())
+                        Option.Some(s)
+                    } else {
+                        Option.None
+                    }
+                }
+                .Err(_) => Option.None,
+            }
+        } else {
+            Option.None
+        }
+        match replacement {
+            .Some(r) => {
+                out.push(r)
+                i = semi + 1
+            }
+            .None => {
+                // Copy `&name;` unchanged.
+                out.push(text[i..semi + 1].clone())
+                i = semi + 1
+            }
+        }
+    }
+    out
+}
+
+/// Parses one tag at `at` (which must point at `<`). Returns its name, attributes and the
+/// index just past `>` (or past `/>`), plus whether it was self-closing.
+fn parse_tag(text: str, at: u64) -> Result<(str, Vec<(str, str)>, bool, u64), str> {
+    let n = text.len()
+    let i = at + 1
+    let name_start = i
+    while i < n {
+        let c = text.byte(i)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 62 || c == 47 { break }
+        i += 1
+    }
+    if i == name_start { return .Err("empty tag name".clone()) }
+    let name = text[name_start..i].clone()
+    let attrs: Vec<(str, str)> = Vec.new()
+    let self_closing = false
+    while i < n {
+        let c = text.byte(i)
+        if c == 62 {
+            i += 1
+            return .Ok((name, attrs, self_closing, i))
+        }
+        if c == 47 && i + 1 < n && text.byte(i + 1) == 62 {
+            return .Ok((name, attrs, true, i + 2))
+        }
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1
+            continue
+        }
+        // Attribute name.
+        let a_start = i
+        while i < n {
+            let d = text.byte(i)
+            if d == 61 || d == 32 || d == 9 || d == 10 || d == 13 || d == 62 || d == 47 { break }
+            i += 1
+        }
+        let a_name = text[a_start..i].clone()
+        i = skip_ws(text, i)
+        if i < n && text.byte(i) == 61 {
+            i = skip_ws(text, i + 1)
+            let quote = if i < n { text.byte(i) } else { 0 }
+            if quote == 34 || quote == 39 {
+                let v_start = i + 1
+                let close = find_from(text, if quote == 34 { "\"" } else { "'" }, v_start)
+                if close == NOFIND { return .Err("unterminated attribute value".clone()) }
+                attrs.push((a_name, decode_entities(text[v_start..close].clone())))
+                i = close + 1
+            } else {
+                let v_start = i
+                while i < n {
+                    let d = text.byte(i)
+                    if d == 32 || d == 9 || d == 10 || d == 13 || d == 62 { break }
+                    i += 1
+                }
+                attrs.push((a_name, decode_entities(text[v_start..i].clone())))
+            }
+        } else if a_name.len() > 0 {
+            // A valueless attribute is legal enough for our purposes.
+            attrs.push((a_name, "".clone()))
+        }
+    }
+    .Err("unterminated tag".clone())
+}
+
+fn attr(attrs: Vec<(str, str)>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < attrs.len() {
+        if attrs[i].0 == name { return Option.Some(attrs[i].1.clone()) }
+        i += 1
+    }
+    Option.None
+}
+
+fn attr_u64(attrs: Vec<(str, str)>, name: str) -> Option<u64> {
+    match attr(attrs, name.clone()) {
+        .Some(text) => {
+            let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(trim(text.clone()))?) } catch { _ => .Err(()) }
+            match parsed {
+                .Ok(n) => Option.Some(n),
+                .Err(_) => Option.None,
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+/// Minimal XML reader for NZB. It understands comments, processing instructions, elements,
+/// attributes (double or single quoted), entities and text content — the whole of what an
+/// NZB uses. There is no XML in std, and a DOM would be the wrong size for three tags.
+pub fn parse(text: str) -> Result<Nzb, str> {
+    let files = Vec.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let lt = find_from(text, "<", i)
+        if lt == NOFIND { break }
+        if starts_at(text, lt, "<!--") {
+            let close = find_from(text, "-->", lt + 4)
+            if close == NOFIND { return .Err("unterminated comment".clone()) }
+            i = close + 3
+            continue
+        }
+        if starts_at(text, lt, "<?") {
+            let close = find_from(text, "?>", lt + 2)
+            if close == NOFIND { return .Err("unterminated processing instruction".clone()) }
+            i = close + 2
+            continue
+        }
+        if starts_at(text, lt, "<!") {
+            let close = find_from(text, ">", lt + 2)
+            if close == NOFIND { return .Err("unterminated declaration".clone()) }
+            i = close + 1
+            continue
+        }
+        // A close tag we are not interested in (`</nzb>`, `</files>`): skip it whole.
+        if starts_at(text, lt, "</") {
+            let close = find_from(text, ">", lt + 2)
+            if close == NOFIND { return .Err("unterminated close tag".clone()) }
+            i = close + 1
+            continue
+        }
+        let parsed = parse_tag(text, lt)?
+        let (name, attrs, self_closing, after) = parsed
+        if name != "file" {
+            i = after
+            continue
+        }
+        if self_closing {
+            i = after
+            continue
+        }
+        let close = find_from(text, "</file>", after)
+        if close == NOFIND { return .Err("<file> is not closed".clone()) }
+        let body = text[after..close].clone()
+        let file = parse_file(attrs, body)?
+        files.push(file)
+        i = close + 7
+    }
+    if files.len() == 0 { return .Err("no <file> element".clone()) }
+    .Ok(Nzb { files })
+}
+
+fn parse_file(attrs: Vec<(str, str)>, body: str) -> Result<NzbFile, str> {
+    let subject = attr(attrs.clone(), "subject".clone()) ?? ""
+    let poster = attr(attrs.clone(), "poster".clone()) ?? ""
+    let segments = Vec.new()
+    let groups = Vec.new()
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        let lt = find_from(body, "<", i)
+        if lt == NOFIND { break }
+        if starts_at(body, lt, "<!--") {
+            let close = find_from(body, "-->", lt + 4)
+            if close == NOFIND { break }
+            i = close + 3
+            continue
+        }
+        if starts_at(body, lt, "</") {
+            let close = find_from(body, ">", lt + 2)
+            if close == NOFIND { break }
+            i = close + 1
+            continue
+        }
+        let parsed = parse_tag(body, lt)?
+        let (name, tag_attrs, self_closing, after) = parsed
+        if name == "segment" {
+            let close = find_from(body, "</segment>", after)
+            if close == NOFIND { return .Err("<segment> is not closed".clone()) }
+            let id = decode_entities(trim(body[after..close].clone()))
+            if id.len() == 0 { return .Err("empty segment Message-ID".clone()) }
+            let bytes = attr_u64(tag_attrs.clone(), "bytes".clone()) ?? {
+                return .Err("segment without a bytes attribute".clone())
+            }
+            let number = attr_u64(tag_attrs.clone(), "number".clone()) ?? segments.len() + 1
+            segments.push(Segment { bytes, number, id })
+            i = close + 10
+            continue
+        }
+        if name == "group" && !self_closing {
+            let close = find_from(body, "</group>", after)
+            if close == NOFIND { return .Err("<group> is not closed".clone()) }
+            let group = decode_entities(trim(body[after..close].clone()))
+            if group.len() > 0 { groups.push(group) }
+            i = close + 8
+            continue
+        }
+        i = after
+    }
+    if segments.len() == 0 { return .Err("file has no segments".clone()) }
+    // NZBs are not required to list segments in order; byte offsets are decided by `number`.
+    std.Vec.sort_by_key(mut segments, |s| s.number)
+    .Ok(NzbFile { subject, poster, segments, groups })
+}
+
+// ---------------------------------------------------------------- CRC32
+
+/// Bytes of the standard IEEE 802.3 polynomial, reflected.
+const CRC32_POLY: u32 = 3988292384
+
+/// CRC32 (the zlib/PNG variant yEnc uses): init 0xffffffff, reflected polynomial, final
+/// complement. Implemented here because std has no CRC.
+pub fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 4294967295
+    let i: u64 = 0
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let bit: u64 = 0
+        while bit < 8 {
+            if crc & 1 == 1 {
+                crc = (crc >> 1) ^ CRC32_POLY
+            } else {
+                crc = crc >> 1
+            }
+            bit += 1
+        }
+        i += 1
+    }
+    crc ^ 4294967295
+}
+
+fn hex_nibble(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 97 + 10 }
+    if c >= 65 && c <= 70 { return c - 65 + 10 }
+    0
+}
+
+fn parse_hex_u32(text: str) -> Option<u32> {
+    let t = trim(text.clone())
+    if t.len() == 0 || t.len() > 8 { return Option.None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        v = v * 16 + hex_nibble(t.byte(i)).to_u64()
+        i += 1
+    }
+    Option.Some(v.to_u32())
+}
+
+// ---------------------------------------------------------------- yEnc
+
+/// Parses the space-separated `key=value` fields of a `=y...` control line.
+fn yenc_fields(line: [u8], prefix: str) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = Vec.new()
+    let text = std.text.from_utf8_slice(line) ?? { return fields }
+    if !text.starts_with(prefix.clone()) { return fields }
+    let rest = text[prefix.len()..].clone()
+    let words = rest.split(" ")
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i].clone()
+        let eq = find_from(word, "=", 0)
+        if eq != NOFIND && eq > 0 {
+            let key_part = word[0..eq].clone()
+            let value_part = word[eq + 1..].clone()
+            fields.push((key_part, value_part))
+        }
+        i += 1
+    }
+    fields
+}
+
+fn field(fields: Vec<(str, str)>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].0 == name { return Option.Some(fields[i].1.clone()) }
+        i += 1
+    }
+    Option.None
+}
+
+/// Streaming yEnc decode: escapes are undone byte by byte, CRLF is a line terminator that
+/// carries no payload, and `=y...` lines are control fields. A part is whatever the article
+/// contains, so a partial last part is simply fewer bytes.
+pub fn decode(lines: Vec<Vec<u8>>) -> Result<Part, str> {
+    let out = Vec.with_capacity_u8(4096)
+    let crc: Option<u32> = Option.None
+    let pcrc: Option<u32> = Option.None
+    let name: Option<str> = Option.None
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if is_yenc_control(line.view_of()) {
+            // Control line. `=yend` closes the part; `=ybegin`/`=ypart` describe it.
+            if starts_bytes(line.view_of(), "=yend") {
+                let fields = yenc_fields(line.view_of(), "=yend")
+                match field(fields.clone(), "crc32".clone()) {
+                    .Some(v) => crc = parse_hex_u32(v.clone()),
+                    .None => {}
+                }
+                match field(fields.clone(), "pcrc32".clone()) {
+                    .Some(v) => pcrc = parse_hex_u32(v.clone()),
+                    .None => {}
+                }
+            } else if starts_bytes(line.view_of(), "=ybegin") {
+                let fields = yenc_fields(line.view_of(), "=ybegin")
+                match field(fields.clone(), "name".clone()) {
+                    .Some(v) => name = Option.Some(v.clone()),
+                    .None => {}
+                }
+            }
+            // Any other control line (`=ypart`, `=ypart begin=...`) carries no payload.
+            i += 1
+            continue
+        }
+        // Data line. Escapes are `=` followed by the encoded critical byte; every other
+        // byte becomes `(b - 42) mod 256`.
+        let j: u64 = 0
+        while j < line.len() {
+            let b = line[j]
+            if b == 61 {
+                if j + 1 >= line.len() { return .Err("yEnc line ends in an escape".clone()) }
+                let e = line[j + 1]
+                // `=` carries `(encoded + 64) mod 256`; undo the +64 and then the +42.
+                out.push_byte(((e.to_u64() + 150) % 256).to_u8())
+                j += 2
+            } else {
+                out.push_byte(((b.to_u64() + 214) % 256).to_u8())
+                j += 1
+            }
+        }
+        i += 1
+    }
+    let have_crc = match pcrc {
+        .Some(v) => Option.Some(v),
+        .None => crc,
+    }
+    .Ok(Part { bytes: out, crc: have_crc, name })
+}
+
+fn starts_bytes(line: [u8], prefix: str) -> bool {
+    if line.len() < prefix.len() { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if line[i] != prefix.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+fn is_yenc_control(line: [u8]) -> bool {
+    // The trailing space matters: a data line may itself start with an `=` escape followed
+    // by `y`, and must not be mistaken for a header.
+    starts_bytes(line, "=ybegin ") || starts_bytes(line, "=ypart ") || starts_bytes(line, "=yend ")
+}
+
+// ---------------------------------------------------------------- NNTP client
+
+pub struct Client {
+    sock: http.Socket,
+    read_ms: u64,
+}
+
+fn deadline(read_ms: u64) -> u64 needs { std.sys.Clock } {
+    if read_ms == 0 { return 18446744073709551615 }
+    http.read_deadline(std.sys.Clock.now(), read_ms)
+}
+
+fn close_client(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    http.Socket.close(move c.sock)
+}
+
+fn write_line(mut c: Client, text: str) -> Result<(), NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let written: Result<(), NntpError> = try {
+        .Ok(http.Socket.write_all(mut c.sock, text.clone(), deadline(c.read_ms))?)
+    } catch {
+        std.sys.IoError { .. } => .Err(oops(6, "NNTP: write failed")),
+        _ => .Err(oops(6, "NNTP: TLS write failed")),
+    }
+    written
+}
+
+/// Reads one CRLF/LF-terminated line. `None` at EOF is an error for the protocol: a provider
+/// that answers a command with nothing is a broken connection, not an empty response.
+fn read_line(mut c: Client) -> Result<str, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let got: Result<Option<Vec<u8>>, NntpError> = try {
+        .Ok(http.Socket.read_line(mut c.sock, LINE_LIMIT, deadline(c.read_ms))?)
+    } catch {
+        std.sys.IoError { .. } => .Err(oops(6, "NNTP: read failed")),
+        std.io.TooLong { .. } => .Err(oops(6, "NNTP: response line too long")),
+        _ => .Err(oops(6, "NNTP: TLS read failed")),
+    }
+    match got {
+        .Ok(Option.Some(line)) => {
+            let parsed: Result<str, NntpError> = try {
+                .Ok(std.text.from_utf8_slice(line.view_of())?)
+            } catch { _ => .Err(oops(6, "NNTP: response line is not UTF-8")) }
+            parsed
+        }
+        .Ok(Option.None) => .Err(oops(6, "NNTP: provider closed the connection")),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn read_bytes_line(mut c: Client) -> Result<Option<Vec<u8>>, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let got: Result<Option<Vec<u8>>, NntpError> = try {
+        .Ok(http.Socket.read_line(mut c.sock, LINE_LIMIT, deadline(c.read_ms))?)
+    } catch {
+        std.sys.IoError { .. } => .Err(oops(7, "NNTP: read failed mid-article")),
+        std.io.TooLong { .. } => .Err(oops(7, "NNTP: article line too long")),
+        _ => .Err(oops(7, "NNTP: TLS read failed mid-article")),
+    }
+    got
+}
+
+fn status_code(line: str) -> u64 {
+    let text = trim(line.clone())
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 { break }
+        i += 1
+    }
+    if i == 0 { return 0 }
+    let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(text[0..i].clone())?) } catch { _ => .Err(()) }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+}
+
+/// The authority form brackets an IPv6 literal (`[::1]`); `tls.ServerName.parse` wants it
+/// bare, and `net.dial` strips its own copy. Anything not fully bracketed is unchanged.
+fn tls_host(host: str) -> str {
+    let n = host.len()
+    if n >= 2 && host.byte(0) == 91 && host.byte(n - 1) == 93 { return host[1..n - 1].clone() }
+    host.clone()
+}
+
+/// Implicit TLS (as a provider serves on 563), then the RFC 3977 greeting. The socket is a
+/// plain `http.Socket`; NNTP never sends ALPN, so the handshake offers no protocol name.
+pub fn connect(host: str, port: u16, policy: baria2.net.TlsPolicy) -> Result<Client, NntpError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+    let dialed: Result<std.os.Fd, NntpError> = try {
+        .Ok(baria2.net.dial(host.clone(), port, policy.connect_ms, policy.ipv6)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(oops(6, "NNTP: cannot connect to ${host}:${port}")),
+        _ => .Err(oops(6, "NNTP: cannot resolve ${host}")),
+    }
+    let fd = match dialed {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    let roots: Result<tls.TrustStore, NntpError> = match policy.ca_pem {
+        .Some(pem) => try { .Ok(tls.TrustStore.from_pem(pem)?) } catch { _ => .Err(oops(6, "NNTP: bad --ca-certificate")) },
+        .None => try { .Ok(tls.TrustStore.system()?) } catch { _ => .Err(oops(6, "NNTP: cannot load TLS trust anchors")) },
+    }
+    let rooted = match roots {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(e)
+        }
+    }
+    if rooted.len() == 0 {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(oops(2, "NNTP: no TLS trust anchors: check --ca-certificate"))
+    }
+    let name: Result<tls.ServerName, NntpError> = try {
+        .Ok(tls.ServerName.parse(tls_host(host.clone()))?)
+    } catch { _ => .Err(oops(6, "NNTP: bad server name")) }
+    let parsed_name = match name {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(e)
+        }
+    }
+    let raw: Result<Vec<u8>, NntpError> = try { .Ok(std.sys.Random.bytes(32)?) } catch { _ => .Err(oops(6, "NNTP: no randomness for TLS")) }
+    let seed_bytes = match raw {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(e)
+        }
+    }
+    if seed_bytes.len() < 32 {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(oops(6, "NNTP: TLS seed is too short"))
+    }
+    let seed = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        seed[i] = seed_bytes[i]
+        i += 1
+    }
+    let now_ns = std.sys.Clock.now()
+    let now_ts = std.sys.Clock.wall()
+    // No ALPN and no HTTP: a news server must not negotiate a web protocol.
+    let alpn: Vec<str> = Vec.new()
+    let cfg = tls.ClientConfig { server_name: parsed_name, roots: rooted, alpn, sig_schemes: Vec.new() }
+    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, now_ns / 1000000, 30000)
+    let secured: Result<http.Socket, NntpError> = try {
+        .Ok(http.Socket.handshake(move hs, http.read_deadline(now_ns, 30000))?)
+    } catch {
+        std.sys.IoError { .. } => .Err(oops(6, "NNTP: TLS handshake failed")),
+        e => .Err(oops(6, "NNTP: TLS rejected: ${e}")),
+    }
+    let sock = match secured {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let client = Client { sock, read_ms: policy.read_ms }
+    // Greeting: 200/201 ready (posting allowed or not), 4xx/5xx refusing service.
+    let greeting = match read_line(mut client) {
+        .Ok(v) => v,
+        .Err(e) => {
+            http.Socket.close(move client.sock)
+            return .Err(e)
+        }
+    }
+    let code = status_code(greeting.clone())
+    if code != 200 && code != 201 {
+        http.Socket.close(move client.sock)
+        return .Err(oops(6, "NNTP: provider refused service: ${greeting}"))
+    }
+    .Ok(client)
+}
+
+/// RFC 4643 AUTHINFO. A server that answers USER with 281 is already satisfied; 381 is
+/// the challenge, then PASS must end in 281.
+pub fn auth(mut c: Client, user: str, pass: str) -> Result<(), NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if user.len() == 0 { return .Ok(()) }
+    write_line(mut c, "AUTHINFO USER ${user}\r\n")?
+    let answer = read_line(mut c)?
+    let code = status_code(answer.clone())
+    if code == 281 { return .Ok(()) }
+    if code != 381 {
+        return .Err(oops(6, "NNTP: AUTHINFO USER rejected: ${answer}"))
+    }
+    write_line(mut c, "AUTHINFO PASS ${pass}\r\n")?
+    let done = read_line(mut c)?
+    if status_code(done.clone()) != 281 {
+        return .Err(oops(6, "NNTP: authentication rejected: ${done}"))
+    }
+    .Ok(())
+}
+
+/// `BODY <message-id>` by Message-ID. 222 carries the article, 430 says the provider does not
+/// have it; every other status is a protocol error. Lines are dot-unstuffed here, because
+/// the transport adds a leading dot to any line that starts with one.
+pub fn body(mut c: Client, id: str) -> Result<Article, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    write_line(mut c, "BODY ${id}\r\n")?
+    let status = read_line(mut c)?
+    let code = status_code(status.clone())
+    if code == 430 { return .Err(oops(3, "NNTP: article ${id} is missing (430)")) }
+    if code != 222 { return .Err(oops(6, "NNTP: BODY ${id} answered: ${status}")) }
+    let lines = Vec.new()
+    while true {
+        let got = read_bytes_line(mut c)?
+        let line = match got {
+            .Some(l) => l,
+            .None => return .Err(oops(7, "NNTP: provider closed mid-article (${id})")),
+        }
+        if line.len() >= 2 && line[0] == 46 && line[1] == 46 {
+            std.Vec.consume(mut line, 1)
+        }
+        if line.len() == 1 && line[0] == 46 { break }
+        lines.push(line)
+    }
+    .Ok(Article { lines })
+}
+
+// ---------------------------------------------------------------- sidecar helpers
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, ()> = try { .Ok(std.sys.Fs.exists(path)?) } catch { _ => .Err(()) }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+fn persist(path: str, text: str) needs { std.sys.Fs } {
+    let wrote: Result<(), ()> = try { .Ok(std.sys.write_text(path, text)?) } catch { _ => .Err(()) }
+    let _ = wrote
+}
+
+fn size_of(path: str) -> Option<u64> needs { std.sys.Fs, std.sys.Poll } {
+    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { _ => .Err(()) }
+    match opened {
+        .Ok(fd) => {
+            let sized: Result<u64, ()> = try { .Ok(std.sys.Fs.size(fd)?) } catch { _ => .Err(()) }
+            std.sys.Fs.close_quiet(move fd)
+            match sized {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// The first `name.N.ext` that is not on disk (B-24's renaming policy, same numbering).
+fn first_free(target: str) -> str needs { std.sys.Fs } {
+    let split = target.len()
+    while split > 0 {
+        split -= 1
+        if target.byte(split) == 47 { break }
+    }
+    let dir = target[0..split + 1].clone()
+    let leaf = target[split + 1..].clone()
+    let n: u64 = 1
+    while n <= 10000 {
+        let candidate = "${dir}${baria2.filename.numbered(leaf.clone(), n)}"
+        if !exists(candidate.clone()) { return candidate }
+        n += 1
+    }
+    target.clone()
+}
+
+fn place_target(target: str, cfg: baria2.cli.Config, resumable: bool) -> Result<str, NntpError> needs { std.sys.Fs } {
+    if !exists(target.clone()) { return .Ok(target.clone()) }
+    if cfg.allow_overwrite || resumable { return .Ok(target.clone()) }
+    if !cfg.auto_file_renaming {
+        return .Err(oops(13, "file ${target} already exists (--allow-overwrite=false, --auto-file-renaming=false)"))
+    }
+    .Ok(first_free(target.clone()))
+}
+
+fn prepare_part(part: str, total: u64, resumed: bool) -> () needs { std.sys.Fs, std.sys.Poll } fails { NntpError } {
+    let opened: Result<std.os.Fd, NntpError> = try {
+        .Ok(std.sys.Fs.open(part, std.sys.OpenHow.ReadWriteCreate)?)
+    } catch { _ => .Err(oops(9, "cannot create ${part}")) }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(e) => fail e,
+    }
+    if !resumed {
+        let trunc: Result<(), NntpError> = try { .Ok(std.sys.Fs.truncate(fd, total)?) } catch {
+            _ => .Err(oops(9, "cannot pre-allocate ${part}"))
+        }
+        match trunc {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn finalize(part: str, target: str, state: str, total: u64) -> Result<(), NntpError> needs { std.sys.Fs, std.sys.Poll } {
+    match size_of(part.clone()) {
+        .Some(n) => {
+            if n != total { return .Err(oops(18, "file is ${n} bytes but ${total} were announced")) }
+        }
+        .None => {}
+    }
+    let renamed: Result<(), NntpError> = try { .Ok(std.sys.Fs.rename(part.clone(), target.clone())?) } catch {
+        _ => .Err(oops(18, "cannot move ${part} to ${target}"))
+    }
+    match renamed {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    if exists(state.clone()) {
+        let removed: Result<(), ()> = try { .Ok(std.sys.Fs.remove(state.clone())?) } catch { _ => .Err(()) }
+        let _ = removed
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------- download
+
+fn segment_at(segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>, idx: u64) -> Option<baria2.segment.Segment> {
+    std.sync.Shared.with_mutex(segs, { v => {
+        let i: u64 = 0
+        while i < v.len() {
+            if v[i].index == idx { return .Some(v[i]) }
+            i += 1
+        }
+        .None
+    } })
+}
+
+fn mark_done(segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>, idx: u64, done: u64) {
+    std.sync.Shared.with_mutex(segs, { mut v => {
+        let i: u64 = 0
+        while i < v.len() {
+            if v[i].index == idx {
+                v[i].done = done
+                return
+            }
+            i += 1
+        }
+    } })
+}
+
+fn snapshot(segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>) -> Vec<baria2.segment.Segment> {
+    std.sync.Shared.with_mutex(segs, { v => v.clone() })
+}
+
+fn checkpoint(state: str, total: u64, segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>) needs { std.sys.Fs } {
+    let current = snapshot(segs)
+    persist(state.clone(), baria2.segment.encode(total, Option<str>.None, Option<str>.None, current.view_of()))
+}
+
+/// One article attempt with the connection the worker already holds, or a fresh one when
+/// `held` is empty. Returns the connection to keep: a 430 or a yEnc mismatch leaves the
+/// socket usable, while a transport/protocol failure drops it so the next attempt dials
+/// again. Keeping this in one function is what lets `worker` hold a linear socket without
+/// ever extracting it from its `Option` in place.
+fn fetch_article(
+    move held: Option<Client>,
+    host: str,
+    port: u16,
+    user: str,
+    pass: str,
+    policy: baria2.net.TlsPolicy,
+    article_id: str,
+    want: u64,
+) -> (Option<Client>, Result<Vec<u8>, NntpError>) needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let c = match held {
+        .Some(v) => v,
+        .None => {
+            let made = connect(host.clone(), port, policy.clone())
+            let opened = match made {
+                .Ok(v) => v,
+                .Err(e) => return (Option.None, .Err(e)),
+            }
+            let authorized = auth(mut opened, user.clone(), pass.clone())
+            match authorized {
+                .Ok(_) => {}
+                .Err(e) => {
+                    close_client(move opened)
+                    return (Option.None, .Err(e))
+                }
+            }
+            opened
+        }
+    }
+    let fetched = body(mut c, article_id.clone())
+    let article = match fetched {
+        .Ok(a) => a,
+        .Err(e) => {
+            // 430 is an answer from a live connection; every other failure is the socket.
+            if e.code == 3 { return (Option.Some(c), .Err(e)) }
+            close_client(move c)
+            return (Option.None, .Err(e))
+        }
+    }
+    let decoded = decode(article.lines)
+    let part = match decoded {
+        .Ok(p) => p,
+        .Err(why) => {
+            return (Option.Some(c), .Err(oops(18, "article ${article_id}: ${why}")))
+        }
+    }
+    if part.bytes.len() != want {
+        return (Option.Some(c), .Err(oops(18, "article ${article_id} decoded ${part.bytes.len()} bytes, NZB says ${want}")))
+    }
+    match part.crc {
+        .Some(expected) => {
+            if crc32(part.bytes.view_of()) != expected {
+                // A truncated/mis-encoded article is worth another request, but the socket
+                // is not at fault: keep it for the retry.
+                return (Option.Some(c), .Err(oops(32, "article ${article_id} failed its yEnc CRC32")))
+            }
+        }
+        .None => {}
+    }
+    (Option.Some(c), .Ok(part.bytes))
+}
+
+/// A worker pulls article indices from the shared queue and keeps one authenticated
+/// connection for all of them (persistent connections, RFC 3977). An article is retried up
+/// to `--max-tries`; a dropped socket is re-established by the helper, not per article.
+fn worker(
+    part: str,
+    host: str,
+    port: u16,
+    user: str,
+    pass: str,
+    ids: Vec<str>,
+    policy: baria2.net.TlsPolicy,
+    move queue: std.sync.Shared<std.sync.Mutex<u64>>,
+    move segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>,
+    move counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>,
+    move errors: std.sync.Shared<std.sync.Mutex<Vec<(u16, str)>>>,
+    id: u64,
+    nseg: u64,
+    retry: baria2.worker.Retry,
+) -> () needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let fd_open: Result<std.os.Fd, NntpError> = try {
+        .Ok(std.sys.Fs.open(part.clone(), std.sys.OpenHow.ReadWrite)?)
+    } catch { _ => .Err(oops(9, "cannot open ${part} for writing")) }
+    let fd = match fd_open {
+        .Ok(f) => f,
+        .Err(e) => {
+            std.sync.Shared.with_mutex(errors, { mut v => { v.push((e.code, e.message.clone())) } })
+            baria2.progress.fail_with(counters, e.code.to_u64())
+            std.sync.Shared.release_mutex(move queue)
+            std.sync.Shared.release_mutex(move segs)
+            std.sync.Shared.release_mutex(move counters)
+            std.sync.Shared.release_mutex(move errors)
+            return
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    baria2.progress.conn_begin(counters, id)
+    let client: Option<Client> = Option.None
+    let max_tries = if retry.max_tries == 0 { 1 } else { retry.max_tries }
+    while true {
+        if baria2.progress.stop_requested(counters) { break }
+        let idx = std.sync.Shared.with_mutex(queue, { mut c => {
+            let v = c
+            c += 1
+            v
+        } })
+        if idx >= nseg { break }
+        let seg = match segment_at(segs, idx) {
+            .Some(s) => s,
+            .None => break,
+        }
+        let article_id = ids[idx].clone()
+        let want = seg.end - seg.start + 1
+        if seg.done >= want {
+            // A unit a previous run finished still has to be reported to the completion
+            // counter: the poll loop counts finished units, so silently skipping one waits
+            // forever on work nobody will pull again (B-03's resume rule).
+            baria2.progress.finish_segment(counters)
+            continue
+        }
+        let attempt: u64 = 0
+        let outcome: Option<(u16, str)> = Option.None
+        while attempt < max_tries {
+            if attempt > 0 { baria2.backoff.sleep_with(retry.retry_wait_ms, attempt) }
+            attempt += 1
+            let (next, fetched) = fetch_article(move client, host.clone(), port, user.clone(), pass.clone(), policy.clone(), article_id.clone(), want)
+            client = next
+            match fetched {
+                .Ok(bytes) => {
+                    let wrote: Result<u64, NntpError> = try {
+                        .Ok(std.sys.Fs.write_at(fd, seg.start, bytes.view_of())?)
+                    } catch { _ => .Err(oops(9, "cannot write article ${article_id} at ${seg.start}")) }
+                    match wrote {
+                        .Ok(_) => {
+                            mark_done(segs, idx, want)
+                            baria2.progress.add_worker_bytes(counters, id, want)
+                            baria2.progress.finish_segment(counters)
+                            outcome = Option.None
+                            break
+                        }
+                        .Err(e) => {
+                            outcome = Option.Some((e.code, e.message.clone()))
+                            break
+                        }
+                    }
+                }
+                .Err(e) => {
+                    // The attempt budget is honoured for every failure, including 430: a
+                    // provider's spool glitch is transient even though the status is final.
+                    outcome = Option.Some((e.code, e.message.clone()))
+                }
+            }
+        }
+        match outcome {
+            .Some((code, message)) => {
+                std.sync.Shared.with_mutex(errors, { mut v => { v.push((code, message.clone())) } })
+                baria2.progress.fail_with(counters, code.to_u64())
+                break
+            }
+            .None => {}
+        }
+    }
+
+    match client {
+        .Some(c) => close_client(move c),
+        .None => {}
+    }
+    baria2.progress.conn_end(counters, id)
+    std.sync.Shared.release_mutex(move queue)
+    std.sync.Shared.release_mutex(move segs)
+    std.sync.Shared.release_mutex(move counters)
+    std.sync.Shared.release_mutex(move errors)
+}
+
+/// One NZB file: plan one segment per article at its cumulative byte offset (an article is
+/// already a fixed work unit), resume from the sidecar when `-c` finds one, run the fixed
+/// connection pool, then rename the `.part` into place.
+fn download_file(file: NzbFile, index: u64, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, host: str, port: u16, user: str, pass: str) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } {
+    let segments = Vec.new()
+    let offset: u64 = 0
+    let i: u64 = 0
+    while i < file.segments.len() {
+        let article = file.segments[i].clone()
+        if article.bytes == 0 {
+            if !cfg.quiet { std.sys.Stdio.eprintln("baria2: NZB article ${article.id} declares 0 bytes") }
+            return 18
+        }
+        let end = offset + article.bytes
+        segments.push(baria2.segment.Segment { index: i, start: offset, end: end - 1, done: 0 })
+        offset = end
+        i += 1
+    }
+    let total = offset
+    let name: str = match cfg.out.clone() {
+        .Some(v) => v.clone(),
+        .None => "nzb-${index + 1}.bin",
+    }
+    let wanted = std.path.join(cfg.dir.clone(), name.clone())
+    let resumable = cfg.resume && exists("${wanted}.part".clone()) && exists("${wanted}.baria2".clone())
+    let placed = match place_target(wanted.clone(), cfg.clone(), resumable) {
+        .Ok(p) => p,
+        .Err(e) => {
+            if !cfg.quiet { std.sys.Stdio.eprintln("baria2: ${e.message}") }
+            return e.code
+        }
+    }
+    let part = "${placed}.part"
+    let state = "${placed}.baria2"
+
+    // Resume only the layout this NZB implies: a sidecar whose total or article count does
+    // not match describes a different NZB and must not be trusted for byte offsets.
+    let resumed: Option<baria2.segment.State> = if resumable {
+        let text = std.sys.Fs.read_text(state.clone()) ?? { return 18 }
+        let decoded = baria2.segment.decode(text) ?? { return 18 }
+        if decoded.total != total || decoded.segments.len() != segments.len() { return 18 }
+        Option.Some(decoded)
+    } else {
+        Option.None
+    }
+    let have = match resumed {
+        .Some(st) => {
+            let plan = Vec.new()
+            let k: u64 = 0
+            while k < segments.len() {
+                let fresh = segments[k].clone()
+                let old = st.segments[k]
+                // Keep only a truthful prefix of each article: the observed byte count, never
+                // more than this NZB promises.
+                let done = std.num.min(old.done, fresh.end - fresh.start + 1)
+                plan.push(baria2.segment.Segment { index: fresh.index, start: fresh.start, end: fresh.end, done })
+                k += 1
+            }
+            plan
+        }
+        .None => segments,
+    }
+    let remaining: u64 = 0
+    let q: u64 = 0
+    while q < have.len() {
+        if have[q].done < have[q].end - have[q].start + 1 { remaining += 1 }
+        q += 1
+    }
+    if remaining == 0 && exists(part.clone()) {
+        // Every article is already on disk: nothing to ask a provider.
+        match finalize(part.clone(), placed.clone(), state.clone(), total) {
+            .Ok(_) => {
+                if !cfg.quiet { std.sys.Stdio.eprintln("baria2: saved ${placed} (${baria2.progress.scale(total)})") }
+                return 0
+            }
+            .Err(e) => {
+                if !cfg.quiet { std.sys.Stdio.eprintln("baria2: ${e.message}") }
+                return e.code
+            }
+        }
+    }
+    let prepared: Result<(), NntpError> = try { .Ok(prepare_part(part.clone(), total, resumed.is_some())?) } catch { e => .Err(e) }
+    match prepared {
+        .Ok(_) => {}
+        .Err(e) => {
+            if !cfg.quiet { std.sys.Stdio.eprintln("baria2: ${e.message}") }
+            return e.code
+        }
+    }
+
+    let nseg = have.len()
+    let conns = std.num.min(cfg.nntp_connections, nseg)
+    let ids: Vec<str> = Vec.new()
+    let a: u64 = 0
+    while a < file.segments.len() {
+        ids.push(file.segments[a].id.clone())
+        a += 1
+    }
+    let seg_base = std.sync.Shared.new_mutex(have.clone())
+    let queue_base = std.sync.Shared.new_mutex<u64>(0)
+    let err_base = std.sync.Shared.new_mutex(Vec.new())
+    let base = std.sync.Shared.new_mutex(baria2.progress.new_counters())
+    let retry = baria2.download.retry_from(cfg.clone())
+    let started = std.perf.now_ns()
+
+    let summary = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let k: u64 = 0
+        while k < conns {
+            tasks.push_linear(fork {
+                let counters = base.share()
+                let segs = seg_base.share()
+                let q = queue_base.share()
+                let errs = err_base.share()
+                worker(part.clone(), host.clone(), port, user.clone(), pass.clone(), ids.clone(), policy.clone(), move q, move segs, move counters, move errs, k, nseg, retry.clone())
+            })
+            k += 1
+        }
+        let last_ns = started
+        let last_bytes: u64 = 0
+        let ticks: u64 = 0
+        let last_render: u64 = 0
+        while true {
+            let now = std.perf.now_ns()
+            baria2.progress.sample(base, now)
+            let snap = baria2.progress.read(base)
+            let done = std.num.min(snap.bytes, total)
+            if snap.failed != 0 || snap.segs >= nseg { break }
+            let elapsed = if now > last_ns { now - last_ns } else { 1 }
+            let speed = (snap.bytes - last_bytes) * 1000000000 / elapsed
+            let due = last_render == 0 || now - last_render >= 120000000
+            if due {
+                if !cfg.quiet {
+                    std.sys.Stdio.write_out("\r${baria2.progress.render_detail(done, total, speed, snap.conns, snap.per)}") ?? {}
+                }
+                last_ns = now
+                last_render = now
+                last_bytes = snap.bytes
+                ticks += 1
+                if ticks == 1 || ticks % 4 == 0 { checkpoint(state.clone(), total, seg_base) }
+            }
+            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(15))?) } catch { _ => .Ok(()) }
+        }
+        baria2.download.join_all(tasks)
+        (baria2.progress.read(base), std.sync.Shared.with_mutex(err_base, { v => v.clone() }))
+    }
+    let snap = summary.0
+    let failures = summary.1
+    checkpoint(state.clone(), total, seg_base)
+    std.sync.Shared.release_mutex(move base)
+    std.sync.Shared.release_mutex(move seg_base)
+    std.sync.Shared.release_mutex(move queue_base)
+    std.sync.Shared.release_mutex(move err_base)
+
+    if snap.failed != 0 {
+        let code: u16 = if failures.len() > 0 { failures[0].0 } else { 7 }
+        let message: str = if failures.len() > 0 { failures[0].1.clone() } else { "NNTP download failed".clone() }
+        if !cfg.quiet {
+            std.sys.Stdio.write_out("\n") ?? {}
+            std.sys.Stdio.eprintln("baria2: ${message}")
+        }
+        return code
+    }
+    if !cfg.quiet {
+        std.sys.Stdio.write_out("\r${baria2.progress.render(total, total, 0, 0)}\n") ?? {}
+    }
+    match finalize(part.clone(), placed.clone(), state.clone(), total) {
+        .Ok(_) => {
+            if !cfg.quiet { std.sys.Stdio.eprintln("baria2: saved ${placed} (${baria2.progress.scale(total)})") }
+            0
+        }
+        .Err(e) => {
+            if !cfg.quiet { std.sys.Stdio.eprintln("baria2: ${e.message}") }
+            e.code
+        }
+    }
+}
+
+/// Does `argv` name a local NZB? `--nzb=` is explicit; a positional `.nzb` path is the
+/// convenience form. An HTTP `.nzb` URL is not followed in this MVP.
+pub fn is_nzb_arg(text: str) -> bool {
+    text.ends_with(".nzb") && !text.starts_with("http://") && !text.starts_with("https://")
+}
+
+/// `--nntp-server`: `host` or `host:port`. IPv6 literals may be bracketed, as URLs write them.
+pub fn split_server(spec: str) -> Result<(str, u16), str> {
+    let text = trim(spec.clone())
+    if text.len() == 0 { return .Err("--nntp-server needs a host".clone()) }
+    let colon = NOFIND
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 58 { colon = i }
+        i += 1
+    }
+    if colon == NOFIND { return .Ok((text.clone(), DEFAULT_PORT)) }
+    let host = text[0..colon].clone()
+    let port_text = text[colon + 1..].clone()
+    if host.len() == 0 { return .Err("--nntp-server has no host".clone()) }
+    let port: Result<u64, ()> = try { .Ok(std.num.parse_u64(port_text.clone())?) } catch { _ => .Err(()) }
+    match port {
+        .Ok(n) => {
+            if n == 0 || n > 65535 { return .Err("--nntp-server port must be 1..65535".clone()) }
+            .Ok((host, n.to_u16()))
+        }
+        .Err(_) => .Err("--nntp-server port is not a number".clone()),
+    }
+}
+
+/// Runs an NZB. Exactly one provider is used in this MVP; one pool per file, files in NZB
+/// order. Provider credentials are passed to AUTHINFO only when `--nntp-user` is set.
+pub fn run(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } {
+    let source = match cfg.nzb_file.clone() {
+        .Some(v) => v,
+        .None => if cfg.urls.len() > 0 { cfg.urls[0].clone() } else { "".clone() },
+    }
+    if source.len() == 0 || source.starts_with("http://") || source.starts_with("https://") {
+        std.sys.Stdio.eprintln("baria2: NNTP needs a local .nzb file (NZB over HTTP is not implemented)")
+        return 2
+    }
+    let text: Result<str, ()> = try { .Ok(std.sys.Fs.read_text(source.clone())?) } catch { _ => .Err(()) }
+    let body = match text {
+        .Ok(t) => t,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("baria2: cannot read NZB '${source}'")
+            return 2
+        }
+    }
+    let nzb = match parse(body) {
+        .Ok(v) => v,
+        .Err(why) => {
+            std.sys.Stdio.eprintln("baria2: NZB '${source}': ${why}")
+            return 2
+        }
+    }
+    let server = match cfg.nntp_server.clone() {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("baria2: an NZB download needs --nntp-server=<host[:port]>")
+            return 2
+        }
+    }
+    let (host, port) = match split_server(server.clone()) {
+        .Ok(p) => p,
+        .Err(why) => {
+            std.sys.Stdio.eprintln("baria2: ${why}")
+            return 2
+        }
+    }
+    let user = cfg.nntp_user.clone() ?? ""
+    let pass = cfg.nntp_pass.clone() ?? ""
+    if user.len() == 0 && pass.len() > 0 {
+        std.sys.Stdio.eprintln("baria2: --nntp-pass without --nntp-user")
+        return 2
+    }
+    let policy = match baria2.download.policy_from(cfg.clone()) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("baria2: cannot read --ca-certificate")
+            return 2
+        }
+    }
+    // The HTTP queue creates the output directory before any write; an NZB path owns the
+    // same promise, so a missing directory is exit 9 here and not at the first article.
+    let made: Result<(), ()> = try { .Ok(std.sys.Fs.make_dir_all(cfg.dir.clone())?) } catch { _ => .Err(()) }
+    match made {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Stdio.eprintln("baria2: cannot create output directory '${cfg.dir}'")
+            return 9
+        }
+    }
+    if cfg.nntp_connections == 0 {
+        std.sys.Stdio.eprintln("baria2: --nntp-connections must be at least 1")
+        return 2
+    }
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: NZB ${source}: ${nzb.files.len()} file(s), provider ${host}:${port}, ${std.num.min(cfg.nntp_connections, MAX_CONNECTIONS)} connection(s)")
+    }
+    let worst: u16 = 0
+    let i: u64 = 0
+    while i < nzb.files.len() {
+        let code = download_file(nzb.files[i].clone(), i, cfg.clone(), policy.clone(), host.clone(), port, user.clone(), pass.clone())
+        if code != 0 { return code }
+        worst = code
+        i += 1
+    }
+    worst
+}
