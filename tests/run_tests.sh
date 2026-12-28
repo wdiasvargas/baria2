@@ -1002,6 +1002,7 @@ done
 say "== BitTorrent =="
 # Local seeder + HTTP tracker: deterministic swarm, no internet needed.
 TOR=$WORK/tor; mkdir -p "$TOR"
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
 wait_port() { # A seeder may print "seed:" before the OS has finished binding; wait for accept.
   python3 - "$1" <<'PY' >/dev/null 2>&1
 import socket, sys, time
@@ -1035,7 +1036,8 @@ start_seed() { # payload torrent extra...
 }
 stop_seed() { kill "$SEED_PID" 2>/dev/null; wait "$SEED_PID" 2>/dev/null; }
 
-start_seed "$TOR/src.bin" "$TOR/single.torrent" --size 524288 --piece 32768 --tracker-port 49300 --peer-port 49301
+SF_TP=$(free_port); SF_PP=$(free_port)
+start_seed "$TOR/src.bin" "$TOR/single.torrent" --size 524288 --piece 32768 --tracker-port "$SF_TP" --peer-port "$SF_PP"
 BTSRC=$(shasum -a 256 "$TOR/src.bin" | cut -d' ' -f1)
 $BIN -q -d "$TOR/out1" "$TOR/single.torrent"
 expect_code "single-file torrent" 0 $?
@@ -1056,7 +1058,8 @@ $BIN -q -d "$TOR/out1sel" --select-file=2 "$TOR/single.torrent" >/dev/null 2>&1
 expect_code "B-29: an index past the last file is a usage error" 2 $?
 stop_seed
 
-start_seed "$TOR/m.bin" "$TOR/multi.torrent" --size 524288 --piece 16384 --multi --tracker-port 49310 --peer-port 49311
+MF_TP=$(free_port); MF_PP=$(free_port)
+start_seed "$TOR/m.bin" "$TOR/multi.torrent" --size 524288 --piece 16384 --multi --tracker-port "$MF_TP" --peer-port "$MF_PP"
 MB=$(shasum -a 256 "$TOR/m.bin" | cut -d' ' -f1)
 $BIN -q -d "$TOR/out2" "$TOR/multi.torrent"
 expect_code "three-file torrent" 0 $?
@@ -1141,7 +1144,7 @@ done
 
 # A magnet resolves the same metainfo, so the selection must survive that path too.
 MULTI_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)
-$BIN -q -d "$TOR/selmag" --select-file=3 "magnet:?xt=urn:btih:${MULTI_HASH}&dn=m.bin&tr=http://127.0.0.1:49310/announce"
+$BIN -q -d "$TOR/selmag" --select-file=3 "magnet:?xt=urn:btih:${MULTI_HASH}&dn=m.bin&tr=http://127.0.0.1:${MF_TP}/announce"
 expect_code "B-29: magnet + --select-file=3" 0 $?
 if [ -f "$TOR/selmag/m.bin/part3.bin" ] && [ ! -e "$TOR/selmag/m.bin/part1.bin" ] && [ ! -e "$TOR/selmag/m.bin/sub/part2.bin" ] \
    && [ "$(sel_hash "$TOR/selmag/m.bin/part3.bin")" = "$(sel_hash "$TOR/p3.expected")" ]; then
