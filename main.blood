@@ -43,9 +43,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
 }
 
 fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
-    // A SOCKS proxy carries TCP only: say so once, instead of letting BitTorrent quietly leak.
-    if cfg.socks.is_some() && !cfg.quiet {
-        std.sys.Stdio.eprintln("baria2: --socks tunnels HTTP(S) only; DHT and udp:// trackers still use the direct network")
+    // A SOCKS proxy carries TCP only, so BitTorrent (DHT/udp/peers) would bypass it:
+    // refuse a torrent over --socks instead of leaking (B-15).
+    let first_url = if cfg.urls.len() > 0 { cfg.urls[0].clone() } else { "".clone() }
+    if cfg.socks.is_some() && (first_url.ends_with(".torrent") || first_url.starts_with("magnet:")) {
+        std.sys.Stdio.eprintln("baria2: --socks cannot carry BitTorrent (DHT/udp/peers bypass the proxy); refusing this torrent")
+        return 2u8
     }
     // `-x` above the ceiling is clamped, never rejected: warn on stderr unless quiet.
     if cfg.max_conn_per_server > baria2.cli.MAX_CONNECTION_CEILING {

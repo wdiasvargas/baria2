@@ -96,10 +96,12 @@ breadth-first `get_peers`. k-buckets plus iterative lookups would make it a prop
 peer discovery and fewer wasted queries, especially now that the table persists to
 `~/.cache/baria2/dht-nodes.txt`.
 
-### B-15 — SOCKS5: cover UDP or refuse BitTorrent (P0, M)
-`--socks` tunnels HTTP(S) only. DHT and `udp://` trackers still go out on the direct network while
-the process prints a warning. Tor has no UDP at all, so for Tor the only correct behaviour is to
-disable those paths; for a general SOCKS5 proxy, `UDP ASSOCIATE` would cover them.
+### B-15 — SOCKS5: cover UDP or refuse BitTorrent (P0, M) — DONE
+
+`--socks` tunnels HTTP(S) only. Implemented the refuse path: a torrent or magnet over `--socks`
+exits 2 with a message instead of letting DHT, `udp://` trackers and peer connections bypass the
+proxy on the direct network. HTTP(S) downloads keep using the proxy. UDP ASSOCIATE (the full
+coverage) remains future work; B-16 covers peer connections through the proxy.
 
 ### B-16 — SOCKS5: peer connections through the proxy (P2, M)
 `peer.blood` dials peers directly, so BitTorrent traffic bypasses `--socks` entirely. It needs the

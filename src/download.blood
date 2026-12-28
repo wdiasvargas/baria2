@@ -17,6 +17,13 @@ struct WorkSet {
 
 /// Runs one URL end to end and returns its aria2c-compatible exit code.
 pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    // SOCKS5 in this build tunnels TCP/HTTP only; DHT, udp trackers and peer
+    // connections would bypass the proxy, so BitTorrent over --socks is refused
+    // (B-15) instead of silently leaking traffic.
+    if cfg.socks.is_some() && (text.starts_with("magnet:") || text.ends_with(".torrent")) {
+        std.sys.Stdio.eprintln("baria2: --socks cannot carry BitTorrent (DHT/udp/peers bypass the proxy); refusing this torrent")
+        return 2
+    }
     let outcome: Result<(), baria2.worker.Failure> = try { .Ok(attempt(text, cfg, policy, limits)?) } catch {
         baria2.worker.Failure { code, message } => .Err(baria2.worker.failure_public(code, message)),
         std.Malformed { .. } => .Err(baria2.worker.failure_public(3, "malformed URL: ${text}")),
@@ -75,7 +82,24 @@ pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, s
 
 /// Batch mode: each entry is its own download, `-j` of them at a time. URIs on one line are
 /// mirrors — the next one is tried when an earlier one fails before writing anything.
+/// SOCKS5 here tunnels HTTP(S) TCP only; BitTorrent's DHT/udp/peer traffic would
+/// bypass the proxy, so a torrent over --socks is refused (B-15).
+fn socks_refuses_torrent(cfg: baria2.cli.Config, entries: Vec<baria2.batch.Entry>) -> bool {
+    if cfg.socks.is_none() { return false }
+    let i: u64 = 0
+    while i < entries.len() {
+        let u = entries[i].urls[0].clone()
+        if u.starts_with("magnet:") || u.ends_with(".torrent") { return true }
+        i += 1
+    }
+    false
+}
+
 pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    if socks_refuses_torrent(cfg.clone(), entries.clone()) {
+        std.sys.Stdio.eprintln("baria2: --socks cannot carry BitTorrent (DHT/udp/peers bypass the proxy); refusing this torrent")
+        return 2
+    }
     let made: Result<(), ()> = try { .Ok(std.sys.Fs.make_dir_all(cfg.dir)?) } catch { _ => .Err(()) }
     match made {
         .Ok(_) => {}

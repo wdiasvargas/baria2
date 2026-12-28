@@ -582,6 +582,14 @@ expect_code "auth: --no-netrc refuses .netrc" 3 $?
 "$BIN" -q -d "$WORK/auth-bad" --http-user alice --http-passwd wrong "$BASE/basic/file.bin" >/dev/null 2>&1
 expect_code "auth: wrong password exits 3" 3 $?
 
+say "== SOCKS and BitTorrent (B-15) =="
+mkdir -p "$WORK/b15" "$WORK/b15b"
+"$BIN" -q --socks 127.0.0.1:1 "magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=test" -d "$WORK/b15" > "$WORK/b15/out.txt" 2>&1
+expect_code "B-15: magnet over SOCKS refuses" 2 $?
+grep -q "cannot carry BitTorrent" "$WORK/b15/out.txt" && ok "B-15: refusal message" || bad "B-15: refusal message missing"
+"$BIN" -q --socks 127.0.0.1:1 "$BASE/file.bin" -d "$WORK/b15b" >/dev/null 2>&1
+expect_code "B-15: HTTP over SOCKS still uses the proxy (dead exit 6)" 6 $?
+
 say "== Stall detection (B-04) =="
 mkdir -p "$WORK/auth-stall2"
 start_s=$(date +%s)
