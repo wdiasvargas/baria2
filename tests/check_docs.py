@@ -31,12 +31,11 @@ NOT_OURS = {
 }
 
 FATAL_CLAIMS = [
-    "No webseed",
-    "No webseed support",
+    "no webseed",
     "no `ut_pex`",
     "no endgame",
     "no rarest-first",
-    "no JSON-RPC",
+    "no json-rpc",
 ]
 
 FLAG = re.compile(r"--[a-z0-9][a-z0-9-]+")
@@ -96,6 +95,8 @@ def main():
 
     known = help_flags(args.bin)
     readme = read(os.path.join(root, "README.md"))
+    # The installer prints the "known limits" line itself, so it is audited like the rest.
+    installer = read(os.path.join(root, "install.sh"))
     # The page styles itself with CSS custom properties that look exactly like long flags, so
     # only the markup that reaches a reader is audited.
     site = read(os.path.join(root, "docs/index.html"))
@@ -113,12 +114,14 @@ def main():
     for flag in sorted(known - set(FLAG.findall(readme))):
         fails.append("--help prints %s, which the README never mentions" % flag)
 
-    # 3. claims that a shipped feature is missing
+    # 3. claims that a shipped feature is missing (case-insensitive: the prose capitalises)
     for claim in FATAL_CLAIMS:
-        if claim in readme:
+        if claim in readme.lower():
             fails.append("README still claims: %s" % claim)
-        if claim in site:
+        if claim in site.lower():
             fails.append("docs/index.html still claims: %s" % claim)
+        if claim in installer.lower():
+            fails.append("install.sh still claims: %s" % claim)
 
     # 4. site version == binary version
     want = version(args.bin)

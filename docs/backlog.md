@@ -205,6 +205,11 @@ Status: the CI matrix now includes `ubuntu-24.04-arm` next to `ubuntu-latest`; b
 workflow: the official Blood installer supports only macos-arm64, linux-x86_64 and linux-arm64
 and exits for any other platform. The Windows job can be added when Blood ships a Windows build.
 
+B-40 note (0.19.1): Blood 0.0.26 publishes a `windows-x86_64.zip` release asset, where 0.0.25
+published none. The baria2 installer is a POSIX shell script and the Blood installer still
+targets POSIX shells, so a Windows CI job means running them under Git Bash or shipping a
+PowerShell path — now possible to attempt, not yet tried.
+
 ### B-20 — Per-connection progress and a friendly SIGINT (P2, S) — DONE
 
 `src/sigint.blood` installs a watcher around the transfer's poll loop: the first Ctrl-C latches a
@@ -508,7 +513,7 @@ single-source torrent 2.3 s unthrottled vs 5.1 s at `--max-overall-download-limi
 Out of scope and unchanged: BEP 17 (`httpseeding`), multiple connections per mirror, UDP trackers
 over the webseed, MSE/PE.
 
-### B-40 — Move to Blood 0.0.26 and refresh `package.lock` (P1, S) — OPEN
+### B-40 — Move to Blood 0.0.26 and refresh `package.lock` (P1, S) — DONE
 
 The 0.19.0 CI run installed Blood 0.0.26 (the installer resolves "latest") and `blood pkg fetch`
 refused the lock: `package.lock: 'http' exceeds its package.blood edge: the ref pin (expected
@@ -518,6 +523,16 @@ version instead of following HEAD. Moving forward: install 0.0.26, `blood pkg up
 shipped `UPGRADE.md` and `api-diff.txt`, rebuild, run the full suite on it, then bump the pin in
 `ci.yml` and `BLOOD_PIN` in `install.sh` in one commit, so a bisect lands on a tree that builds
 with the compiler it declares.
+
+What shipped (0.19.1): `blood pkg update` on 0.0.26 rewrote the lock (five deps from
+`427981f4d5a5` to `5e39bf1df33b`, `refs/tags/v0.0.26`); `blood rewrite --to 0.0.26 --from
+0.0.25` found 0 files to change, `blood check` and `make` are clean and the suite is
+`passed: 863   failed: 0` on the new compiler. `ci.yml` (`BLOOD_VERSION`), `install.sh`
+(`BLOOD_PIN`), README, CONTRIBUTING and the install examples all pin 0.0.26 in the same commit.
+0.0.26's `UPGRADE.md` breaking list (silent `{ CONST }` patterns, `bytes.Writer` removal,
+`MmapAdvice` -> `AccessAdvice`, `ClientReactorCore` signature changes) touches nothing this tree
+uses. Verified that `tls.ClientConfig` is unchanged (no client identity, no insecure switch, no
+session-ticket input), so B-06 and B-33 stay blocked on the toolchain rather than on this project.
 
 ## Not planned, and why
 

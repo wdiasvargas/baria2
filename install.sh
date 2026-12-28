@@ -24,7 +24,7 @@
 set -eu
 
 PROG=baria2
-BLOOD_PIN=0.0.25
+BLOOD_PIN=0.0.26
 INSTALLER_URL=https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
 MIN_CLANG=16
 REPO_SLUG=wdiasvargas/baria2
@@ -635,4 +635,4 @@ case ":${PATH}:" in
 esac
 say ""
 say "next: $PROG --help"
-say "known limits: TLS 1.3 only (no 1.2 fallback) · BitTorrent v1 without webseed/url-list"
+say "known limits: TLS 1.3 only (no 1.2 fallback) · BitTorrent v1 only (no v2, no MSE/PE)"

@@ -3,6 +3,19 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [0.19.1] — 2026-12-28
+
+### Changed
+- Blood 0.0.26 (was 0.0.25): `blood pkg update` moved the five dependencies from
+  `427981f4d5a5` to `5e39bf1df33b` and the lock now pins `refs/tags/v0.0.26`. No source rewrite
+  was needed — `blood rewrite --to 0.0.26 --from 0.0.25` reported 0 files, `blood check` and a
+  full release build are clean, and the suite is `passed: 863   failed: 0` on the new compiler.
+  `ci.yml` pins `BLOOD_VERSION=0.0.26`, `install.sh` pins `BLOOD_PIN=0.0.26`, and README,
+  CONTRIBUTING and the install examples say 0.0.26.
+- 0.0.26 changes nothing in `tls.ClientConfig` (still only `server_name`, `roots`, `alpn`,
+  `sig_schemes`), so B-06 (session resumption) and B-33 (client certificates, explicit insecure
+  switch) remain blocked on the toolchain, not on baria2 plumbing.
+
 ## [Unreleased]
 
 ### Added
