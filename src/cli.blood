@@ -48,6 +48,11 @@ pub struct Config {
     pub conditional_get: bool,
     /// B-24: read a `Content-Disposition` filename as UTF-8 instead of ISO-8859-1.
     pub content_disposition_utf8: bool,
+    /// B-36: hand an HTTP body that is a torrent to the BitTorrent engine instead of saving it:
+    /// `Content-Type: application/x-bittorrent`, or — when the type is missing — a `.torrent`
+    /// URL or a body that starts with the bencode `d8:announce`. Off keeps the `.torrent` as a
+    /// normal downloaded file (aria2's default is on).
+    pub follow_torrent: bool,
     /// PEM bundle used instead of the system anchors (private CA / self-signed test server).
     pub ca_certificate: Option<str>,
     /// Ceiling on simultaneous BitTorrent peers.
@@ -184,6 +189,15 @@ usage: baria2 [options] <url...>
       --content-disposition-default-utf8[=true|false]
                                        read a Content-Disposition filename as UTF-8 instead of
                                        ISO-8859-1 (default: false)
+      --follow-torrent[=true|false]    follow an HTTP response that is a torrent instead of
+                                       saving it: Content-Type application/x-bittorrent, or —
+                                       when the type is missing — a .torrent URL or a body
+                                       starting with d8:announce. The payload is downloaded and
+                                       the .torrent is removed (default: true). With false the
+                                       .torrent is kept like any other downloaded file
+      --follow-metalink[=true|false]   Metalink is out of scope in this build: =true exits 2 with
+                                       a message, =false is accepted and does nothing (a .meta4
+                                       is always saved as a plain file)
       --ca-certificate=<FILE>          trust this PEM bundle instead of the system roots
       --max-peers=<N>                  simultaneous BitTorrent peers (default 20)
       --dht-bootstrap=<host:port,...>  DHT entry points (default: public routers)
@@ -334,6 +348,9 @@ pub fn default_config() -> Config {
         remote_time: false,
         conditional_get: false,
         content_disposition_utf8: false,
+        // B-36: aria2 follows a torrent served by an HTTP URL by default; --follow-torrent=false
+        // keeps the .torrent as the downloaded file instead.
+        follow_torrent: true,
         ca_certificate: Option<str>.None,
         max_peers: 20,
         dht_bootstrap: Option<str>.None,
@@ -708,6 +725,22 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                         .None => { return .Err(bad_bool("--content-disposition-default-utf8", value)) }
                     }
                 }
+                .Some(.FollowTorrent) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.follow_torrent = v,
+                        .None => { return .Err(bad_bool("--follow-torrent", value)) }
+                    }
+                }
+                // B-36: Metalink is out of scope, and a flag that cannot keep its promise says so
+                // instead of quietly doing nothing. `=false` asks for nothing to happen, which is
+                // exactly what does happen (a .meta4 stays a plain downloaded file).
+                .Some(.FollowMetalink) => {
+                    match parse_bool(value) {
+                        .Some(false) => {}
+                        .Some(true) => { return .Err(no_metalink("--follow-metalink")) }
+                        .None => { return .Err(bad_bool("--follow-metalink", value)) }
+                    }
+                }
                 .Some(.Log) => {
                     if value.trim().len() == 0 {
                         return .Err("baria2: invalid value for --log: '' (expected a file path)")
@@ -913,6 +946,12 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
             cfg.conditional_get = config_bool(raw_value, key, line_no, source)?
         } else if key == "content-disposition-default-utf8" {
             cfg.content_disposition_utf8 = config_bool(raw_value, key, line_no, source)?
+        } else if key == "follow-torrent" {
+            cfg.follow_torrent = config_bool(raw_value, key, line_no, source)?
+        } else if key == "follow-metalink" {
+            // B-36: the same contract as the flag — false is a no-op, true cannot be honoured.
+            let v = config_bool(raw_value, key, line_no, source)?
+            if v { return .Err("baria2: ${source}: line ${line_no}: follow-metalink = true is not supported: Metalink is out of scope in this build") }
         } else if key == "log" {
             cfg.log = Option.Some(config_string(raw_value, key, line_no, source)?)
         } else if key == "check-integrity" {
@@ -1012,6 +1051,8 @@ pub enum Target {
     RemoteTime,
     ConditionalGet,
     CdUtf8,
+    FollowTorrent,
+    FollowMetalink,
     Log,
     SummaryInterval,
     Exec,
@@ -1080,6 +1121,8 @@ fn flag_target(name: str) -> Option<Target> {
         "--remote-time" => .Some(.RemoteTime),
         "--conditional-get" => .Some(.ConditionalGet),
         "--content-disposition-default-utf8" => .Some(.CdUtf8),
+        "--follow-torrent" => .Some(.FollowTorrent),
+        "--follow-metalink" => .Some(.FollowMetalink),
         "--log" => .Some(.Log),
         "--summary-interval" => .Some(.SummaryInterval),
         "--exec" => .Some(.Exec),
@@ -1251,6 +1294,12 @@ fn bad_value(flag: str, value: str) -> str {
     "baria2: invalid value for ${flag}: '${value}' (expected a positive integer)"
 }
 
+/// B-36: Metalink is documented as out of scope, so asking to follow one is refused with a
+/// reason instead of being accepted and ignored.
+fn no_metalink(flag: str) -> str {
+    "baria2: ${flag}=true is not supported: Metalink is out of scope in this build (a .meta4 is saved as a plain file; use --follow-metalink=false)"
+}
+
 fn bad_ratio(value: str) -> str {
     "baria2: invalid value for --seed-ratio: '${value}' (expected a non-negative decimal such as 1.5, 0 = no limit)"
 }
@@ -1281,10 +1330,10 @@ fn bad_proxy(flag: str, value: str, why: str) -> str {
 }
 
 /// B-24: the file-policy switches, which may be written without a value. B-27 adds aria2's
-/// integrity switches, B-34 adds --no-proxy.
+/// integrity switches, B-34 adds --no-proxy, B-36 adds the two follow switches.
 fn bool_flag(name: str) -> bool {
     match name {
-        "--allow-overwrite" | "--auto-file-renaming" | "--remote-time" | "--conditional-get" | "--content-disposition-default-utf8" | "--no-proxy" | "--check-integrity" | "--hash-check-only" | "--enable-rpc" | "--rpc-listen-all" => true,
+        "--allow-overwrite" | "--auto-file-renaming" | "--remote-time" | "--conditional-get" | "--content-disposition-default-utf8" | "--no-proxy" | "--check-integrity" | "--hash-check-only" | "--enable-rpc" | "--rpc-listen-all" | "--follow-torrent" | "--follow-metalink" => true,
         _ => false,
     }
 }

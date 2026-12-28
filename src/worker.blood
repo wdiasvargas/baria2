@@ -52,6 +52,9 @@ pub struct Meta {
     pub last_modified: Option<str>,
     /// B-24: the raw `Content-Disposition` value, when the server named the file itself.
     pub disposition: Option<str>,
+    /// B-36: the raw `Content-Type` value. A missing type is what lets the URL's `.torrent`
+    /// suffix or the body's own bencode header speak for the response.
+    pub content_type: Option<str>,
     pub status: u16,
 }
 
@@ -248,7 +251,8 @@ fn meta_from(h: baria2.http.Head, from_range_get: bool) -> Meta {
     let etag = baria2.http.header(h, "etag")
     let last_modified = baria2.http.header(h, "last-modified")
     let disposition = baria2.http.header(h, "content-disposition")
-    Meta { total, ranges, etag, last_modified, disposition, status: h.status }
+    let content_type = baria2.http.header(h, "content-type")
+    Meta { total, ranges, etag, last_modified, disposition, content_type, status: h.status }
 }
 
 /// Output file name: `-o` wins, then a usable `Content-Disposition` name (B-24), then the URL

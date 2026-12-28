@@ -1416,6 +1416,108 @@ else
 fi
 $BIN -q -d "$TOR/out1sel" --select-file=2 "$TOR/single.torrent" >/dev/null 2>&1
 expect_code "B-29: an index past the last file is a usage error" 2 $?
+
+say "== B-36: follow a URL that is a torrent =="
+# The seeder's tracker also serves its own .torrent, so the body a downloader follows is
+# byte-exact against the file the fixture published (and against the info hash it announces).
+# /x.torrent names the file in the URL, /served/link relies on the Content-Type alone and
+# /bare/link sends no Content-Type at all, leaving the body's d8:announce as the only hint.
+B36=$(mktemp -d "$WORK/b36.XXXXXX")
+B36URL="http://127.0.0.1:$SF_TP"
+B36IH=$(sed -n 's/.*infohash=\([0-9a-f]*\).*/\1/p' "$WORK/seed.log" | head -1)
+b36_hash() { shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; }
+
+$BIN -q -d "$B36/follow" --no-default-trackers --no-dht-announce "$B36URL/x.torrent"
+expect_code "B-36: a .torrent URL downloads its payload" 0 $?
+if [ "$(b36_hash "$B36/follow/src.bin")" = "$BTSRC" ]; then
+  ok "B-36: the followed payload is byte-exact"
+else
+  bad "B-36: the followed payload differs"
+fi
+if ls "$B36/follow"/*.torrent >/dev/null 2>&1; then
+  bad "B-36: the .torrent was left as the target"
+else
+  ok "B-36: no .torrent left after following"
+fi
+
+$BIN -q -d "$B36/ctype" --no-default-trackers --no-dht-announce "$B36URL/served/link"
+expect_code "B-36: Content-Type application/x-bittorrent is followed" 0 $?
+if [ "$(b36_hash "$B36/ctype/src.bin")" = "$BTSRC" ]; then
+  ok "B-36: the Content-Type response followed to the payload"
+else
+  bad "B-36: the Content-Type response did not follow"
+fi
+if [ -e "$B36/ctype/link" ]; then bad "B-36: the Content-Type metainfo file was kept"; else ok "B-36: the Content-Type metainfo file was removed"; fi
+
+$BIN -q -d "$B36/bare" --no-default-trackers --no-dht-announce "$B36URL/bare/link"
+expect_code "B-36: a d8:announce body with no Content-Type is followed" 0 $?
+if [ "$(b36_hash "$B36/bare/src.bin")" = "$BTSRC" ]; then
+  ok "B-36: the sniffed body followed to the payload"
+else
+  bad "B-36: the sniffed body did not follow"
+fi
+
+$BIN -q -d "$B36/off" --follow-torrent=false "$B36URL/x.torrent"
+expect_code "B-36: --follow-torrent=false exits 0" 0 $?
+if cmp -s "$B36/off/x.torrent" "$TOR/single.torrent"; then
+  ok "B-36: --follow-torrent=false saved the .torrent byte-exact"
+else
+  bad "B-36: --follow-torrent=false wrote something other than the .torrent"
+fi
+# Independent of the copy: the saved file really is bencode with the announced info hash.
+B36SAVED=$(python3 -c 'import hashlib, sys
+d = open(sys.argv[1], "rb").read()
+i = d.index(b"4:info") + 6
+print(hashlib.sha1(d[i:-1]).hexdigest())' "$B36/off/x.torrent" 2>/dev/null)
+if [ -n "$B36IH" ] && [ "$B36SAVED" = "$B36IH" ]; then
+  ok "B-36: the saved .torrent has the seeder's info hash ($B36SAVED)"
+else
+  bad "B-36: the saved .torrent is not valid bencode (${B36SAVED:-unparseable} vs ${B36IH:-unknown})"
+fi
+if [ -e "$B36/off/src.bin" ]; then
+  bad "B-36: --follow-torrent=false downloaded the payload anyway"
+else
+  ok "B-36: --follow-torrent=false did not download the payload"
+fi
+
+# The key is reachable from ~/.baria2.toml, and a value that is not a boolean is a usage error.
+mkdir -p "$B36/home"
+printf 'follow-torrent = false\n' > "$B36/home/.baria2.toml"
+HOME="$B36/home" $BIN -q -d "$B36/cfg" "$B36URL/x.torrent"
+expect_code "B-36: config follow-torrent = false exits 0" 0 $?
+if [ -f "$B36/cfg/x.torrent" ] && [ ! -e "$B36/cfg/src.bin" ]; then
+  ok "B-36: config follow-torrent = false kept the .torrent"
+else
+  bad "B-36: config follow-torrent = false did not keep the .torrent"
+fi
+printf 'follow-torrent = maybe\n' > "$B36/home/.baria2.toml"
+HOME="$B36/home" $BIN -q "$B36URL/x.torrent" >/dev/null 2>&1
+expect_code "B-36: config follow-torrent = maybe is rejected" 2 $?
+
+# A URL that is not a torrent is downloaded exactly as before, and the values that cannot mean
+# anything are a usage error instead of a silent default.
+$BIN -q -d "$B36/plain" -o f.bin "$BASE/file.bin"
+expect_code "B-36: a normal binary download is unchanged" 0 $?
+cmp_hash "B-36: the normal binary download is byte-exact" "$B36/plain/f.bin"
+$BIN -q --follow-metalink=false -d "$B36/ml" -o f.bin "$BASE/file.bin"
+expect_code "B-36: --follow-metalink=false is accepted (nothing to follow)" 0 $?
+cmp_hash "B-36: --follow-metalink=false left the download unchanged" "$B36/ml/f.bin"
+for b36_bad in "--follow-torrent=maybe" "--follow-torrent=" "--follow-metalink=true"; do
+  $BIN -q "$b36_bad" "$BASE/file.bin" >/dev/null 2>&1
+  expect_code "B-36: ${b36_bad} is a usage error" 2 $?
+done
+
+# B-09: the hook belongs to the payload, never to the metainfo file that delivered it.
+printf '#!/bin/sh\nfor last in "$@"; do :; done\nprintf "%%s\\n" "$last" > %s/marker\n' "$B36" > "$B36/hook.sh"
+chmod +x "$B36/hook.sh"
+rm -f "$B36/marker"
+$BIN -q -d "$B36/hook" --no-default-trackers --no-dht-announce --exec "$B36/hook.sh" "$B36URL/served/link"
+expect_code "B-36: a followed torrent with --exec exits 0" 0 $?
+if [ "$(cat "$B36/marker" 2>/dev/null)" = "$B36/hook/src.bin" ]; then
+  ok "B-36: the hook got the payload path, not the .torrent"
+else
+  bad "B-36: the hook marker is missing or names the .torrent"
+fi
 stop_seed
 
 MF_TP=$(free_port); MF_PP=$(free_port)
