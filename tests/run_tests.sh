@@ -492,7 +492,59 @@ fi
 $BIN -q --upload="$UPURL?corrupt=1" --file="$WORK/up.bin" --chunk-size=128K --upload-session=bad >/dev/null 2>&1
 expect_code "a wrong server digest is exit 32" 32 $?
 
+say "== S3 multipart upload (B-11) =="
+up_s3_json() { curl -s "http://127.0.0.1:49360/status?key=$1"; }
+up_s3_field() { up_s3_json "$1" | python3 -c "import json,sys;print(json.load(sys.stdin)['$2'])"; }
+
+$BIN -q --upload="$UPURL/s3obj1" --file="$WORK/up.bin" --chunk-size=128K --upload-style=s3 --upload-concurrency=2
+expect_code "s3 multipart in four parts" 0 $?
+if [ "$(up_s3_field /upload/s3obj1 parts)" = "4" ] && [ "$(up_s3_field /upload/s3obj1 complete)" = "True" ]; then
+  ok "the server completed the multipart upload"
+else
+  bad "parts=$(up_s3_field /upload/s3obj1 parts) complete=$(up_s3_field /upload/s3obj1 complete)"
+fi
+if [ "$(up_s3_field /upload/s3obj1 sha256)" = "$UP_SHA" ] && [ "$(up_s3_field /upload/s3obj1 bytes)" = "524288" ]; then
+  ok "the four parts reassembled byte-exactly"
+else
+  bad "the assembled object differs ($(up_s3_field /upload/s3obj1 bytes) bytes)"
+fi
+if [ "$(up_s3_field /upload/s3obj1 etag_count)" = "4" ]; then
+  ok "every part's ETag reached CompleteMultipartUpload"
+else
+  bad "completion carried $(up_s3_field /upload/s3obj1 etag_count) ETag(s)"
+fi
+if [ "$(up_s3_field /upload/s3obj1 complete_calls)" = "1" ] && [ "$(up_s3_field /upload/s3obj1 abort_calls)" = "0" ]; then
+  ok "complete was called once and nothing was aborted"
+else
+  bad "complete_calls=$(up_s3_field /upload/s3obj1 complete_calls) abort_calls=$(up_s3_field /upload/s3obj1 abort_calls)"
+fi
+if [ ! -f "$WORK/up.bin.baria2-upload" ]; then
+  ok "s3 mode writes no resume sidecar"
+else
+  bad "s3 mode left a sidecar behind"
+fi
+
+# a refused part is fatal: the upload is aborted, never completed
+$BIN -q --upload="$UPURL/s3obj2?reject_part=3" --file="$WORK/up.bin" --chunk-size=128K --upload-style=s3 --upload-concurrency=2
+expect_code "a refused part stops with exit 3" 3 $?
+if [ "$(up_s3_field /upload/s3obj2 aborted)" = "True" ] && [ "$(up_s3_field /upload/s3obj2 complete_calls)" = "0" ]; then
+  ok "a fatal part failure aborted the upload"
+else
+  bad "aborted=$(up_s3_field /upload/s3obj2 aborted) complete_calls=$(up_s3_field /upload/s3obj2 complete_calls)"
+fi
+
+# a 500 on a part is transient: retried inside the same run
+$BIN -q --upload="$UPURL/s3obj3?fail_part=2" --file="$WORK/up.bin" --chunk-size=128K --upload-style=s3 --upload-concurrency=1
+expect_code "a transient part failure is retried" 0 $?
+if [ "$(up_s3_field /upload/s3obj3 complete)" = "True" ] && [ "$(up_s3_field /upload/s3obj3 sha256)" = "$UP_SHA" ]; then
+  ok "the retried part upload is byte-exact"
+else
+  bad "the retried part upload is wrong"
+fi
+
 # usage errors
+$BIN -q --upload="$UPURL/s3obj4" --file="$WORK/up.bin" --upload-style=carrier-pigeon >/dev/null 2>&1
+expect_code "an unknown --upload-style" 2 $?
 $BIN -q --upload="$UPURL" --file="$WORK/up.bin" --chunk-size=abc >/dev/null 2>&1
 expect_code "a malformed --chunk-size" 2 $?
 $BIN -q --upload="$UPURL" --file="$WORK/does-not-exist.bin" --chunk-size=1K >/dev/null 2>&1

@@ -121,6 +121,11 @@ baria2 -i -              # read the list from stdin
 
 # a private CA
 baria2 --ca-certificate ./ca.pem https://internal/file.bin
+
+# upload in chunks, or into S3/OpenStack object storage as a multipart object
+baria2 --upload=http://host/upload --file=big.iso --chunk-size=8M
+baria2 --upload=http://10.0.0.5:9000/bucket/big.iso --file=big.iso \
+  --chunk-size=8M --upload-style=s3
 ```
 
 ## Flags
@@ -157,6 +162,7 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 | `--upload-concurrency=<N>` | 2 | chunks in flight at once |
 | `--upload-retries=<N>` | 3 | retries per chunk on a transient failure |
 | `--upload-session=<ID>` | derived | resume a specific server-side session |
+| `--upload-style=<custom\|s3>` | custom | upload protocol: baria2's field contract, or S3/OpenStack multipart |
 | `--socks=<HOST:PORT>` | off | tunnel HTTP(S) through a SOCKS5 proxy |
 | `--socks-user=<USER>` / `--socks-password=<PASS>` | none | SOCKS5 username/password (RFC 1929) |
 || `--http-user=<USER>` / `--http-passwd=<PASS>` | none | HTTP credentials (Basic/Digest); override `.netrc` |
@@ -265,6 +271,28 @@ Checksums follow aria2's syntax (`--checksum=sha-256=…`) and apply per downloa
 file each entry can carry its own `checksum=` line. The digest is computed over the finished
 file in 1 MiB chunks (constant memory), and a mismatch deletes the payload — a wrong file left
 on disk is worse than no file.
+
+### Upload protocols
+
+`--upload` speaks two wire protocols, chosen with `--upload-style`. The default is baria2's own
+field contract: every chunk is a `multipart/form-data` POST carrying `session`, `chunk_index`,
+`chunk_offset`, `chunk_count`, `filename` and the bytes in `file`, and the finished chunks are
+recorded in `<file>.baria2-upload`, so a rerun resumes instead of re-sending. A server has to be
+written against those fields.
+
+`--upload-style=s3` speaks S3/OpenStack multipart instead, so the same file goes into bucket
+storage unchanged: `POST <object>?uploads` returns an `UploadId`, each part is a plain
+`PUT <object>?partNumber=N&uploadId=…` whose ETag response header is remembered, and
+`POST <object>?uploadId=…` finishes with the part list (numbers plus those ETags) in XML. A part
+the service refuses (4xx) or a completion that fails sends `DELETE <object>?uploadId=…`
+(AbortMultipartUpload), so a failed run leaves no half-finished upload behind; a 5xx or a broken
+connection is retried like any other chunk. `--file`, `--chunk-size`, `--upload-concurrency`,
+`--upload-retries`, `--header` and the upload rate limit mean the same in both modes. The sidecar
+does not apply in S3 mode — resume is the service's `UploadId`, not a local file.
+
+Requests are unsigned: the `--upload-style=s3` path targets object storage on a trusted network.
+SigV4 is a signing step in `send_body()` (sign method, target, headers and body, then add
+`Authorization` / `x-amz-date` / `x-amz-content-sha256`), not a different protocol.
 
 ### Tor and `.onion`
 

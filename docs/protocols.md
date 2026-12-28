@@ -112,3 +112,27 @@ is exit 32.
 Resume state lives in `<file>.baria2-upload` and records the URL, size, chunk size and the list of
 finished indices. It is only honoured when the layout matches exactly, and it is deleted once every
 chunk is accepted, so rerunning a completed upload is a no-op rather than a second transfer.
+
+### S3 / OpenStack multipart (`--upload-style=s3`)
+
+The same planner (file, `--chunk-size`, `--upload-concurrency`, the upload rate limit) speaks the
+S3 multipart API instead of the six-field contract, so an object can be put into bucket storage
+unchanged. Four requests, `<object>` being the `--upload` URL's path:
+
+| request | meaning |
+|---|---|
+| `POST <object>?uploads` | CreateMultipartUpload; the reply's `<UploadId>` names the upload |
+| `PUT <object>?partNumber=N&uploadId=…` | UploadPart, part numbers are 1-based in chunk order; the `ETag` response header is kept |
+| `POST <object>?uploadId=…` | CompleteMultipartUpload, body `<CompleteMultipartUpload><Part><PartNumber>…</PartNumber><ETag>…</ETag></Part>…</CompleteMultipartUpload>` |
+| `DELETE <object>?uploadId=…` | AbortMultipartUpload, sent after a fatal part failure (and after a failed completion) |
+
+UploadPart follows the same status rules as the custom contract: `2xx` needs an `ETag` (a part
+without one cannot be completed), `4xx` is permanently fatal and triggers the abort, `5xx` and
+connection errors are retried with `--upload-retries`. Completion lists the parts in ascending part
+number, so a server that reassembles in list order produces the original file even when the parts
+were uploaded out of order. If the completion reply carries `X-File-SHA256`, it is compared with
+the local file exactly as in the custom mode.
+
+There is no local resume state in this mode: the `UploadId` is per-run and an interrupted upload is
+aborted rather than continued. Requests are unsigned (no SigV4); the signing step would live in
+`upload.send_body`, which is where the request head is assembled.

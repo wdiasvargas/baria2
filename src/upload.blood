@@ -397,6 +397,494 @@ pub fn derive_session(url: str, size: u64, name: str) -> str {
     hex[0..16].clone()
 }
 
+// ---------------------------------------------------------------------------------------------
+// S3 / OpenStack style multipart upload (B-11)
+//
+//   CreateMultipartUpload  POST <object>?uploads              -> XML with an <UploadId>
+//   UploadPart             PUT  <object>?partNumber=N&uploadId=...  -> ETag response header
+//   CompleteMultipartUpload POST <object>?uploadId=...        -> XML part list with those ETags
+//   AbortMultipartUpload   DELETE <object>?uploadId=...       -> on a fatal failure
+//
+// Signing: these requests go out unsigned, which is what object storage behind a trusted network
+// needs. AWS SigV4/SigV2 (and Swift's X-Auth-Token) belongs in send_body(), where the head is
+// built: sign method + target + headers + body, then add Authorization, x-amz-date and
+// x-amz-content-sha256 here, before the bytes leave the process. Not implemented by design in
+// B-11; the part ETag handshake below is what a signer would leave untouched.
+// ---------------------------------------------------------------------------------------------
+
+const NOFIND: u64 = 18446744073709551615
+
+/// Control replies (initiate/complete/abort) are tiny XML; anything larger is a server bug and is
+/// not buffered.
+const S3_CONTROL_CAP: u64 = 1048576
+
+/// One S3 reply: status, the (small) body, the ETag an UploadPart must remember and the
+/// optional whole-object digest the complete reply may carry.
+pub struct S3Answer {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub etag: Option<str>,
+    pub sha: Option<str>,
+}
+
+pub struct S3Sent {
+    pub outcome: Result<S3Answer, Fail>,
+    pub reuse: Option<http.Socket>,
+}
+
+fn dead_answer(why: str, code: u16) -> S3Sent {
+    S3Sent { outcome: .Err(oops(why, code)), reuse: Option.None }
+}
+
+/// Appends a query parameter to a URL that may already carry one (`?reject_once=2&uploads`).
+fn with_query(url: str, add: str) -> str {
+    let q = url.find("?") ?? NOFIND
+    if q == NOFIND { "${url}?${add}" } else { "${url}&${add}" }
+}
+
+/// Percent-encodes an upload id for the query string: real services hand out ids with `+`, `/`
+/// and `=`, none of which may travel raw.
+fn url_encode(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let safe = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 || c == 126
+        if safe {
+            out.push_byte(c)
+        } else {
+            out.push_str("%")
+            out.push_byte(hex_up(c / 16))
+            out.push_byte(hex_up(c % 16))
+        }
+        i += 1
+    }
+    out.to_str() ?? "".clone()
+}
+
+fn hex_up(n: u8) -> u8 {
+    if n < 10 { 48u8 + n } else { 55u8 + n }
+}
+
+/// Text inside the first `<tag>...</tag>` of an XML body. S3 control replies are flat enough that
+/// this is the whole parser; a namespaced or nested reply still matches on the local tag name.
+fn tag_text(text: str, tag: str) -> Option<str> {
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let at = text.find(open.clone()) ?? NOFIND
+    if at == NOFIND { return Option.None }
+    let rest = text[at + open.len()..]
+    let end = rest.find(close.clone()) ?? NOFIND
+    if end == NOFIND { return Option.None }
+    .Some(rest[0..end].clone())
+}
+
+fn xml_escape(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 38 {
+            out.push_str("&amp;")
+        } else if c == 60 {
+            out.push_str("&lt;")
+        } else if c == 62 {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str() ?? "".clone()
+}
+
+/// Sends one request with a body and reads the whole (bounded) reply, so the caller can look at
+/// the status, the ETag and the XML. Reuses `hint` when the previous request left a live
+/// keep-alive connection, and hands the socket back only when the body was fully consumed and
+/// the reply did not ask for a close.
+fn send_body(plan: Plan, method: str, query: Option<str>, ctype: Option<str>, move body: Vec<u8>, policy: baria2.net.TlsPolicy, move hint: Option<http.Socket>) -> S3Sent needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(plan.url.clone())?) } catch { _ => .Err(()) }
+    let u = match parsed {
+        .Ok(v) => v,
+        .Err(_) => {
+            baria2.net.close_optional(move hint)
+            return dead_answer("bad upload URL ${plan.url}", 2)
+        }
+    }
+    // Origin-form request target, like every other request this client sends: `<path>?<query>`,
+    // with the object's own query kept and our multipart parameter appended to it.
+    let path_target = baria2.url.request_target(u.clone())
+    let target = match query.clone() {
+        .Some(q) => with_query(path_target.clone(), q),
+        .None => path_target.clone(),
+    }
+    let extra: Vec<(str, str)> = Vec.with_capacity(3)
+    for h in plan.headers.clone() { extra.push((h.0.clone(), h.1.clone())) }
+    match ctype.clone() {
+        .Some(v) => extra.push(("Content-Type".clone(), v)),
+        .None => {}
+    }
+    extra.push(("User-Agent".clone(), plan.ua.clone()))
+    let head = baria2.http.request_head_length(method.clone(), target.clone(), baria2.url.host_header(u.clone()), extra, body.len())
+    let sock = match move hint {
+        .Some(s) => s,
+        .None => {
+            let opened = baria2.net.open(u.clone(), policy)
+            match opened {
+                .Ok(s) => s,
+                .Err(_) => return dead_answer("cannot connect to ${u.host}", 7),
+            }
+        }
+    }
+    let sent_head: Result<(), std.sys.IoError> = try { .Ok(baria2.net.write_all(mut sock, head)?) } catch { e => .Err(e) }
+    match sent_head {
+        .Ok(_) => {}
+        .Err(_) => {
+            http.Socket.close(move sock)
+            return dead_answer("cannot send the ${method} head", 7)
+        }
+    }
+    let sent_body: Result<(), std.sys.IoError> = try { .Ok(baria2.net.write_all(mut sock, body.view_of())?) } catch { e => .Err(e) }
+    match sent_body {
+        .Ok(_) => {}
+        .Err(_) => {
+            http.Socket.close(move sock)
+            return dead_answer("the ${method} body was cut off while sending", 7)
+        }
+    }
+
+    let r = baria2.net.reader(move sock)
+    let read = try { baria2.net.read_head_bytes(mut r, 65536)? }
+    let raw = match read {
+        .Ok(b) => b,
+        .Err(_) => {
+            baria2.net.close_reader(move r)
+            return dead_answer("no reply to ${method} ${target}", 7)
+        }
+    }
+    let parsed_head: Result<baria2.http.Head, ()> = try { .Ok(baria2.http.parse_head(raw)?) } catch { _ => .Err(()) }
+    let hd = match parsed_head {
+        .Ok(h) => h,
+        .Err(_) => {
+            baria2.net.close_reader(move r)
+            return dead_answer("unreadable reply to ${method} ${target}", 7)
+        }
+    }
+    let keep = baria2.http.body_delimited(hd) && !baria2.http.wants_close(hd)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let whole = baria2.http.read_body_all(mut r, mut out, hd, S3_CONTROL_CAP)
+    let complete_body = whole.is_some()
+    let status = hd.status
+    let etag: Option<str> = match baria2.http.header(hd, "etag") {
+        .Some(v) => Option.Some(v),
+        .None => Option.None,
+    }
+    let sha: Option<str> = match baria2.http.header(hd, "x-file-sha256") {
+        .Some(v) => Option.Some(v),
+        .None => Option.None,
+    }
+    let answer = S3Answer { status, body: out.into_vec(), etag, sha }
+    if complete_body && keep {
+        return S3Sent { outcome: .Ok(answer), reuse: Option.Some(baria2.net.detach_reader(move r)) }
+    }
+    baria2.net.close_reader(move r)
+    S3Sent { outcome: .Ok(answer), reuse: Option.None }
+}
+
+/// 4xx is a policy refusal (exit 3, no retry); everything else is a transport failure (exit 7).
+fn refusal_code(status: u16) -> u8 {
+    if status >= 400 && status < 500 { 3u8 } else { 7u8 }
+}
+
+/// ETags in part order, one `None` slot per part the workers have not finished yet.
+fn empty_etags(total: u64) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.with_capacity(total)
+    let i: u64 = 0
+    while i < total {
+        out.push(Option.None)
+        i += 1
+    }
+    out
+}
+
+/// The CompleteMultipartUpload body: parts in ascending part number (1-based), each with the ETag
+/// the part upload returned. S3 assembles in this list's order, not in upload order.
+fn complete_xml(etags: Vec<Option<str>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(etags.len() * 96 + 64)
+    out.push_str("<CompleteMultipartUpload>")
+    let i: u64 = 0
+    while i < etags.len() {
+        match etags[i].clone() {
+            .Some(tag) => {
+                out.push_str("<Part><PartNumber>")
+                out.push_u64(i + 1)
+                out.push_str("</PartNumber><ETag>")
+                out.push_str(xml_escape(tag))
+                out.push_str("</ETag></Part>")
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    out.push_str("</CompleteMultipartUpload>")
+    out.into_vec()
+}
+
+pub struct S3Shared {
+    pub etags: Vec<Option<str>>,
+    pub next: u64,
+    pub finished: u64,
+    pub bytes: u64,
+    pub failed: u16,
+}
+
+/// One worker: pulls part indices from the shared counter and PUTs each one, remembering its
+/// ETag. A 4xx stops the run at once; a 5xx or a transport error is retried with the same backoff
+/// the custom upload uses.
+fn s3_worker(plan: Plan, upload_id: str, policy: baria2.net.TlsPolicy, state: std.sync.Shared<std.sync.Mutex<S3Shared>>, total: u64, move gate: Option<baria2.limit.Gate>) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    defer baria2.limit.drop_opt(move gate)
+    let conn: Option<http.Socket> = Option.None
+    let running = true
+    while running {
+        let idx = std.sync.Shared.with_mutex(state, { mut s => {
+            let v = s.next
+            s.next += 1
+            v
+        } })
+        if idx >= total {
+            running = false
+            continue
+        }
+        let want = chunk_len(plan.size, plan.chunk, idx)
+        let bytes = match read_chunk(plan.path.clone(), idx * plan.chunk, want) {
+            .Ok(v) => v,
+            .Err(f) => {
+                std.sync.Shared.with_mutex(state, { mut s => {
+                    s.failed = f.code
+                } })
+                running = false
+                continue
+            }
+        }
+        baria2.limit.consume_opt(gate, want)
+        let part_no = idx + 1
+        let target: Option<str> = Option.Some("partNumber=${part_no}&uploadId=${url_encode(upload_id.clone())}")
+        let ctype: Option<str> = Option.Some("application/octet-stream".clone())
+        let attempt: u64 = 0
+        let landed = false
+        while !landed {
+            let out = send_body(plan.clone(), "PUT".clone(), target.clone(), ctype.clone(), bytes.clone(), policy.clone(), move conn)
+            let S3Sent { outcome, reuse } = out
+            conn = reuse
+            let code: u16 = 0
+            match outcome {
+                .Ok(a) => {
+                    let status = a.status
+                    if status >= 200 && status <= 299 {
+                        match a.etag {
+                            .Some(tag) => {
+                                std.sync.Shared.with_mutex(state, { mut s => {
+                                    s.etags[idx] = Option.Some(tag)
+                                    s.finished += 1
+                                    s.bytes += want
+                                } })
+                                landed = true
+                            }
+                            // A 2xx without an ETag cannot be completed, so it is fatal: the part
+                            // list needs that exact value.
+                            .None => { code = 7 }
+                        }
+                    } else if status >= 400 && status < 500 {
+                        code = 3
+                    } else {
+                        code = 7
+                    }
+                }
+                .Err(f) => { code = f.code }
+            }
+            if landed { break }
+            let stop = code == 3 || attempt >= plan.retries
+            if stop {
+                std.sync.Shared.with_mutex(state, { mut s => {
+                    s.failed = if code == 0 { 7 } else { code }
+                } })
+                running = false
+                break
+            }
+            attempt += 1
+            let wait = std.num.min(30000, 250 * attempt * attempt)
+            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(wait.to_i64()))?) } catch { _ => .Err(()) }
+        }
+    }
+    baria2.net.close_optional(move conn)
+}
+
+/// AbortMultipartUpload: drops the parts the server is holding so a failed run leaves nothing
+/// behind. Returns false when the abort itself did not go through (the caller reports it).
+fn abort_upload(plan: Plan, upload_id: str, policy: baria2.net.TlsPolicy) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let empty: Vec<u8> = Vec.new()
+    let out = send_body(plan.clone(), "DELETE".clone(), Option.Some("uploadId=${url_encode(upload_id.clone())}"), Option.None, empty, policy, Option.None)
+    let S3Sent { outcome, reuse } = out
+    baria2.net.close_optional(move reuse)
+    match outcome {
+        .Ok(a) => a.status >= 200 && a.status <= 299,
+        .Err(_) => false,
+    }
+}
+
+fn run_s3(cfg: baria2.cli.Config, plan: Plan, policy: baria2.net.TlsPolicy) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let total = chunk_count(plan.size, plan.chunk)
+    if total == 0 {
+        std.sys.Stdio.eprintln("baria2: ${plan.path} has nothing to upload")
+        return 2
+    }
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: s3 multipart upload of ${plan.name} (${plan.size} bytes in ${total} part(s) of ${plan.chunk})")
+    }
+
+    // CreateMultipartUpload
+    let empty: Vec<u8> = Vec.new()
+    let start = send_body(plan.clone(), "POST".clone(), Option.Some("uploads".clone()), Option.Some("application/xml".clone()), empty, policy.clone(), Option.None)
+    let S3Sent { outcome: start_out, reuse: start_reuse } = start
+    baria2.net.close_optional(move start_reuse)
+    let started = match start_out {
+        .Ok(a) => a,
+        .Err(f) => {
+            std.sys.Stdio.eprintln("baria2: cannot start the multipart upload: ${f.why}")
+            return f.code.to_u8()
+        }
+    }
+    if started.status < 200 || started.status > 299 {
+        std.sys.Stdio.eprintln("baria2: CreateMultipartUpload refused with HTTP ${started.status}")
+        return refusal_code(started.status)
+    }
+    let start_text: str = std.text.from_utf8_slice(started.body.view_of()) ?? "".clone()
+    let upload_id = match tag_text(start_text.clone(), "UploadId".clone()) {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("baria2: CreateMultipartUpload answered HTTP ${started.status} without an UploadId")
+            return 7
+        }
+    }
+
+    let shared = std.sync.Shared.new_mutex(S3Shared {
+        etags: empty_etags(total),
+        next: 0,
+        finished: 0,
+        bytes: 0,
+        failed: 0,
+    })
+    let gate: Option<baria2.limit.Gate> = if cfg.max_overall_upload > 0 {
+        Option.Some(baria2.limit.make(cfg.max_overall_upload))
+    } else {
+        Option.None
+    }
+    let workers = std.num.min(std.num.max(1, plan.concurrency), total)
+    let last_ns = std.perf.now_ns()
+    let last_render: u64 = 0
+    let total_bytes = plan.size
+
+    let outcome = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let w: u64 = 0
+        while w < workers {
+            tasks.push_linear(fork {
+                let st_handle = shared.share()
+                let g = baria2.limit.take(gate)
+                s3_worker(plan.clone(), upload_id.clone(), policy.clone(), st_handle, total, g)
+                std.sync.Shared.release_mutex(move st_handle)
+            })
+            w += 1
+        }
+        let running = true
+        while running {
+            let snap = std.sync.Shared.with_mutex(shared, { s => (s.finished, s.bytes, s.failed) })
+            let done_n = snap.0
+            let moved = snap.1
+            let failed = snap.2
+            if failed != 0 || done_n >= total {
+                running = false
+                continue
+            }
+            let now = std.perf.now_ns()
+            let due = last_render == 0 || now - last_render >= 120000000
+            if due {
+                let elapsed = if now > last_ns { now - last_ns } else { 1 }
+                let speed = moved * 1000000000 / elapsed
+                if !cfg.quiet {
+                    baria2.download.out("\r${baria2.progress.render(moved, total_bytes, speed, workers)}")
+                }
+                last_render = now
+            }
+            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(15))?) } catch { _ => .Ok(()) }
+        }
+        baria2.download.join_all(tasks)
+    }
+    let _ = outcome
+    if !cfg.quiet {
+        let landed = std.sync.Shared.with_mutex(shared, { s => s.bytes })
+        baria2.download.out("\r${baria2.progress.render(landed, total_bytes, 0, 0)}\n")
+    }
+
+    let final = std.sync.Shared.with_mutex(shared, { s => (s.failed, s.etags.clone()) })
+    std.sync.Shared.release_mutex(move shared)
+    baria2.limit.drop_opt(move gate)
+    let failed_code = final.0
+    let etags = final.1
+    if failed_code != 0 {
+        let clean = abort_upload(plan.clone(), upload_id.clone(), policy.clone())
+        if !cfg.quiet {
+            std.sys.Stdio.eprintln("")
+            if clean {
+                std.sys.Stdio.eprintln("baria2: upload stopped with ${failed_code}; the multipart upload was aborted")
+            } else {
+                std.sys.Stdio.eprintln("baria2: upload stopped with ${failed_code}; the abort did not go through")
+            }
+        }
+        return failed_code.to_u8()
+    }
+
+    // CompleteMultipartUpload: the part list is the whole contract — numbers and their ETags.
+    let xml = complete_xml(etags.clone())
+    let done = send_body(plan.clone(), "POST".clone(), Option.Some("uploadId=${url_encode(upload_id.clone())}"), Option.Some("application/xml".clone()), xml, policy.clone(), Option.None)
+    let S3Sent { outcome: done_out, reuse: done_reuse } = done
+    baria2.net.close_optional(move done_reuse)
+    let answer = match done_out {
+        .Ok(a) => a,
+        .Err(f) => {
+            let _ = abort_upload(plan.clone(), upload_id.clone(), policy.clone())
+            std.sys.Stdio.eprintln("baria2: CompleteMultipartUpload failed: ${f.why}")
+            return f.code.to_u8()
+        }
+    }
+    let done_text: str = std.text.from_utf8_slice(answer.body.view_of()) ?? "".clone()
+    if answer.status < 200 || answer.status > 299 || done_text.contains("<Error>") {
+        let _ = abort_upload(plan.clone(), upload_id.clone(), policy.clone())
+        std.sys.Stdio.eprintln("baria2: CompleteMultipartUpload answered HTTP ${answer.status}")
+        return refusal_code(answer.status)
+    }
+    match answer.sha {
+        .Some(expected) => {
+            match sha256_hex(plan.path.clone(), plan.size) {
+                .Some(local) => {
+                    if local != expected {
+                        std.sys.Stdio.eprintln("baria2: the server assembled ${expected} but the file is ${local}")
+                        return 32
+                    }
+                    if !cfg.quiet { std.sys.Stdio.eprintln("baria2: uploaded ${plan.name}, server digest matches") }
+                }
+                .None => {
+                    if !cfg.quiet { std.sys.Stdio.eprintln("baria2: uploaded ${plan.name} (could not hash locally)") }
+                }
+            }
+        }
+        .None => {
+            if !cfg.quiet { std.sys.Stdio.eprintln("baria2: uploaded ${plan.name}") }
+        }
+    }
+    0u8
+}
+
 fn base_name(path: str) -> str {
     let slash: Result<u64, ()> = try { .Ok(path.rfind("/")?) } catch { _ => .Err(()) }
     match slash {
@@ -451,6 +939,15 @@ pub fn run(cfg: baria2.cli.Config) -> u8 needs { std.sys.Net, std.sys.Dns, std.s
         ua: baria2.download.effective_ua(cfg.clone()),
     }
     let total = chunk_count(plan.size, plan.chunk)
+    let policy = match baria2.download.policy_from(cfg.clone()) {
+        .Ok(p) => p,
+        .Err(_) => return 2,
+    }
+    // `--upload-style=s3` swaps the wire protocol, not the planner: same file, same part size,
+    // same worker pool and rate limit. The custom contract (and its sidecar resume) stays default.
+    if cfg.upload_style.clone() == "s3" {
+        return run_s3(cfg.clone(), plan.clone(), policy)
+    }
     let sidecar = state_path(path.clone())
     let flags = read_done(sidecar.clone(), plan.clone())
     let already: u64 = 0
@@ -470,10 +967,6 @@ pub fn run(cfg: baria2.cli.Config) -> u8 needs { std.sys.Net, std.sys.Dns, std.s
         return 0
     }
 
-    let policy = match baria2.download.policy_from(cfg.clone()) {
-        .Ok(p) => p,
-        .Err(_) => return 2,
-    }
     let shared = std.sync.Shared.new_mutex(Shared {
         done: flags,
         next: 0,
