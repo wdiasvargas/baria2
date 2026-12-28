@@ -1,0 +1,100 @@
+namespace baria2.dht
+
+/// Bootstrap entries: one parser for a DNS name, a v4 literal, a bare v6 literal and both
+/// bracketed forms. A missing port is 6881, and a bare v6 literal without a port must not
+/// give its last group away as a port.
+test "a bootstrap endpoint splits v4, names and bracketed or bare IPv6" {
+    let v4 = parse_endpoint("127.0.0.1:6881")
+    assert v4.0 == "127.0.0.1"
+    assert v4.1 == 6881
+    let named = parse_endpoint("router.bittorrent.com")
+    assert named.0 == "router.bittorrent.com"
+    assert named.1 == 6881
+    let named_port = parse_endpoint("router.example.com:7000")
+    assert named_port.0 == "router.example.com"
+    assert named_port.1 == 7000
+    let bracketed = parse_endpoint("[::1]:6881")
+    assert bracketed.0 == "::1"
+    assert bracketed.1 == 6881
+    let bracketed_default = parse_endpoint("[2001:db8::1]")
+    assert bracketed_default.0 == "2001:db8::1"
+    assert bracketed_default.1 == 6881
+    // A bare literal counts its last group as a port only when what is left is an address.
+    let bare = parse_endpoint("::1:6881")
+    assert bare.0 == "::1"
+    assert bare.1 == 6881
+    let bare_default = parse_endpoint("::1")
+    assert bare_default.0 == "::1"
+    assert bare_default.1 == 6881
+    let scoped = parse_endpoint("2001:db8::1:7000")
+    assert scoped.0 == "2001:db8::1"
+    assert scoped.1 == 7000
+    // A port of zero or a bad tail is not a port, so the whole text stays the host.
+    let bad_port = parse_endpoint("127.0.0.1:0")
+    assert bad_port.0 == "127.0.0.1:0"
+    assert bad_port.1 == 6881
+}
+
+/// BEP 32's 38-byte `nodes6` record: 20-byte id, 16-byte address, 2-byte port.
+test "compact nodes6 records decode to IPv6 literals" {
+    let raw = [0u8; 38]
+    let i: u64 = 0
+    while i < 20 {
+        raw[i] = 0x33
+        i += 1
+    }
+    // ::1 is fifteen zero bytes and a final 1.
+    raw[35] = 1
+    raw[36] = 0x1a
+    raw[37] = 0xe1
+    let nodes = parse_nodes6(raw)
+    assert nodes.len() == 1
+    assert nodes[0].host == "::1"
+    assert nodes[0].port == 6881
+    assert nodes[0].id[0] == 0x33
+    // A zero address or a zero port is not a node; a short record is not either.
+    let unset = [0u8; 38]
+    assert parse_nodes6(unset).len() == 0
+    let truncated = [0u8; 37]
+    assert parse_nodes6(truncated).len() == 0
+}
+
+fn v4_entry() -> baria2.dhttable.Entry {
+    let id = [0u8; 20]
+    id[0] = 1
+    baria2.dhttable.Entry { id, host: "127.0.0.1", port: 6881, seen: 0, fails: 0 }
+}
+
+fn v6_entry() -> baria2.dhttable.Entry {
+    let id = [0u8; 20]
+    id[0] = 2
+    baria2.dhttable.Entry { id, host: "2001:db8::1", port: 7000, seen: 0, fails: 0 }
+}
+
+/// The persisted line keeps the old `id host:port` shape for v4 and brackets a v6 literal so
+/// the colon split stays unambiguous; both round-trip through parse_entry.
+test "the saved node line carries both address families" {
+    let v4 = format_entry(v4_entry())
+    let text4 = v4.to_str() ?? ""
+    assert text4 == "0100000000000000000000000000000000000000 127.0.0.1:6881\n"
+    let back4 = parse_entry(text4) ?? { return }
+    assert back4.host == "127.0.0.1"
+    assert back4.port == 6881
+    assert back4.id[0] == 1
+
+    let v6 = format_entry(v6_entry())
+    let text6 = v6.to_str() ?? ""
+    assert text6 == "0200000000000000000000000000000000000000 [2001:db8::1]:7000\n"
+    let back6 = parse_entry(text6) ?? { return }
+    assert back6.host == "2001:db8::1"
+    assert back6.port == 7000
+    // A line written by an older build, without brackets, still parses.
+    let old = "aabbccddeeff00112233445566778899aabbccdd 10.0.0.1:1234"
+    let back_old = parse_entry(old) ?? { return }
+    assert back_old.host == "10.0.0.1"
+    assert back_old.port == 1234
+    // Damage loses the line, never the table.
+    assert parse_entry("").is_none()
+    assert parse_entry("not a node at all").is_none()
+    assert parse_entry("aabbccddeeff00112233445566778899aabbccdd broken").is_none()
+}

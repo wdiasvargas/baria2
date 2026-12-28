@@ -72,6 +72,12 @@ fn run_detailed(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy,
         std.sys.Stdio.eprintln("baria2: --no-proxy cannot reach an .onion host; it needs a SOCKS5 proxy")
         return (2, Option.None)
     }
+    // B-32: --disable-ipv6 promises no IPv6, so an IPv6 literal URL is refused up front with
+    // the URL exit code (3) instead of being parsed and then failing at connect time.
+    if cfg.disable_ipv6 && v6_literal_url(text.clone()) {
+        std.sys.Stdio.eprintln("baria2: --disable-ipv6 refuses an IPv6 literal URL: ${text}")
+        return (3, Option.None)
+    }
     let outcome: Result<Outcome, baria2.worker.Failure> = try { .Ok(attempt(text, cfg, policy, limits, board, gid, friendly, stop)?) } catch {
         baria2.worker.Failure { code, message } => .Err(baria2.worker.failure_public(code, message)),
         std.Malformed { .. } => .Err(baria2.worker.failure_public(3, "malformed URL: ${text}")),
@@ -85,6 +91,24 @@ fn run_detailed(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy,
     }
 }
 
+/// True when `text` is an HTTP(S) URL whose authority is an IPv6 literal. `--disable-ipv6`
+/// refuses those with the URL exit code; a name that merely resolves to an AAAA record is
+/// instead kept off by `dial` skipping AAAA answers.
+pub fn v6_literal_url(text: str) -> bool {
+    if !(text.starts_with("http://") || text.starts_with("https://")) { return false }
+    let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(text)?) } catch { _ => .Err(()) }
+    match parsed {
+        .Ok(u) => {
+            let literal: Result<std.sys.Ipv6Addr, ()> = try { .Ok(std.sys.Ipv6Addr.parse(u.host)?) } catch { _ => .Err(()) }
+            match literal {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
 /// Reads `--ca-certificate` once; every request clones this policy.
 pub fn policy_from(cfg: baria2.cli.Config) -> Result<baria2.net.TlsPolicy, ()> needs { std.sys.Fs } {
     let proxies = match rules_from(cfg.clone()) {
@@ -95,11 +119,11 @@ pub fn policy_from(cfg: baria2.cli.Config) -> Result<baria2.net.TlsPolicy, ()> n
         .Some(path) => {
             let loaded: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(path)?) } catch { _ => .Err(()) }
             match loaded {
-                .Ok(bytes) => .Ok(baria2.net.TlsPolicy { ca_pem: Option.Some(bytes), proxies, read_ms: cfg.timeout * 1000, connect_ms: cfg.connect_timeout * 1000 }),
+                .Ok(bytes) => .Ok(baria2.net.TlsPolicy { ca_pem: Option.Some(bytes), proxies, read_ms: cfg.timeout * 1000, connect_ms: cfg.connect_timeout * 1000, ipv6: !cfg.disable_ipv6 }),
                 .Err(_) => .Err(()),
             }
         }
-        .None => .Ok(baria2.net.TlsPolicy { ca_pem: Option<Vec<u8>>.None, proxies, read_ms: cfg.timeout * 1000, connect_ms: cfg.connect_timeout * 1000 }),
+        .None => .Ok(baria2.net.TlsPolicy { ca_pem: Option<Vec<u8>>.None, proxies, read_ms: cfg.timeout * 1000, connect_ms: cfg.connect_timeout * 1000, ipv6: !cfg.disable_ipv6 }),
     }
 }
 

@@ -59,6 +59,12 @@ pub struct Config {
     pub max_peers: u64,
     /// `host:port[,host:port]` to use instead of the public DHT routers.
     pub dht_bootstrap: Option<str>,
+    /// B-32: the IPv6 DHT's own entry points (`--dht-entry-point6`).
+    pub dht_entry_point6: Option<str>,
+    /// B-32: run an IPv6 DHT socket alongside the IPv4 one (`--enable-dht6`).
+    pub enable_dht6: bool,
+    /// B-32: force IPv4 everywhere: no AAAA answers, an IPv6 literal URL is refused (exit 3).
+    pub disable_ipv6: bool,
     /// Inbound BitTorrent port (`0` = let the OS choose).
     pub listen_port: u16,
     /// Minutes to keep seeding after the download completes (0 = stop at once).
@@ -209,6 +215,14 @@ usage: baria2 [options] <url...>
       --ca-certificate=<FILE>          trust this PEM bundle instead of the system roots
       --max-peers=<N>                  simultaneous BitTorrent peers (default 20)
       --dht-bootstrap=<host:port,...>  DHT entry points (default: public routers)
+      --dht-entry-point6=<host:port,...>
+                                       entry points for the IPv6 DHT (default: the public
+                                       routers, resolved through AAAA)
+      --enable-dht6[=true|false]       run an IPv6 DHT next to the IPv4 one: magnet lookups
+                                       and announces use it, and the seeder accepts v6 peers
+                                       on --listen-port (default: false)
+      --disable-ipv6[=true|false]      force IPv4: AAAA answers are skipped and an IPv6 literal
+                                       URL is refused with exit 3 (default: false)
       --listen-port=<N>                inbound port for seeding (default 6881, 0 = any)
       --seed-time=<MIN>                keep seeding this long after completion (default 0)
       --seed-ratio=<RATIO>             stop seeding once uploaded/payload reaches RATIO
@@ -371,6 +385,10 @@ pub fn default_config() -> Config {
         ca_certificate: Option<str>.None,
         max_peers: 20,
         dht_bootstrap: Option<str>.None,
+        // B-32: no IPv6 DHT and no IPv4-only lock unless asked; the v4 DHT is unchanged.
+        dht_entry_point6: Option<str>.None,
+        enable_dht6: false,
+        disable_ipv6: false,
         listen_port: 6881,
         seed_time: 0,
         // B-30: seeding stops at once unless a policy asks otherwise; the ratio is against
@@ -540,6 +558,19 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                     }
                 }
                 .Some(.DhtBootstrap) => cfg.dht_bootstrap = Option.Some(value),
+                .Some(.DhtEntry6) => cfg.dht_entry_point6 = Option.Some(value),
+                .Some(.EnableDht6) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.enable_dht6 = v,
+                        .None => { return .Err(bad_bool("--enable-dht6", value)) }
+                    }
+                }
+                .Some(.DisableIpv6) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.disable_ipv6 = v,
+                        .None => { return .Err(bad_bool("--disable-ipv6", value)) }
+                    }
+                }
                 .Some(.TrackerList) => cfg.tracker_list = Option.Some(value),
                 .Some(.ListenPort) => {
                     match parse_positive(value) {
@@ -1074,6 +1105,12 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
             }
         } else if key == "no-proxy" {
             cfg.no_proxy = config_bool(raw_value, key, line_no, source)?
+        } else if key == "enable-dht6" {
+            cfg.enable_dht6 = config_bool(raw_value, key, line_no, source)?
+        } else if key == "disable-ipv6" {
+            cfg.disable_ipv6 = config_bool(raw_value, key, line_no, source)?
+        } else if key == "dht-entry-point6" {
+            cfg.dht_entry_point6 = Option.Some(config_string(raw_value, key, line_no, source)?)
         } else {
             return .Err("baria2: ${source}: line ${line_no}: unknown key '${key}'")
         }
@@ -1118,6 +1155,9 @@ pub enum Target {
     CaCert,
     MaxPeers,
     DhtBootstrap,
+    DhtEntry6,
+    EnableDht6,
+    DisableIpv6,
     TrackerList,
     ListenPort,
     DhtPort,
@@ -1190,6 +1230,9 @@ fn flag_target(name: str) -> Option<Target> {
         "--ca-certificate" => .Some(.CaCert),
         "--max-peers" => .Some(.MaxPeers),
         "--dht-bootstrap" => .Some(.DhtBootstrap),
+        "--dht-entry-point6" => .Some(.DhtEntry6),
+        "--enable-dht6" => .Some(.EnableDht6),
+        "--disable-ipv6" => .Some(.DisableIpv6),
         "--tracker-list" => .Some(.TrackerList),
         "--listen-port" => .Some(.ListenPort),
         "--dht-listen-port" => .Some(.DhtPort),
@@ -1396,7 +1439,7 @@ fn bad_proxy(flag: str, value: str, why: str) -> str {
 /// integrity switches, B-34 adds --no-proxy, B-36 adds the two follow switches.
 fn bool_flag(name: str) -> bool {
     match name {
-        "--allow-overwrite" | "--auto-file-renaming" | "--remote-time" | "--conditional-get" | "--content-disposition-default-utf8" | "--no-proxy" | "--check-integrity" | "--hash-check-only" | "--enable-rpc" | "--rpc-listen-all" | "--follow-torrent" | "--follow-metalink" => true,
+        "--allow-overwrite" | "--auto-file-renaming" | "--remote-time" | "--conditional-get" | "--content-disposition-default-utf8" | "--no-proxy" | "--check-integrity" | "--hash-check-only" | "--enable-rpc" | "--rpc-listen-all" | "--follow-torrent" | "--follow-metalink" | "--enable-dht6" | "--disable-ipv6" => true,
         _ => false,
     }
 }

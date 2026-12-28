@@ -217,9 +217,10 @@ fn be32(b: [u8], at: u64) -> u64 {
 
 /// One acceptor: open our own SO_REUSEPORT listener, accept, serve one peer at a time.
 /// Several of these run in parallel, which is how concurrency is obtained without handing
-/// a linear socket to another task.
-fn serve_loop(port: u16, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, activity: std.sync.Shared<std.sync.Mutex<baria2.seeder.Activity>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    let opened = listen_shared(port)
+/// a linear socket to another task. `v6` picks the listener family: a v6 peer is served
+/// exactly like a v4 one once accepted.
+fn serve_loop(port: u16, v6: bool, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, activity: std.sync.Shared<std.sync.Mutex<baria2.seeder.Activity>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let opened = listen_shared(port, v6)
     let l = match opened {
         .Ok(v) => v,
         .Err(_) => return (),
@@ -241,8 +242,8 @@ fn serve_loop(port: u16, share: Share, states: std.sync.Shared<std.sync.Mutex<ba
 }
 
 /// A listener other acceptors can also bind (`SO_REUSEPORT`).
-fn listen_shared(port: u16) -> Result<Listener, str> needs { std.sys.Net } {
-    let addr = std.sys.SocketAddr.unspecified(port)
+fn listen_shared(port: u16, v6: bool) -> Result<Listener, str> needs { std.sys.Net } {
+    let addr = if v6 { std.sys.SocketAddr.unspecified_v6(port) } else { std.sys.SocketAddr.unspecified(port) }
     let opened: Result<std.os.Fd, ()> = try {
         .Ok(std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_port: true })?)
     } catch { _ => .Err(()) }
@@ -260,8 +261,10 @@ fn listen_shared(port: u16) -> Result<Listener, str> needs { std.sys.Net } {
     .Ok(Listener { listener, port: chosen })
 }
 
-/// Starts `acceptors` uplink workers and waits until `stop` is set.
-pub fn serve_fanout(port: u16, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, activity: std.sync.Shared<std.sync.Mutex<baria2.seeder.Activity>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool, acceptors: u64, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+/// Starts `acceptors` uplink workers and waits until `stop` is set. `ipv6` adds a second,
+/// parallel set of acceptors on the same port with a v6 listener, so a peer announced over
+/// the IPv6 DHT can actually connect (`--enable-dht6`).
+pub fn serve_fanout(port: u16, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, activity: std.sync.Shared<std.sync.Mutex<baria2.seeder.Activity>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool, acceptors: u64, ipv6: bool, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let k: u64 = 0
@@ -271,13 +274,32 @@ pub fn serve_fanout(port: u16, share: Share, states: std.sync.Shared<std.sync.Mu
                 let sl = slots.share()
                 let ac = activity.share()
                 let sp = stop.share()
-                serve_loop(port, share.clone(), sh, sl, ac, max_uploads, peer_id, sp, quiet, limits)
+                serve_loop(port, false, share.clone(), sh, sl, ac, max_uploads, peer_id, sp, quiet, limits)
                 std.sync.Shared.release_mutex(move sh)
                 std.sync.Shared.release_mutex(move sl)
                 std.sync.Shared.release_mutex(move ac)
                 std.sync.Shared.release_mutex(move sp)
             })
             k += 1
+        }
+        // Port 0 would make the two families pick different ports, so a v6 listener only
+        // joins an explicit one.
+        if ipv6 && port > 0 {
+            let j: u64 = 0
+            while j < acceptors {
+                tasks.push_linear(fork {
+                    let sh = states.share()
+                    let sl = slots.share()
+                    let ac = activity.share()
+                    let sp = stop.share()
+                    serve_loop(port, true, share.clone(), sh, sl, ac, max_uploads, peer_id, sp, quiet, limits)
+                    std.sync.Shared.release_mutex(move sh)
+                    std.sync.Shared.release_mutex(move sl)
+                    std.sync.Shared.release_mutex(move ac)
+                    std.sync.Shared.release_mutex(move sp)
+                })
+                j += 1
+            }
         }
         join_all(tasks)
     }

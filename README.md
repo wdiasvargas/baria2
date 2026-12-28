@@ -175,6 +175,9 @@ curl -s -X POST -H 'Content-Type: application/json' \
 | `--bt-metadata-only=<true\|false>` | false | for a magnet link: fetch the info dictionary and stop, no payload piece requested |
 | `--bt-save-metadata=<true\|false>` | false | write a magnet's metainfo as `<infohash>.torrent` (`--out` renames it) |
 | `--dht-bootstrap=<host:port,...>` | public routers | DHT entry points |
+| `--enable-dht6[=true\|false]` | false | run an IPv6 DHT next to the IPv4 one: magnet lookups and announces use it, and the seeder accepts v6 peers |
+| `--dht-entry-point6=<host:port,...>` | public routers | entry points for the IPv6 DHT (`[::1]:6881` or `::1:6881`) |
+| `--disable-ipv6[=true\|false]` | false | force IPv4: AAAA answers are skipped and an IPv6 literal URL is refused (exit 3) |
 | `--tracker-list=<URL\|FILE>` | `cf.trackerslist.com` | extra trackers merged into every torrent |
 | `--no-default-trackers` | off | keep only the torrent's own trackers |
 | `--no-dht-announce` | off | do not publish a seeded torrent to the DHT |
@@ -572,10 +575,14 @@ missing.
 - The DHT node answers queries but keeps no routing table of its own: it replies with the nodes
   it learned this run, and stores announcements in memory only (30-minute TTL). The saved node
   table is capped at 200 entries.
-- IPv6 is on the HTTP path only: `http://[::1]:8080/file.bin` parses (the brackets stay in the
+- IPv6 is on both paths now: `http://[::1]:8080/file.bin` parses (the brackets stay in the
   `Host:` header), an IPv6 literal is dialled directly, and a DNS name's A and AAAA addresses
   are tried one after the other in resolver order — no Happy Eyeballs (RFC 8305), so an
-  unreachable first family costs one connect timeout. The DHT and BitTorrent still use IPv4.
+  unreachable first family costs one connect timeout. `--enable-dht6` gives the DHT an IPv6
+  socket and its own `dht-nodes6.txt` table (BEP 32 `nodes6`/`values6` records); the seeder
+  then also accepts v6 peers, and `--dht-entry-point6` names its bootstrap routers.
+  `--disable-ipv6` forces IPv4: AAAA answers are skipped everywhere and an IPv6 literal URL
+  is refused with exit 3.
 - Choking is a fixed slot count (`--max-uploads`), not tit-for-tat.
 - No HTTP CONNECT proxy support (only SOCKS5) and no per-proxy credentials.
 - The JSON-RPC surface (`--enable-rpc`) is a subset: `aria2.addUri`, `aria2.tellStatus`,

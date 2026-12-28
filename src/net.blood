@@ -37,12 +37,17 @@ fn bare_host(host: str) -> str {
 /// For a DNS name every address the resolver returned, A and AAAA alike, is tried one after
 /// the other in resolver order. There is no Happy Eyeballs (RFC 8305): no parallel attempts
 /// and no per-family head start, so an unreachable first family costs one connect budget
-/// (`--connect-timeout`) before the next address is tried (B-32).
-pub fn dial(host: str, port: u16, connect_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.sys.DnsError } {
+/// (`--connect-timeout`) before the next address is tried (B-32). `allow_v6` is
+/// `--disable-ipv6` inverted: when false an IPv6 literal is refused and AAAA answers are
+/// skipped, so only IPv4 is ever dialled.
+pub fn dial(host: str, port: u16, connect_ms: u64, allow_v6: bool) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.sys.DnsError } {
     let name = bare_host(host)
     let as_ip = try { std.sys.IpAddr.parse(name)? }
     match as_ip {
         .Ok(ip) => {
+            if !allow_v6 && std.sys.IpAddr.family(ip) == std.sys.IpFamily.V6 {
+                fail std.sys.DnsError.NotFound { host: host.clone() }
+            }
             return std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), connect_budget(connect_ms))?
         }
         .Err(_) => {}
@@ -53,6 +58,10 @@ pub fn dial(host: str, port: u16, connect_ms: u64) -> std.os.Fd needs { std.sys.
     let i: u64 = 0
     let last_err: Option<std.sys.IoError> = Option.None
     while i < addrs.len() {
+        if !allow_v6 && !std.sys.SocketAddr.is_v4(addrs[i]) {
+            i += 1
+            continue
+        }
         let attempt = try { std.sys.Net.connect(addrs[i], connect_budget(connect_ms))? }
         match attempt {
             .Ok(fd) => return fd,
@@ -284,6 +293,9 @@ pub struct TlsPolicy {
     pub read_ms: u64 = READ_TIMEOUT_MS,
     /// Per-connect-attempt budget; 0 = let the OS decide.
     pub connect_ms: u64 = CONNECT_TIMEOUT_MS,
+    /// `--disable-ipv6` inverted: false makes `dial` refuse IPv6 literals and skip AAAA
+    /// resolver answers, so the whole run stays on IPv4.
+    pub ipv6: bool = true,
 }
 
 pub enum OpenError {
@@ -309,7 +321,7 @@ pub fn open(u: baria2.url.Url, policy: TlsPolicy) -> Result<http.Socket, OpenErr
             }
         }
         .None => {
-            let direct: Result<std.os.Fd, OpenError> = try { .Ok(dial(u.host.clone(), u.port, policy.connect_ms)?) } catch {
+            let direct: Result<std.os.Fd, OpenError> = try { .Ok(dial(u.host.clone(), u.port, policy.connect_ms, policy.ipv6)?) } catch {
                 std.sys.IoError { .. } => .Err(OpenError.Transport),
                 _ => .Err(OpenError.Dns),
             }

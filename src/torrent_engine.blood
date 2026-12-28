@@ -21,6 +21,8 @@ pub struct Ctx {
     /// B-31: take the remaining pieces lowest-index-first (`--stream-piece-selector=head`)
     /// instead of by this peer's cursor ring.
     pub inorder: bool,
+    /// `--disable-ipv6` inverted: false refuses an IPv6 literal peer.
+    pub ipv6: bool,
 }
 
 @derive(std.Show)
@@ -274,7 +276,7 @@ pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.piece
     let dl2 = baria2.limit.take(limits.dl_local)
     defer baria2.limit.drop_opt(move dl1)
     defer baria2.limit.drop_opt(move dl2)
-    let connected = baria2.peer.connect(peer.host, peer.port, ctx.meta.info_hash, ctx.peer_id)
+    let connected = baria2.peer.connect(peer.host, peer.port, ctx.meta.info_hash, ctx.peer_id, ctx.ipv6)
     let w = match connected {
         .Ok(w) => w,
         .Err(e) => {
@@ -385,6 +387,12 @@ pub fn load_torrent(source: str, policy: baria2.net.TlsPolicy) -> Result<Vec<u8>
 
 /// End-to-end: load the metainfo, announce, run one worker per peer, report.
 pub fn run(source: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+    // B-32: a .torrent URL is a URL too, so --disable-ipv6 refuses an IPv6 literal here with
+    // the same exit code a normal download would use.
+    if cfg.disable_ipv6 && baria2.download.v6_literal_url(source.clone()) {
+        std.sys.Stdio.eprintln("baria2: --disable-ipv6 refuses an IPv6 literal URL: ${source}")
+        return 3u16
+    }
     let bytes = match load_torrent(source.clone(), policy.clone()) {
         .Ok(b) => b,
         .Err(e) => {
@@ -489,6 +497,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     let activity = std.sync.Shared.new_mutex(baria2.seeder.Activity { uploaded: 0, last_ns: 0 })
     let share = baria2.seeder.Share { meta: meta.clone(), dir: cfg.dir.clone() }
     let warm_path = baria2.dht.nodes_path()
+    let warm6_path = baria2.dht.nodes6_path()
     let uplink = listen_port > 0
     let dht_port = if cfg.dht_listen_port > 0 { cfg.dht_listen_port } else { listen_port }
     let entropy = std.sys.Random.bytes(20) ?? { Vec.filled(20, 0u8) }
@@ -517,7 +526,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
                 let sl = slots.share()
                 let ac = activity.share()
                 let sp = stop.share()
-                baria2.seeder.serve_fanout(listen_port, share.clone(), sh, sl, ac, cfg.max_uploads, peer_id, sp, cfg.quiet, 8, limits)
+                baria2.seeder.serve_fanout(listen_port, share.clone(), sh, sl, ac, cfg.max_uploads, peer_id, sp, cfg.quiet, 8, cfg.enable_dht6 && !cfg.disable_ipv6, limits)
                 std.sync.Shared.release_mutex(move sh)
                 std.sync.Shared.release_mutex(move sl)
                 std.sync.Shared.release_mutex(move ac)
@@ -548,13 +557,26 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
                     }
                 }
             })
+            // B-32: the same announcement on the IPv6 DHT, through its own entry points.
+            if cfg.enable_dht6 && !cfg.disable_ipv6 {
+                tasks.push_linear(fork {
+                    let ack = baria2.dht.contribute6_with(warm6_path.clone(), meta.info_hash, listen_port, cfg.dht_entry_point6.clone(), cfg.quiet)
+                    if !cfg.quiet {
+                        if ack > 0 {
+                            std.sys.Stdio.eprintln("baria2: announced to ${ack} IPv6 DHT node(s)")
+                        } else {
+                            std.sys.Stdio.eprintln("baria2: IPv6 DHT announcement not acknowledged")
+                        }
+                    }
+                })
+            }
         }
 
         let k: u64 = 0
         while k < workers {
             tasks.push_linear(fork {
                 let peer = peers[k].clone()
-                let ctx = Ctx { meta: meta.clone(), dir: cfg.dir.clone(), peer_id, quiet: cfg.quiet, pick: pick.clone(), piece_bytes: piece_bytes.clone(), lead: plan.lead.clone(), inorder: plan.inorder }
+                let ctx = Ctx { meta: meta.clone(), dir: cfg.dir.clone(), peer_id, quiet: cfg.quiet, pick: pick.clone(), piece_bytes: piece_bytes.clone(), lead: plan.lead.clone(), inorder: plan.inorder, ipv6: !cfg.disable_ipv6 }
                 let sh = shared.share()
                 let cnt = baria2.progress.handle(prog)
                 let fin = finish.share()
@@ -771,6 +793,24 @@ pub fn run_magnet(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolic
                 if !cfg.quiet { std.sys.Stdio.eprintln("baria2: DHT: ${e.why}") }
             }
         }
+        // B-32: the IPv6 DHT is a second, disjoint node set; consult it when the v4 walk
+        // found nobody. --disable-ipv6 wins over --enable-dht6.
+        if peers.len() == 0 && cfg.enable_dht6 && !cfg.disable_ipv6 {
+            let started6 = baria2.dht.start6()
+            match started6 {
+                .Ok(d) => {
+                    let found = look_up_dht(d, link.info_hash, cfg.dht_entry_point6.clone())
+                    let i: u64 = 0
+                    while i < found.len() {
+                        peers.push(found[i].clone())
+                        i += 1
+                    }
+                }
+                .Err(e) => {
+                    if !cfg.quiet { std.sys.Stdio.eprintln("baria2: IPv6 DHT: ${e.why}") }
+                }
+            }
+        }
     }
     if peers.len() == 0 {
         std.sys.Stdio.eprintln("baria2: no peers found for this magnet link")
@@ -781,7 +821,7 @@ pub fn run_magnet(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolic
     }
 
     let limit = std.num.min(peers.len(), 12)
-    let fetched = fetch_metadata(peers, limit, link.info_hash, peer_id, link.trackers.clone(), cfg.quiet)
+    let fetched = fetch_metadata(peers, limit, link.info_hash, peer_id, link.trackers.clone(), cfg.quiet, !cfg.disable_ipv6)
     let resolved = match fetched {
         .Ok(found) => found,
         .Err(e) => {
@@ -885,7 +925,7 @@ fn look_up_dht(move d: baria2.dht.Dht, info_hash: [u8; 20], bootstrap: Option<st
 /// Metadata from the first peer that answers: several peers are tried at once, since a
 /// magnet often lists peers that are dead, choked, or do not speak ut_metadata. The raw
 /// info dictionary is returned with the parsed metainfo so it can be re-published verbatim.
-fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 20], peer_id: [u8; 20], move trackers: Vec<str>, quiet: bool) -> Result<(baria2.torrent.Meta, Vec<u8>), baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 20], peer_id: [u8; 20], move trackers: Vec<str>, quiet: bool, ipv6: bool) -> Result<(baria2.torrent.Meta, Vec<u8>), baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let slot = std.sync.Shared.new_mutex<Option<Vec<u8>>>(Option.None)
     let last = std.sync.Shared.new_mutex<str>("no peer served the metadata")
     // Magnet peers are frequently behind NAT, so try them in waves instead of one by one.
@@ -902,7 +942,7 @@ fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 2
                     let peer = peers[tried + j].clone()
                     let sh = slot.share()
                     let err_slot = last.share()
-                    let got = metadata_from(peer.clone(), info_hash, peer_id)
+                    let got = metadata_from(peer.clone(), info_hash, peer_id, ipv6)
                     match got {
                         .Ok(raw) => {
                             std.sync.Shared.with_mutex(sh, { mut st => {
@@ -952,8 +992,8 @@ fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 2
 }
 
 /// One peer: connect, download the info dictionary, hang up.
-fn metadata_from(peer: baria2.tracker.Peer, info_hash: [u8; 20], peer_id: [u8; 20]) -> Result<Vec<u8>, baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
-    let connected = baria2.peer.connect(peer.host, peer.port, info_hash, peer_id)
+fn metadata_from(peer: baria2.tracker.Peer, info_hash: [u8; 20], peer_id: [u8; 20], allow_v6: bool) -> Result<Vec<u8>, baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+    let connected = baria2.peer.connect(peer.host, peer.port, info_hash, peer_id, allow_v6)
     let w = match connected {
         .Ok(w) => w,
         .Err(e) => return .Err(baria2.metadata.bad_public("connect failed: ${e.why}")),
@@ -998,6 +1038,22 @@ fn discover_peers(meta: baria2.torrent.Meta, peer_id: [u8; 20], cfg: baria2.cli.
             }
             .Err(e) => {
                 if !cfg.quiet { std.sys.Stdio.eprintln("baria2: DHT: ${e.why}") }
+            }
+        }
+        if peers.len() == 0 && cfg.enable_dht6 && !cfg.disable_ipv6 {
+            let started6 = baria2.dht.start6()
+            match started6 {
+                .Ok(d) => {
+                    let found = look_up_dht(d, meta.info_hash, cfg.dht_entry_point6.clone())
+                    let i: u64 = 0
+                    while i < found.len() {
+                        peers.push(found[i].clone())
+                        i += 1
+                    }
+                }
+                .Err(e) => {
+                    if !cfg.quiet { std.sys.Stdio.eprintln("baria2: IPv6 DHT: ${e.why}") }
+                }
             }
         }
     }
