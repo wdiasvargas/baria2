@@ -3,6 +3,20 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [Unreleased]
+
+### Changed
+- `install.sh` is now a one-command, idempotent bootstrap. Run from anywhere (`sh` on the downloaded
+  script) it fetches the source into `~/.cache/baria2/src` and re-executes itself there; it
+  installs the missing build prerequisites (Clang >= 16, `lld`, `make`, `binutils`, `git`, `curl`)
+  through the system package manager — apt/dnf/yum/pacman/zypper/brew, via `sudo` when not root —
+  instead of stopping with instructions (`--no-deps` keeps the old behaviour of only printing the
+  commands); running as root installs into `/usr/local/bin`; the installed binary is verified
+  (`--version`) and `~/.local/bin` is added to `~/.profile` plus `~/.zshrc`/`~/.bashrc` when it is
+  not on `PATH` (`--no-path` disables). Verified end to end on a fresh `HOME` on macOS arm64
+  (clang 21) and on a Debian 13 x86_64 host with no compiler (apt installed clang 19); new CI job
+  `installer-clean` runs the script inside a pristine `debian:12` container.
+
 ## [0.18.0] - 2026-12-28
 
 ### Added

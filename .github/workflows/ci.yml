@@ -80,3 +80,34 @@ jobs:
           test -x "$RUNNER_TEMP/pfx/bin/baria2"
           "$RUNNER_TEMP/pfx/bin/baria2" --version
 
+  # The documented one-command path, on a machine that has nothing: a pristine debian:12
+  # container with no compilers, no git, no checkout. The installer must fetch the source,
+  # apt-install Clang 16 and the build tools, fetch the toolchain, build, and leave a binary
+  # that runs. This is the regression guard for "it only works where the CI runner is warm".
+  installer-clean:
+    name: installer (debian:12, nothing installed)
+    runs-on: ubuntu-latest
+    container: debian:12
+    steps:
+      - name: Fetch a downloader (the one thing a fresh Debian lacks)
+        run: apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
+
+      - name: Run the installer as a user would
+        shell: bash
+        env:
+          # the bootstrap fetches the source from GitHub; pin it to the commit under test
+          BARIA2_REF: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          curl -fsSLo /tmp/baria2-install.sh \
+            "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/install.sh"
+          test -s /tmp/baria2-install.sh
+          sh /tmp/baria2-install.sh --prefix /tmp/pfx
+
+      - name: The installed binary runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x /tmp/pfx/bin/baria2
+          /tmp/pfx/bin/baria2 --version
+

@@ -214,15 +214,16 @@ footer { padding: var(--band) 0 calc(var(--band) / 2); border-top: 1px solid var
     </div>
 
     <div class="panel">
-      <pre id="cmd-src">git clone https://github.com/wdiasvargas/baria2 &amp;&amp; cd baria2 &amp;&amp; ./install.sh</pre>
+      <pre id="cmd-src">curl -fsSLo /tmp/baria2-install.sh https://raw.githubusercontent.com/wdiasvargas/baria2/main/install.sh &amp;&amp; sh /tmp/baria2-install.sh</pre>
       <pre id="cmd-use" hidden>baria2 -x 8 -s 8 -d /tmp/dl --checksum=sha-256=&lt;hex&gt; https://mirror/file.iso</pre>
       <pre id="cmd-up" hidden>baria2 --upload=https://ingest/api --file=big.tar.zst --chunk-size=8M</pre>
       <button class="copy" data-copy>copy</button>
     </div>
 
-    <p class="req">needs <code>clang ≥ 16</code>, <code>git</code>, <code>make</code> and curl or wget ·
-    the blood toolchain (pinned to 0.0.25) lands in <code>~/.blood</code>, the binary in
-    <code>~/.local/bin</code> · linux x86-64-v3, linux arm64, macos arm64 ·
+    <p class="req">nothing to install first: the script installs <code>clang ≥ 16</code>, <code>git</code>,
+    <code>make</code> and curl with your package manager, the blood toolchain (pinned to 0.0.25) lands in
+    <code>~/.blood</code>, the binary in <code>~/.local/bin</code> and is added to your PATH ·
+    linux x86-64-v3, linux arm64, macos arm64 ·
     <a href="https://github.com/wdiasvargas/baria2#install">requirements, manual path, uninstall</a></p>
 
     <div class="actions">
