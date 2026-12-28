@@ -121,8 +121,9 @@ fn do_fetch(move u: baria2.url.Url, method: str, full: Vec<(str, str)>, policy: 
             }
         }
         if attempt < 3 {
-            let delay = 25 + attempt * 50
-            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(delay.to_i64()))?) } catch { _ => .Ok(()) }
+            // Jittered exponential backoff (B-05): sixteen workers that fail on the same hiccup
+            // must not come back in lockstep.
+            baria2.backoff.sleep(attempt + 1)
         }
         attempt += 1
     }
@@ -309,8 +310,9 @@ pub fn download_segment(
             return SegOut { outcome: .Err(failure(7, "segment ${s.index} gave up after 4 attempts (${left} bytes missing)")), reuse: Option.None }
         }
         if attempt > 0 {
-            let backoff = 100 * attempt
-            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(backoff.to_i64()))?) } catch { _ => .Ok(()) }
+            // Same jittered ladder as do_fetch (B-05): the 16 workers pulling the segment queue
+            // spread their retries over the window instead of retrying in lockstep.
+            baria2.backoff.sleep(attempt)
         }
         attempt += 1
         let step = transfer_range(fd, u, pos, s.end, s.index, base_done + transferred, counters, segments, policy.clone(), dl1, dl2, headers.clone(), ua.clone(), creds.clone(), move conn)

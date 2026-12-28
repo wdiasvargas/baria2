@@ -1,0 +1,59 @@
+namespace baria2.backoff
+
+// Retry delays for the download paths (B-05). A server hiccup that fails several workers at
+// once used to send all of them back at the same instant, because every worker slept the same
+// `25 + attempt * 50` ms. Here the window doubles per attempt from `BASE_MS` and stops growing
+// at `CAP_MS`, and the delay drawn from that window uses *equal jitter*: half the window is
+// fixed and the other half is random. The wait therefore stays inside
+// `[window / 2, window]` while `-x 16` connections spread out over the window instead of
+// retrying in lockstep. The wait is a ceiling on aggressiveness, never on the attempt count:
+// callers keep their own retry budget and exit codes.
+
+pub const BASE_MS: u64 = 100
+pub const FACTOR: u64 = 2
+pub const CAP_MS: u64 = 2000
+
+/// Length of the backoff window before retry number `attempt`, where 1 is the first retry:
+/// 100, 200, 400, ... capped at 2000 ms. 0 means "no wait", which is the first try itself.
+pub fn window_ms(attempt: u64) -> u64 {
+    if attempt == 0 { return 0 }
+    let window = BASE_MS
+    let n: u64 = 1
+    while n < attempt {
+        // Stop before the multiply can overflow on a huge attempt: the cap is the answer anyway.
+        if window >= CAP_MS { break }
+        window = window * FACTOR
+        n += 1
+    }
+    std.num.min(window, CAP_MS)
+}
+
+/// Equal jitter: `draw` is a uniform random `u64` supplied by the caller, so this stays pure and
+/// a test can drive both ends of the window. The result is in `[window / 2, window]`.
+pub fn delay_ms(attempt: u64, draw: u64) -> u64 {
+    let window = window_ms(attempt)
+    if window == 0 { return 0 }
+    let floor = window / 2
+    let spread = window - floor + 1
+    floor + draw % spread
+}
+
+/// Sleeps for the delay of retry number `attempt`, jitter drawn from the OS random source.
+pub fn sleep(attempt: u64) needs { std.sys.Random, std.tasks.Tasks } {
+    let ms = delay_ms(attempt, random_u64())
+    let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(ms.to_i64()))?) } catch { _ => .Ok(()) }
+}
+
+/// Uniform source for the jitter. A failing generator falls back to 0, which still yields the
+/// floor of the window rather than no wait at all.
+fn random_u64() -> u64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(8) ?? { Vec.filled(8, 0u8) }
+    if bytes.len() < 8 { return 0 }
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        out = out * 256 + bytes[i].to_u64()
+        i += 1
+    }
+    out
+}

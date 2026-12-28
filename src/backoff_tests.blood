@@ -1,0 +1,62 @@
+namespace baria2.backoff
+
+/// The window doubles from BASE_MS and stops at CAP_MS; no attempt count can push it past that.
+test "window doubles from the base and caps" {
+    assert window_ms(0) == 0
+    assert window_ms(1) == BASE_MS
+    assert window_ms(2) == 200
+    assert window_ms(3) == 400
+    assert window_ms(4) == 800
+    assert window_ms(5) == 1600
+    assert window_ms(6) == CAP_MS
+    assert window_ms(7) == CAP_MS
+    assert window_ms(64) == CAP_MS
+}
+
+/// Equal jitter keeps every delay inside [window / 2, window], for every rung including the cap.
+test "delay stays inside half the window and the window" {
+    let attempt: u64 = 1
+    while attempt <= 12 {
+        let window = window_ms(attempt)
+        let floor = window / 2
+        let i: u64 = 0
+        while i < 64 {
+            let draw = i * 2654435761 + 12345
+            let ms = delay_ms(attempt, draw)
+            assert ms >= floor
+            assert ms <= window
+            i += 1
+        }
+        attempt += 1
+    }
+}
+
+/// Jitter is the point of B-05: one window must map to many different waits, or sixteen workers
+/// still retry together. 64 draws must land on many distinct delays and span a good part of the
+/// window, and two different draws must not collapse to the same delay.
+test "jitter spreads the draws over the window" {
+    let attempt = 3
+    let window = window_ms(attempt)
+    let floor = window / 2
+    let seen = Set.new<u64>()
+    let first = delay_ms(attempt, 0)
+    let lo = first
+    let hi = first
+    let i: u64 = 0
+    while i < 64 {
+        let draw = i * 2654435761 + 12345
+        let ms = delay_ms(attempt, draw)
+        if ms < lo { lo = ms }
+        if ms > hi { hi = ms }
+        seen.insert(ms)
+        i += 1
+    }
+    assert seen.len() >= 32
+    assert seen.contains(floor)
+    assert hi - lo >= (window - floor) / 2
+    assert first != delay_ms(attempt, window - floor)
+    // No draw escapes the window, including one that would overflow a naive multiply.
+    let huge = std.u64.MAX
+    assert delay_ms(attempt, huge) >= floor
+    assert delay_ms(attempt, huge) <= window
+}
