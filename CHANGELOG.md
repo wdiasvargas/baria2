@@ -177,6 +177,14 @@ phase lands with tests that prove the behaviour end to end.
   parallel v6 acceptor on `--listen-port`, and `--disable-ipv6` forces IPv4 (refuses v6 literal
   URLs — including `.torrent` — with exit 3, skips AAAA and overrides `--enable-dht6`). 24 suite
   checks + 4 unit tests (654 total).
+- B-26: file allocation and digest cache — `--file-allocation=none|prealloc|trunc` (default
+  prealloc zero-fills the announced length in 1 MiB steps; trunc uses `std.sys.Fs.truncate`
+  (ftruncate) for a sparse file; `falloc` exits 2 with "fallocate is not available in this
+  toolchain"). `--disk-cache=<SIZE>` is a byte-bounded FIFO digest cache keyed by algorithm, path,
+  size+mtime and range, wired into resume verification, checkpoint digests and torrent scans; 0
+  disables it; hit/miss/entries/bytes counters via `baria2.cache.stats`, five unit tests. The suite
+  proves allocation shapes on a 32 MiB fixture (trunc 4.1 MiB vs prealloc 32 MiB) and a 100 MiB
+  sparse part at 0 blocks/16 KiB, plus byte-exact normal/resume under each mode (665 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

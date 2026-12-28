@@ -248,10 +248,18 @@ path that cannot be created/opened exits 9 before any transfer; an empty `--log`
 interval exits 2; both are `~/.baria2.toml` keys. The human progress display is unchanged when the
 flags are off. New `src/runlog.blood`, 23 suite checks and 5 unit tests.
 
-### B-26 — File allocation and cache policy (P2, S)
-`--file-allocation=none|prealloc|falloc` and `--disk-cache`. Preallocating 40 GiB on APFS costs
-visible time, and `falloc` is the cheap way to get the same guarantee; a disk cache is what keeps a
-piece hash from being read twice.
+### B-26 — File allocation and cache policy (P2, S) — DONE
+
+`--file-allocation=none|prealloc|trunc` (and the config key): `none` creates the file and lets
+writes extend it; `prealloc` (default, aria2's) zero-fills the announced length in bounded 1 MiB
+`write_at` steps; `trunc` uses `std.sys.Fs.truncate` (ftruncate) to make a sparse file. `falloc`
+exits 2 with "fallocate is not available in this toolchain"; other values exit 2. On APFS a
+ftruncate-sparse file below ~20 MiB materialises full blocks after the first write, so the suite
+proves the difference on a 32 MiB fixture (trunc 4.1 MiB of blocks vs prealloc 32 MiB) and a
+100 MiB part stays at 0 blocks/16 KiB; normal and resumed downloads are byte-exact under each mode.
+`--disk-cache=<SIZE>` is a byte-bounded FIFO digest cache keyed by algorithm, path, size+mtime and
+range, wired into resume verification, checkpoint digests and torrent scans; 0 disables it and
+`baria2.cache.stats` exposes hit/miss/entries/bytes, with five unit tests for bounds/eviction/hits.
 
 ### B-27 — Verify-only mode (P1, S) — DONE
 
