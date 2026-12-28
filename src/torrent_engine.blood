@@ -688,11 +688,12 @@ pub fn run_magnet(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolic
     run_meta(resolved, cfg, policy)
 }
 
-/// Bootstraps and runs `get_peers`; the DHT socket is closed before returning.
+/// Bootstraps and runs the iterative `get_peers`; the DHT socket is closed before returning.
 fn look_up_dht(move d: baria2.dht.Dht, info_hash: [u8; 20], bootstrap: Option<str>) -> Vec<baria2.tracker.Peer> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
     let mut_d = d
     baria2.dht.bootstrap(mut mut_d, 2000, bootstrap)
-    let peers = baria2.dht.get_peers(mut mut_d, info_hash, 24, 1200)
+    // 64 queries is the ceiling; the lookup stops as soon as it converges on the k closest.
+    let peers = baria2.dht.get_peers(mut mut_d, info_hash, 64, 1200)
     baria2.dht.close(move mut_d)
     peers
 }

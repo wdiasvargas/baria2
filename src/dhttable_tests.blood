@@ -1,0 +1,196 @@
+namespace baria2.dhttable
+
+/// Bucket index names the first differing bit; equal ids have no distance and no bucket.
+test "bucket index is the first differing bit" {
+    let zero = [0u8; 20]
+    assert bucket_of(zero, zero).is_none()
+    // 0x80 differs at bit 0, 0x01 at bit 7, the second byte at 8.
+    let top = [0u8; 20]
+    top[0] = 128
+    assert bucket_of(top, zero).unwrap_or(999) == 0
+    let low = [0u8; 20]
+    low[0] = 1
+    assert bucket_of(low, zero).unwrap_or(999) == 7
+    let second = [0u8; 20]
+    second[1] = 255
+    assert bucket_of(second, zero).unwrap_or(999) == 8
+    // The last bit of the last byte is bucket 159.
+    let last = [0u8; 20]
+    last[19] = 1
+    assert bucket_of(last, zero).unwrap_or(999) == 159
+    // Order does not matter, distance is symmetric.
+    assert bucket_of(second, low).unwrap_or(999) == bucket_of(low, second).unwrap_or(998)
+}
+
+/// The distance key is the XOR, and lexicographic order on it is distance order.
+test "distance is XOR and orders closest first" {
+    let target = [7u8; 20]
+    let near = [6u8; 20]
+    let far = [9u8; 20]
+    assert distance(near, target)[0] == 1
+    assert distance(far, target)[0] == 14
+    assert closer(near, far, target)
+    assert !closer(far, near, target)
+    assert !closer(near, near, target)
+    assert less(distance(near, target), distance(far, target))
+    // Equal ids are the same node, whatever the bytes say.
+    assert same(near, near)
+    assert !same(near, far)
+}
+
+/// How many entries sit in one bucket, read through the public surface.
+fn fill(t: Table, at: u64) -> u64 {
+    let nodes = all(t)
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < nodes.len() {
+        match nodes.get_cloned(i) {
+            .Some(e) => {
+                if bucket_of(e.id, t.id).unwrap_or(999) == at { n += 1 }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    n
+}
+
+fn has(t: Table, id: [u8; 20]) -> bool {
+    let nodes = all(t)
+    let i: u64 = 0
+    while i < nodes.len() {
+        match nodes.get_cloned(i) {
+            .Some(e) => {
+                if same(e.id, id) { return true }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    false
+}
+
+fn node(byte0: u8, port: u16) -> Entry {
+    let id = [0u8; 20]
+    id[0] = byte0
+    Entry { id, host: "127.0.0.1", port, seen: 0, fails: 0 }
+}
+
+/// A bucket holds K nodes; a full bucket refuses newcomers until a slot is really free.
+test "a bucket stops at K and evicts only dead nodes" {
+    let t = new_table([0u8; 20])
+    // 128..159 all share bucket 0 with an all-zero id.
+    let i: u64 = 0
+    while i < 8 {
+        assert insert(mut t, node((128 + i).to_u8(), (1000 + i).to_u16()))
+        i += 1
+    }
+    assert len(t) == 8
+    assert fill(t, 0) == 8
+    // The ninth is dropped: nobody in the bucket has missed a query yet.
+    assert !insert(mut t, node(136u8, 1010))
+    assert len(t) == 8
+    assert !has(t, node(136u8, 1010).id)
+    // A node that misses three queries in a row loses its slot...
+    assert !mark_fail(mut t, node(128u8, 1000).id)
+    assert !mark_fail(mut t, node(128u8, 1000).id)
+    assert has(t, node(128u8, 1000).id)
+    assert mark_fail(mut t, node(128u8, 1000).id)
+    assert !has(t, node(128u8, 1000).id)
+    assert len(t) == 7
+    // ...and the node we refused earlier takes it.
+    assert insert(mut t, node(136u8, 1010))
+    assert len(t) == 8
+    assert has(t, node(136u8, 1010).id)
+}
+
+/// Inserting a known id refreshes it instead of adding a second copy, and touch() resets fails.
+test "insert refreshes a known node instead of duplicating it" {
+    let t = new_table([0u8; 20])
+    let fresh = node(200u8, 7000)
+    let fresh_id = fresh.id
+    assert insert(mut t, fresh.clone())
+    assert len(t) == 1
+    let again = Entry { id: fresh_id, host: "127.0.0.1", port: 7000, seen: 42, fails: 0 }
+    assert !insert(mut t, again)
+    assert len(t) == 1
+    // A different address under a known id is still the same node.
+    let moved = Entry { id: fresh_id, host: "127.0.0.1", port: 7001, seen: 43, fails: 0 }
+    assert !insert(mut t, moved)
+    assert len(t) == 1
+    // Our own id is never stored.
+    assert !insert(mut t, node(0u8, 6881))
+    assert len(t) == 1
+    assert !mark_fail(mut t, fresh_id)
+    assert !mark_fail(mut t, fresh_id)
+    // A known id is always a refresh, never a new slot, and the refresh clears the misses.
+    assert !insert(mut t, fresh.clone())
+    assert touch(mut t, fresh_id, 99)
+    assert len(t) == 1
+}
+
+/// closest() is closest-N selection over every bucket, closest first, never more than asked.
+test "closest returns the nearest nodes in distance order" {
+    let t = new_table([0u8; 20])
+    // 1..=9 are buckets 7..3-ish, 128.. are bucket 0: the answer has to span buckets.
+    let i: u64 = 0
+    while i < 9 {
+        assert insert(mut t, node((1 + i).to_u8(), (2000 + i).to_u16()))
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 4 {
+        assert insert(mut t, node((200 + j).to_u8(), (2100 + j).to_u16()))
+        j += 1
+    }
+    assert len(t) == 13
+    let target = [0u8; 20]
+    let nearest = closest(t, target, 3)
+    assert nearest.len() == 3
+    assert nearest[0].id[0] == 1
+    assert nearest[1].id[0] == 2
+    assert nearest[2].id[0] == 3
+    // Every returned node is closer than the first one left out.
+    let more = closest(t, target, 4)
+    assert more.len() == 4
+    assert more[3].id[0] == 4
+    // Whole-table order is monotonic in distance.
+    let all_sorted = closest(t, target, 13)
+    assert all_sorted.len() == 13
+    let k: u64 = 1
+    while k < all_sorted.len() {
+        assert closer(all_sorted[k - 1].id, all_sorted[k].id, target)
+        k += 1
+    }
+    // want == 0 asks for nothing, and a huge want is capped by the table, not by a buffer.
+    assert closest(t, target, 0).len() == 0
+    assert closest(t, target, 1000).len() == 13
+    // A target that sits next to the high ids reorders the answer.
+    let high = [200u8; 20]
+    let near_high = closest(t, high, 2)
+    assert near_high.len() == 2
+    assert near_high[0].id[0] == 200
+    assert near_high[1].id[0] == 201
+}
+
+/// Refresh moves a node to the back of its bucket, so eviction pressure prefers stale entries.
+test "touch keeps the bucket ordered by recency" {
+    let t = new_table([0u8; 20])
+    let a = node(128u8, 3000)
+    let b = node(129u8, 3001)
+    let a_id = a.id
+    let b_id = b.id
+    assert insert(mut t, a.clone())
+    assert insert(mut t, b.clone())
+    let before = all(t)
+    assert before[0].port == 3000
+    assert touch(mut t, a_id, 500)
+    let after = all(t)
+    assert after[0].port == 3001
+    assert after[1].port == 3000
+    // Touch on an unknown id reports that nothing was refreshed.
+    assert !touch(mut t, node(130u8, 3002).id, 600)
+    assert remove(mut t, b_id)
+    assert len(t) == 1
+    assert !remove(mut t, b_id)
+}

@@ -12,6 +12,7 @@ SRV=""
 TLSSRV=""
 SEED_PID=""
 SEEDJOB=""
+CHAINJOB=""
 
 say() { printf '%s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); say "  ok   $*"; }
@@ -26,6 +27,7 @@ cleanup() {
   [ -n "$TLSSRV" ] && kill "$TLSSRV" 2>/dev/null
   [ -n "$SEED_PID" ] && kill "$SEED_PID" 2>/dev/null
   [ -n "${SEEDJOB:-}" ] && kill "$SEEDJOB" 2>/dev/null
+  [ -n "${CHAINJOB:-}" ] && kill "$CHAINJOB" 2>/dev/null
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -1123,6 +1125,40 @@ if grep -q "the announced peer comes back in values" "$WORK/dht_client.log"; the
 fi
 kill "$DHTJOB" 2>/dev/null; wait "$DHTJOB" 2>/dev/null
 stop_seed
+
+say "== iterative DHT lookup (B-14) =="
+# A chain of 40 nodes where each link knows only the next one and every link is closer to the
+# info hash than the last. Only the last link holds the peer, so a lookup that stops after a
+# fixed number of queries (the old walk stopped at 24) never reaches it.
+start_seed "$TOR/chain.bin" "$TOR/chain.torrent" --size 262144 --piece 32768 --tracker-port 49500 --peer-port 49501
+CH_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)
+CH_SRC=$(shasum -a 256 "$TOR/chain.bin" | cut -d' ' -f1)
+rm -f "$HOME/.cache/baria2/dht-nodes.txt"
+python3 tests/dht_chain.py --base-port 49510 --depth 40 --info-hash "$CH_HASH" \
+  --peer-port 49501 --log "$WORK/chain.log" --ready "$WORK/chain.ready" >"$WORK/chain.out" 2>&1 &
+CHAINJOB=$!
+for _ in $(seq 1 50); do [ -f "$WORK/chain.ready" ] && break; sleep 0.1; done
+
+$BIN -q -d "$TOR/chainout" --listen-port 49561 --seed-time 0 \
+  --no-default-trackers --dht-bootstrap 127.0.0.1:49510 \
+  "magnet:?xt=urn:btih:${CH_HASH}&dn=chain.bin"
+expect_code "magnet through a 40-hop DHT chain" 0 $?
+if [ "$(shasum -a 256 "$TOR/chainout/chain.bin" 2>/dev/null | cut -d' ' -f1)" = "$CH_SRC" ]; then
+  ok "B-14: the iterative lookup reached the peer 40 hops away"
+else
+  bad "B-14: chain download differs"
+fi
+# The peer is only reachable through the last link, so a query to it proves the lookup kept
+# descending while each round found something closer instead of stopping at a query budget.
+if grep -q '^node 39 ' "$WORK/chain.log" 2>/dev/null; then
+  ok "B-14: the deepest link answered, past the 24-query bound it replaces"
+else
+  bad "B-14: the lookup never reached the end of the chain"
+fi
+kill "$CHAINJOB" 2>/dev/null; wait "$CHAINJOB" 2>/dev/null
+CHAINJOB=""
+stop_seed
+rm -f "$HOME/.cache/baria2/dht-nodes.txt"
 
 say "== community tracker list =="
 # A magnet with no tr= can only be resolved through the merged list, so a hit here
