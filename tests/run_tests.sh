@@ -16,6 +16,7 @@ CHAINJOB=""
 RPC_PID=""
 RPC_SRV=""
 B35_OFF_PID=""
+V6_SRV=""
 
 say() { printf '%s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); say "  ok   $*"; }
@@ -37,6 +38,7 @@ cleanup() {
   [ -n "${RPC_PID:-}" ] && kill "$RPC_PID" 2>/dev/null
   [ -n "${RPC_SRV:-}" ] && kill "$RPC_SRV" 2>/dev/null
   [ -n "${B35_OFF_PID:-}" ] && kill "$B35_OFF_PID" 2>/dev/null
+  [ -n "${V6_SRV:-}" ] && kill "$V6_SRV" 2>/dev/null
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -52,6 +54,7 @@ BASE="http://127.0.0.1:$PORT"
 curl -sS "$BASE/file.bin" -o "$WORK/ref.bin" || { say "reference download failed"; exit 1; }
 REF=$(shasum -a 256 "$WORK/ref.bin" | cut -d' ' -f1)
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
+free_port6() { python3 -c 'import socket; s=socket.socket(socket.AF_INET6); s.bind(("::1",0)); print(s.getsockname()[1]); s.close()'; }
 
 cmp_hash() { # name file
   if [ -f "$2" ] && [ "$(shasum -a 256 "$2" | cut -d' ' -f1)" = "$REF" ]; then
@@ -2898,6 +2901,59 @@ if [ -f "$OFF_DIR/file.bin" ] && [ "$(shasum -a 256 "$OFF_DIR/file.bin" | cut -d
 else
   bad "B-35: the plain download with RPC flags lost its bytes"
 fi
+
+say "== IPv6 (B-32) =="
+# A second server bound to ::1 only, so a v4/v6 mix-up cannot pass by accident.
+V6_PORT=$(free_port6)
+V6_WORK="$WORK/v6"
+python3 tests/server.py --port "$V6_PORT" --host ::1 --size "$BODY_SIZE" >"$WORK/v6-server.log" 2>&1 &
+V6_SRV=$!
+for _ in $(seq 1 60); do
+  curl -sS -o /dev/null "http://[::1]:$V6_PORT/missing" 2>/dev/null && break
+  sleep 0.1
+done
+V6BASE="http://[::1]:$V6_PORT"
+
+"$BIN" -q -x 1 -s 1 -d "$V6_WORK/a" -o f.bin "$V6BASE/file.bin"
+expect_code "B-32: IPv6 literal, single connection" 0 $?
+cmp_hash "B-32: IPv6 single-connection bytes match curl" "$V6_WORK/a/f.bin"
+
+"$BIN" -q -x 4 -s 4 -d "$V6_WORK/b" -o f.bin "$V6BASE/file.bin"
+expect_code "B-32: IPv6 literal, 4 segments" 0 $?
+cmp_hash "B-32: IPv6 segmented bytes match curl" "$V6_WORK/b/f.bin"
+
+# The server answers with an absolute `Location: http://[::1]:PORT/file.bin`.
+"$BIN" -q -x 2 -s 2 -d "$V6_WORK/c" -o f.bin "$V6BASE/redirect6"
+expect_code "B-32: redirect to an absolute IPv6 URL" 0 $?
+cmp_hash "B-32: IPv6 redirect bytes match curl" "$V6_WORK/c/f.bin"
+
+# The brackets survive into the request's Host header.
+"$BIN" -q -x 1 -s 1 -d "$V6_WORK/d" -o echo.txt "$V6BASE/echo"
+expect_code "B-32: IPv6 echo request" 0 $?
+if [ -f "$V6_WORK/d/echo.txt" ] && grep -qx "Host: \[::1\]:$V6_PORT" "$V6_WORK/d/echo.txt"; then
+  ok "B-32: the Host header keeps the IPv6 brackets"
+else
+  bad "B-32: the IPv6 Host header lost its brackets ($(grep -i '^host:' "$V6_WORK/d/echo.txt" 2>/dev/null | tr -d '\r'))"
+fi
+
+# A broken bracket or a non-address inside the brackets is a bad URL (exit 3), not a
+# network failure later on.
+"$BIN" -q "http://[::1:$V6_PORT/file.bin" >/dev/null 2>&1
+expect_code "B-32: an unclosed IPv6 bracket is exit 3" 3 $?
+"$BIN" -q "http://[not-an-address]:$V6_PORT/file.bin" >/dev/null 2>&1
+expect_code "B-32: a non-address inside brackets is exit 3" 3 $?
+
+# A name with both record families still connects: `localhost` resolves to ::1 and
+# 127.0.0.1 here, and only the IPv4 server is listening on this port. The v6 attempt is
+# refused and the A address answers; no Happy Eyeballs, just sequential tries.
+"$BIN" -q -x 1 -s 1 -d "$V6_WORK/e" -o f.bin "http://localhost:$PORT/file.bin"
+expect_code "B-32: a name with A and AAAA falls back to the family that answers" 0 $?
+cmp_hash "B-32: localhost fallback bytes match curl" "$V6_WORK/e/f.bin"
+
+# The same name against the IPv6-only server: the AAAA address is tried and answers.
+"$BIN" -q -x 1 -s 1 -d "$V6_WORK/f" -o f.bin "http://localhost:$V6_PORT/file.bin"
+expect_code "B-32: a name resolves to AAAA and dials IPv6" 0 $?
+cmp_hash "B-32: localhost IPv6 bytes match curl" "$V6_WORK/f/f.bin"
 
 say ""
 say "passed: $PASS   failed: $FAIL"

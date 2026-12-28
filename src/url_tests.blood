@@ -1,0 +1,84 @@
+namespace baria2.url
+
+/// A parsed URL the suite expects to be valid; a rejection fails the test instead of
+/// silently yielding a placeholder.
+fn parse_ok(text: str) -> Url {
+    let attempt: Result<Url, ()> = try { .Ok(parse(text)?) } catch { _ => .Err(()) }
+    match attempt {
+        .Ok(u) => u,
+        .Err(_) => {
+            assert false
+            Url {
+                scheme: "http".clone(),
+                secure: false,
+                host: "0.0.0.0".clone(),
+                port: 0,
+                explicit_port: false,
+                path: "/".clone(),
+                query: Option.None,
+                text: "".clone(),
+            }
+        }
+    }
+}
+
+/// True when `parse` refuses the URL (the CLI turns that into exit 3).
+fn rejected(text: str) -> bool {
+    let attempt: Result<Url, ()> = try { .Ok(parse(text)?) } catch { _ => .Err(()) }
+    attempt.is_err()
+}
+
+/// B-32: an IPv6 authority is bracketed, and the struct keeps the address bare while the
+/// `Host:` header keeps the brackets.
+test "a bracketed IPv6 authority parses to a bare host" {
+    let u = parse_ok("http://[::1]:8080/file.bin")
+    assert u.host == "::1"
+    assert u.port == 8080
+    assert u.explicit_port
+    assert u.path == "/file.bin"
+    assert host_header(u) == "[::1]:8080"
+}
+
+/// The scheme default port is dropped from the header, brackets stay.
+test "an IPv6 URL without a port keeps the brackets and drops the default port" {
+    let u = parse_ok("https://[2001:db8::1]/index.html")
+    assert u.secure
+    assert u.host == "2001:db8::1"
+    assert u.port == 443
+    assert !u.explicit_port
+    assert host_header(u) == "[2001:db8::1]"
+    assert request_target(u) == "/index.html"
+    assert filename(u) == "index.html"
+}
+
+/// A relative Location resolved against an IPv6 base stays on the bracketed host.
+test "a relative redirect keeps the IPv6 host bracketed" {
+    let base = parse_ok("http://[::1]:8080/dir/file.bin")
+    let next = resolve(base, "/other.bin")?
+    assert next.host == "::1"
+    assert next.port == 8080
+    assert next.path == "/other.bin"
+    assert next.text == "http://[::1]:8080/other.bin"
+}
+
+/// IPv4 and DNS authorities keep the old split at the first colon.
+test "IPv4 and DNS authorities are unchanged" {
+    let v4 = parse_ok("http://127.0.0.1:8080/x")
+    assert v4.host == "127.0.0.1"
+    assert v4.port == 8080
+    assert host_header(v4) == "127.0.0.1:8080"
+    let name = parse_ok("http://example.com/x")
+    assert name.host == "example.com"
+    assert name.port == 80
+    assert host_header(name) == "example.com"
+}
+
+/// B-32: a truncated bracket, junk inside it, or a stray bracket is a bad URL (exit 3).
+test "a malformed bracketed authority is rejected" {
+    assert rejected("http://[::1:8080/x")
+    assert rejected("http://[]/x")
+    assert rejected("http://[not-an-address]:8080/x")
+    assert rejected("http://[::1]8080/x")
+    assert rejected("http://host[::1]/x")
+    assert rejected("http://[::1]]/x")
+}

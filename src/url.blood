@@ -6,6 +6,8 @@ pub struct Url {
     pub scheme: str,
     /// true for https: the transport performs a TLS handshake after connect.
     pub secure: bool,
+    /// Bare host: a DNS name, a dotted-quad IPv4, or an RFC 4291 IPv6 literal without the
+    /// `[` `]` a URL authority wraps it in (B-32), so it goes straight to dial and SNI.
     pub host: str,
     pub port: u16,
     pub explicit_port: bool,
@@ -35,14 +37,37 @@ pub fn parse(raw: str) -> Url fails { std.Malformed } {
     if authority.is_empty() { fail std.Malformed { at: 0 } }
     if authority.contains("@") { fail std.Malformed { at: 0 } }
 
-    let colon = authority.find(":") ?? NOFIND
-    let host = if colon == NOFIND { authority.clone() } else { authority[0..colon].clone() }
-    if host.is_empty() { fail std.Malformed { at: 0 } }
+    // B-32: an IPv6 authority is `[literal]` or `[literal]:port`; the colons inside the
+    // brackets belong to the address, so only a colon after `]` can start a port.
+    let (host, colon) = split_authority(authority)?
     let explicit_port = colon != NOFIND
     let port = if explicit_port { port_from(authority, colon, default_port) } else { default_port }
 
     let (path, query) = split_target(tail)
     Url { scheme, secure, host, port, explicit_port, path, query, text }
+}
+
+/// Splits an authority into its bare host and the index of the port colon (`NOFIND` when it
+/// has none). A bracketed authority has to hold a valid IPv6 literal and nothing after the
+/// `]` but an optional `:port`; a stray bracket anywhere else is malformed.
+fn split_authority(authority: str) -> (str, u64) fails { std.Malformed } {
+    if authority.byte(0) == 91 {
+        let close = authority.find("]") ?? NOFIND
+        if close == NOFIND { fail std.Malformed { at: 0 } }
+        let host = authority[1..close].clone()
+        // Parsing the literal here is what makes `[not-an-address]` a bad URL (exit 3)
+        // instead of a DNS name that fails much later.
+        let _ = std.sys.Ipv6Addr.parse(host)?
+        let after = authority[close + 1..]
+        if after.is_empty() { return (host, NOFIND) }
+        if after.byte(0) != 58 { fail std.Malformed { at: 0 } }
+        return (host, close + 1)
+    }
+    if authority.contains("[") || authority.contains("]") { fail std.Malformed { at: 0 } }
+    let colon = authority.find(":") ?? NOFIND
+    let host = if colon == NOFIND { authority.clone() } else { authority[0..colon].clone() }
+    if host.is_empty() { fail std.Malformed { at: 0 } }
+    (host, colon)
 }
 
 fn authority_end(rest: str) -> u64 {
@@ -78,10 +103,12 @@ pub fn request_target(u: Url) -> str {
     if q.len() == 0 { u.path.clone() } else { "${u.path}?${q}" }
 }
 
-/// Value for the `Host:` header (port omitted when it is the scheme default).
+/// Value for the `Host:` header (port omitted when it is the scheme default). A bare IPv6
+/// host is bracketed again here (B-32); a DNS name or IPv4 is sent as is.
 pub fn host_header(u: Url) -> str {
     let default_port: u16 = if u.secure { 443 } else { 80 }
-    if u.port == default_port { u.host.clone() } else { "${u.host}:${u.port}" }
+    let name = if u.host.contains(":") { "[${u.host}]" } else { u.host.clone() }
+    if u.port == default_port { name } else { "${name}:${u.port}" }
 }
 
 /// Last path segment, percent-decoded, with a safe fallback for empty paths.
