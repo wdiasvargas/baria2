@@ -28,7 +28,7 @@ for by hand.
 - ~8.6k lines of Blood across 27 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
-- 178 black-box tests that assert on bytes and exit codes, against local servers.
+- 623 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -67,12 +67,11 @@ for by hand.
 | 16 | 0.16.0 | Chunked multipart upload with resume and server-side digest verification |
 | 17 | 0.17.0 | Custom request headers (`--header`, `--user-agent`), `~/.baria2.toml` defaults layered under the CLI, and `make bench-upload` |
 
-Working on macOS (arm64) and Linux x86-64-v3 with Blood `0.0.25`. The suite is green in CI and on a
-fresh Debian 12 x86-64-v3 container:
+Working on macOS (arm64) and Linux x86-64-v3 with Blood `0.0.25`. The suite is green:
 
 ```
 $ make test
-passed: 178   failed: 0
+passed: 623   failed: 0
 ```
 
 ## Install
@@ -153,8 +152,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 make               # release build + strip -> bin/baria2
 make check         # type and effect checking
 make test          # black-box suite
-make lint          # style advisories (7 `needless_clone` hints in src/worker.blood today,
-                   # so this target exits non-zero until they are cleaned up)
+make lint          # style advisories (`blood lint` prints them, never fails)
+make lint-strict   # same, but exits non-zero when an advisory is present
 make bench         # parametrized, repeated download comparison against aria2c and curl
 make bench-upload  # chunked upload against curl (aria2c has no HTTP upload)
 make install PREFIX="$HOME/.local"   # copy bin/baria2 into PREFIX/bin

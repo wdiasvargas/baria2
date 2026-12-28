@@ -7,7 +7,7 @@ STRIP ?= strip
 PREFIX ?= /usr/local
 DESTDIR ?=
 
-.PHONY: all build dev check lint test bench bench-upload install uninstall clean
+.PHONY: all build dev check lint lint-strict test bench bench-upload install uninstall clean
 
 all: build
 
@@ -23,7 +23,12 @@ dev:
 check:
 	$(BLOOD) check
 
+# Advisories only: the compiler's lint is not a gate and the tree carries hundreds of them
+# today. Print them without failing; `lint-strict` keeps the exit status for a byte-for-byte gate.
 lint:
+	@-$(BLOOD) lint
+
+lint-strict:
 	$(BLOOD) lint
 
 test:

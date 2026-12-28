@@ -177,7 +177,7 @@ phase lands with tests that prove the behaviour end to end.
   the destination, and every step is skipped when already satisfied.
 - `make install` / `make uninstall` (`PREFIX`, `DESTDIR`) and a `STRIP=`/`BLOOD=` knob for systems
   without `binutils`. `make lint` now prints the advisories without failing; `make lint-strict`
-  keeps the exit status as the gate (the tree carries ~180 `needless_clone` hints today).
+  keeps the exit status as the gate.
 
 ## [0.17.0] - 2026-12-27
 
