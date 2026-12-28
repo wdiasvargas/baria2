@@ -60,6 +60,9 @@ pub struct Config {
     pub bt_metadata_only: bool,
     /// `--bt-save-metadata`: write the metainfo as `<infohash>.torrent`.
     pub bt_save_metadata: bool,
+    /// `--bt-load-saved-metadata`: for a magnet, reuse a cached `<infohash>.torrent` instead
+    /// of walking the network for the info dictionary.
+    pub bt_load_saved_metadata: bool,
     /// Merge an external tracker list into every torrent/magnet.
     pub default_trackers: bool,
     /// Where that list comes from (URL or local file); None means the built-in default.
@@ -159,6 +162,10 @@ usage: baria2 [options] <url...>
       --bt-save-metadata=<true|false>  write a magnet's metainfo as <infohash>.torrent
                                        (with no --bt-metadata-only, the payload is still
                                        downloaded; --out renames the file)
+      --bt-load-saved-metadata=<true|false>
+                                       for a magnet: start from a cached <infohash>.torrent
+                                       (in --dir, then ~/.cache/baria2) and skip the
+                                       metadata walk; a miss falls back to the network
       --tracker-list=<URL|FILE>        extra trackers for every torrent (default: the
                                        community list at cf.trackerslist.com)
       --no-default-trackers            keep only the torrent's own trackers
@@ -248,6 +255,7 @@ pub fn default_config() -> Config {
         select_file: Option<str>.None,
         bt_metadata_only: false,
         bt_save_metadata: false,
+        bt_load_saved_metadata: false,
         default_trackers: true,
         tracker_list: Option<str>.None,
         dht_announce: true,
@@ -457,6 +465,12 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                     match parse_bool(value) {
                         .Some(b) => cfg.bt_save_metadata = b,
                         .None => { return .Err(bad_bool("--bt-save-metadata", value)) }
+                    }
+                }
+                .Some(.BtLoadSavedMetadata) => {
+                    match parse_bool(value) {
+                        .Some(b) => cfg.bt_load_saved_metadata = b,
+                        .None => { return .Err(bad_bool("--bt-load-saved-metadata", value)) }
                     }
                 }
                 .Some(.MaxPeers) => {
@@ -703,6 +717,8 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
             cfg.log = Option.Some(config_string(raw_value, key, line_no, source)?)
         } else if key == "summary-interval" {
             cfg.summary_interval = std.num.min(86400, config_int(raw_value, key, line_no, source)?)
+        } else if key == "bt-load-saved-metadata" {
+            cfg.bt_load_saved_metadata = config_bool(raw_value, key, line_no, source)?
         } else if key == "lowest-speed-limit" {
             cfg.lowest_speed_limit = config_rate(raw_value, key, line_no, source)?
         } else if key == "max-overall-download-limit" {
@@ -774,6 +790,7 @@ pub enum Target {
     SelectFile,
     BtMetadataOnly,
     BtSaveMetadata,
+    BtLoadSavedMetadata,
 }
 
 fn flag_target(name: str) -> Option<Target> {
@@ -827,6 +844,7 @@ fn flag_target(name: str) -> Option<Target> {
         "--select-file" => .Some(.SelectFile),
         "--bt-metadata-only" => .Some(.BtMetadataOnly),
         "--bt-save-metadata" => .Some(.BtSaveMetadata),
+        "--bt-load-saved-metadata" => .Some(.BtLoadSavedMetadata),
         _ => .None,
     }
 }
