@@ -125,6 +125,10 @@ pub struct Config {
     pub log: Option<str>,
     /// B-25: seconds between summary records in the log (0 = only the final record).
     pub summary_interval: u64,
+    /// B-09: commands to run after a payload file is finalized (`--exec`, repeatable). Each
+    /// command is split without a shell and the finished file's path is appended as its last
+    /// argument, aria2's convention.
+    pub exec: Vec<str>,
     /// B-35: serve the aria2 JSON-RPC subset over HTTP instead of exiting after the queue
     /// (default off, like aria2c's `--enable-rpc`).
     pub enable_rpc: bool,
@@ -253,6 +257,10 @@ usage: baria2 [options] <url...>
                                        final record to FILE as well as the terminal
       --summary-interval=<SEC>         also write a progress summary to the --log file every
                                        SEC seconds (0 = only the final record)
+      --exec=<COMMAND>                 run COMMAND after a successful transfer, with the
+                                       finished file's path appended as its last argument
+                                       (repeatable; COMMAND is split on whitespace, and single
+                                       or double quotes keep a token with spaces together)
       --enable-rpc[=true|false]        serve the aria2 JSON-RPC subset over HTTP and stay
                                        running instead of exiting after the queue
                                        (default: false)
@@ -268,6 +276,15 @@ The log is one line per record. Each summary is a human line followed by a JSON 
    "percent":P}                          plus "error":CODE when status is error.
 --log is created (or appended to) before the transfer starts; a path that cannot be written
 exits 9. Progress frames are not copied verbatim: the log carries the summaries instead.
+
+--exec runs only after a payload file has actually been finalized: never when the transfer
+fails, under --check-integrity/--hash-check-only, or for a metadata-only magnet. COMMAND is
+split on whitespace without a shell and the finished file's path is appended as its last
+argument; a token that starts with ' or " keeps spaces and loses its quotes. The hook is
+waited for, and a nonzero status or a command that cannot start only prints a warning: it
+never changes the download's exit code. For a torrent the hook runs once per selected payload
+file when the set completes, before any --seed-time window; a torrent that was already
+complete on disk produced nothing and runs nothing.
 
 Proxy selection, as in aria2: the proxy naming the URL's scheme wins (--https-proxy for an
 https:// URL, --http-proxy for http://), then --all-proxy, then --socks; a host in
@@ -362,6 +379,8 @@ pub fn default_config() -> Config {
         // that does not ask for them is exactly what it was before.
         log: Option<str>.None,
         summary_interval: 0,
+        // B-09: no hook unless one was asked for.
+        exec: Vec.new(),
         // B-35: the RPC surface is opt-in, listens on aria2's 6800 on loopback, and has no
         // token until --rpc-secret names one.
         enable_rpc: false,
@@ -700,6 +719,17 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                         .None => { return .Err("baria2: invalid value for --summary-interval: '${value}' (expected a number of seconds, 0 = off)") }
                     }
                 }
+                .Some(.Exec) => {
+                    match split_exec(value.clone()) {
+                        .Ok(words) => {
+                            if words.len() == 0 || words[0].len() == 0 {
+                                return .Err("baria2: invalid value for --exec: '' (expected a command)")
+                            }
+                            cfg.exec.push(value)
+                        }
+                        .Err(why) => { return .Err("baria2: invalid value for --exec: ${why}") }
+                    }
+                }
                 .Some(.RpcEnable) => {
                     match parse_bool(value) {
                         .Some(v) => cfg.enable_rpc = v,
@@ -890,6 +920,20 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
             cfg.hash_check_only = config_bool(raw_value, key, line_no, source)?
         } else if key == "summary-interval" {
             cfg.summary_interval = std.num.min(86400, config_int(raw_value, key, line_no, source)?)
+        } else if key == "exec" {
+            // B-09: repeatable in the config too, like --exec on the command line.
+            let command = config_string(raw_value, key, line_no, source)?
+            match split_exec(command.clone()) {
+                .Ok(words) => {
+                    if words.len() == 0 || words[0].len() == 0 {
+                        return .Err("baria2: ${source}: line ${line_no}: 'exec' expects a command")
+                    }
+                    cfg.exec.push(command)
+                }
+                .Err(why) => {
+                    return .Err("baria2: ${source}: line ${line_no}: 'exec' is invalid (${why})")
+                }
+            }
         } else if key == "bt-load-saved-metadata" {
             cfg.bt_load_saved_metadata = config_bool(raw_value, key, line_no, source)?
         } else if key == "seed-ratio" {
@@ -969,6 +1013,7 @@ pub enum Target {
     CdUtf8,
     Log,
     SummaryInterval,
+    Exec,
     RpcEnable,
     RpcPort,
     RpcListenAll,
@@ -1036,6 +1081,7 @@ fn flag_target(name: str) -> Option<Target> {
         "--content-disposition-default-utf8" => .Some(.CdUtf8),
         "--log" => .Some(.Log),
         "--summary-interval" => .Some(.SummaryInterval),
+        "--exec" => .Some(.Exec),
         "--enable-rpc" => .Some(.RpcEnable),
         "--rpc-listen-port" => .Some(.RpcPort),
         "--rpc-listen-all" => .Some(.RpcListenAll),
@@ -1255,6 +1301,57 @@ fn bool_value(name: str, inline_val: Option<str>, args: Vec<str>, i: u64) -> Res
             .Ok(("true".clone(), 1))
         }
     }
+}
+
+/// B-09: splits an `--exec` command into argv without a shell. Tokens are separated by
+/// whitespace; a token that starts with `'` or `"` must end with the same quote, and its
+/// contents (spaces included) are then one argument with the quotes removed. Quotes anywhere
+/// else are ordinary characters and there are no escape sequences.
+pub fn split_exec(text: str) -> Result<Vec<str>, str> {
+    let words = Vec.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let first = std.text.decode_char(text, i)
+        if exec_space(first.c) {
+            i += first.len
+            continue
+        }
+        if first.c == 34 || first.c == 39 {
+            let quote = first.c
+            i += first.len
+            let token = "".clone()
+            let closed = false
+            while i < text.len() {
+                let d = std.text.decode_char(text, i)
+                i += d.len
+                if d.c == quote {
+                    closed = true
+                    break
+                }
+                token.push(text[i - d.len..i].clone())
+            }
+            if !closed { return .Err("unterminated quote") }
+            if i < text.len() {
+                let after = std.text.decode_char(text, i)
+                if !exec_space(after.c) { return .Err("a quoted argument must be a whole token") }
+            }
+            words.push(move token)
+        } else {
+            let token = "".clone()
+            while i < text.len() {
+                let d = std.text.decode_char(text, i)
+                if exec_space(d.c) { break }
+                i += d.len
+                token.push(text[i - d.len..i].clone())
+            }
+            words.push(move token)
+        }
+    }
+    .Ok(words)
+}
+
+fn exec_space(c: u32) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
 }
 
 /// `--header "Name: value"` -> (name, value), trimmed, first colon only.

@@ -197,6 +197,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
 | `-q, --quiet` | off | no progress output |
 | `--log=<FILE>` | — | append the run's messages and summary records to FILE as well (exit 9 if unwritable) |
 | `--summary-interval=<SEC>` | 0 (off) | write a summary record to the `--log` file every SEC seconds |
+| `--exec=<COMMAND>` | — | run COMMAND after a successful transfer, with the finished file's path appended as its last argument (repeatable) |
 | `--enable-rpc=<true\|false>` | false | serve the aria2 JSON-RPC subset over HTTP and stay running |
 | `--rpc-listen-port=<PORT>` | 6800 | port the JSON-RPC listener binds |
 | `--rpc-listen-all=<true\|false>` | false | bind `0.0.0.0` instead of `127.0.0.1` |
@@ -233,6 +234,7 @@ off).
 | `no-proxy` | `--no-proxy` |
 | `log` | `--log` |
 | `summary-interval` | `--summary-interval` |
+| `exec` | `--exec` (repeatable: one line per command) |
 
 Example:
 
@@ -246,6 +248,27 @@ user-agent = "baria2/0.17"
 ```
 
 An unknown key or an invalid value exits 2; the CLI wins over the file for anything it sets.
+
+## Post-download hook (`--exec`)
+
+`--exec=<COMMAND>` runs a command after a transfer has produced a payload file, with the
+finished file's path appended as the command's last argument (aria2's convention). The flag is
+repeatable and the commands run in the order given; `exec = "..."` lines in the config file add
+to the same list.
+
+`COMMAND` is split on whitespace and executed directly, without a shell. A token that starts
+with `'` or `"` must end with the same quote and keeps the spaces inside it (the quotes are
+removed); there are no escape sequences, and quotes anywhere else are ordinary characters. For
+`/usr/bin/convert --resize "a b"`, the arguments are `/usr/bin/convert`, `--resize`, `a b`,
+then the downloaded path.
+
+The hook is waited for, but it never decides the download's exit code: a command that cannot
+start or exits nonzero prints `baria2: warning: --exec ...` and the download still exits 0. The
+hook does not run when the transfer fails, when `--checksum` rejects the file, under
+`--check-integrity`/`--hash-check-only`, for a metadata-only magnet, or when a conditional GET
+answers HTTP 304 (an existing file is not a payload produced by this run). For a torrent it runs
+once per selected payload file, in torrent order, when the set finishes in this run and before
+the `--seed-time` window; a torrent that was already complete on disk runs nothing.
 
 ## HTTP authentication
 

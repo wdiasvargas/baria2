@@ -15,19 +15,39 @@ struct WorkSet {
     errors: std.sync.Shared<std.sync.Mutex<Vec<(u16, str)>>>,
 }
 
-/// Runs one URL end to end and returns its aria2c-compatible exit code, plus the file it
-/// actually wrote: `--checksum` has to hash the renamed target, not the name the URL implies.
-pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits) -> (u16, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+/// One transfer's answer: the path it finalized, and whether this run actually produced a
+/// payload. A conditional GET that gets HTTP 304 knows the file's path but wrote no payload,
+/// so hooks must not run (B-09).
+struct Outcome {
+    path: str,
+    payload: bool,
+}
+
+/// Runs one URL end to end and returns its aria2c-compatible exit code, the file it actually
+/// wrote, and whether this run produced that payload (`--checksum` has to hash the renamed
+/// target, not the name the URL implies).
+pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits) -> (u16, Option<str>, bool) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // The plain command line watches nothing, so it gets a board with no reader (B-35).
     let board = baria2.progress.new_board()
-    let out = run_tracked(text, cfg, policy, limits, board, "".clone())
+    let (code, out) = run_detailed(text, cfg, policy, limits, board, "".clone())
     baria2.progress.release_board(move board)
-    out
+    match out {
+        .Some(o) => (code, Option.Some(o.path), o.payload),
+        .None => (code, Option.None, false),
+    }
 }
 
 /// B-35: the same transfer, with its progress published to a board under `gid` so a JSON-RPC
 /// client can watch it and cancel it. `board` is borrowed: the caller owns the handle.
-pub fn run_tracked(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> (u16, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn run_tracked(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> (u16, Option<str>, bool) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let (code, out) = run_detailed(text, cfg, policy, limits, board, gid)
+    match out {
+        .Some(o) => (code, Option.Some(o.path), o.payload),
+        .None => (code, Option.None, false),
+    }
+}
+
+fn run_detailed(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> (u16, Option<Outcome>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // SOCKS5 in this build tunnels TCP/HTTP only; DHT, udp trackers and peer
     // connections would bypass the proxy, so BitTorrent over any configured
     // proxy is refused (B-15, B-34) instead of silently leaking traffic.
@@ -41,12 +61,12 @@ pub fn run_tracked(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPoli
         std.sys.Stdio.eprintln("baria2: --no-proxy cannot reach an .onion host; it needs a SOCKS5 proxy")
         return (2, Option.None)
     }
-    let outcome: Result<str, baria2.worker.Failure> = try { .Ok(attempt(text, cfg, policy, limits, board, gid)?) } catch {
+    let outcome: Result<Outcome, baria2.worker.Failure> = try { .Ok(attempt(text, cfg, policy, limits, board, gid)?) } catch {
         baria2.worker.Failure { code, message } => .Err(baria2.worker.failure_public(code, message)),
         std.Malformed { .. } => .Err(baria2.worker.failure_public(3, "malformed URL: ${text}")),
     }
     match outcome {
-        .Ok(path) => (0u16, Option.Some(path)),
+        .Ok(o) => (0u16, Option.Some(o)),
         .Err(f) => {
             if !cfg.quiet { note(cfg, "baria2: ${f.message}") }
             (f.code, Option.None)
@@ -149,7 +169,7 @@ pub fn retry_from(cfg: baria2.cli.Config) -> baria2.worker.Retry {
 
 /// Drains the command line in batches of `-j` connections.
 /// The plain command line: one entry per URL, global settings.
-pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     let entries: Vec<baria2.batch.Entry> = Vec.with_capacity(cfg.urls.len())
     let i: u64 = 0
     while i < cfg.urls.len() {
@@ -176,7 +196,7 @@ fn socks_refuses_torrent(cfg: baria2.cli.Config, entries: Vec<baria2.batch.Entry
     false
 }
 
-pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     if socks_refuses_torrent(cfg.clone(), entries.clone()) {
         note(cfg, "baria2: a proxy cannot carry BitTorrent (DHT/udp/peers bypass it); refusing this torrent")
         return 2
@@ -229,7 +249,7 @@ pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u1
 }
 
 /// Applies the entry's overrides, then tries its mirrors in order.
-fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, overall: baria2.limit.Limits) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, overall: baria2.limit.Limits) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     let eff = cfg.clone()
     match entry.dir.clone() {
         .Some(d) => eff.dir = d,
@@ -293,16 +313,71 @@ fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.n
         if i > 0 && !eff.quiet {
             note(eff, "baria2: trying mirror ${i + 1}/${entry.urls.len()}")
         }
-        let (c, placed) = run_one(entry.urls[i].clone(), eff, policy.clone(), limits)
+        let (c, placed, produced) = run_one(entry.urls[i].clone(), eff, policy.clone(), limits)
         if c == 0 {
             baria2.limit.close(move limits)
-            return check_output(placed, entry.urls[i].clone(), eff, entry.checksum.clone())
+            let code = check_output(placed.clone(), entry.urls[i].clone(), eff.clone(), entry.checksum.clone())
+            // B-09: only a payload that this run finalized, and only after --checksum accepted
+            // it, reaches the hook. The hook's own status never changes the download's code.
+            if code == 0 && produced {
+                match placed.clone() {
+                    .Some(path) => run_exec(eff.clone(), path),
+                    .None => {}
+                }
+            }
+            return code
         }
         if code == 0 { code = c }
         i += 1
     }
     baria2.limit.close(move limits)
     code
+}
+
+/// B-09: runs every `--exec` command in order, appending `path` as the last argument. The
+/// command is split by `baria2.cli.split_exec`, never handed to a shell; the child is waited
+/// for, but a command that cannot start or exits nonzero only prints a warning. The download's
+/// exit code is decided before this runs and is never changed here.
+pub fn run_exec(cfg: baria2.cli.Config, path: str) -> () needs { std.sys.Process, std.sys.Stdio } {
+    let i: u64 = 0
+    while i < cfg.exec.len() {
+        // The CLI already validated this text; a config edited while the run is live is not
+        // worth failing the download over, so an unparseable hook is skipped.
+        let words: Vec<str> = match baria2.cli.split_exec(cfg.exec[i].clone()) {
+            .Ok(w) => w,
+            .Err(_) => Vec.new(),
+        }
+        if words.len() > 0 && words[0].len() > 0 {
+            let cmd = std.sys.command(words[0].clone())
+            let j: u64 = 1
+            while j < words.len() {
+                std.sys.arg(mut cmd, words[j].clone())
+                j += 1
+            }
+            std.sys.arg(mut cmd, path.clone())
+            let result: Result<std.sys.Output, str> = try { .Ok(std.sys.Process.run(cmd)?) } catch {
+                std.sys.Nonzero { output } => .Err(hook_status(output)),
+                std.sys.IoError { kind, path } => .Err("${std.sys.IoKind.message(kind)} (${path})"),
+            }
+            match result {
+                .Ok(_) => {}
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("baria2: warning: --exec '${cfg.exec[i]}' failed: ${why}")
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn hook_status(out: std.sys.Output) -> str {
+    let how = match out.status {
+        .Code { code } => "exit ${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "unknown status".clone(),
+    }
+    let said = out.stderr.trim()
+    if said.len() > 0 { "${how}: ${said}" } else { how }
 }
 
 /// `--checksum`: hash the finished file and compare. A mismatch removes the file (as aria2c
@@ -374,7 +449,7 @@ pub fn effective_ua(cfg: baria2.cli.Config) -> str {
     }
 }
 
-fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {
+fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {
     let u = baria2.url.parse(text)?
     let creds = baria2.auth.for_url(cfg.clone(), u.host.clone())
     let headers = cfg.headers.clone()
@@ -400,7 +475,7 @@ fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limi
         if !cfg.quiet {
             note(cfg, "baria2: ${u.text} -> ${local_target} (not modified, HTTP 304)")
         }
-        return local_target.clone()
+        return Outcome { path: local_target.clone(), payload: false }
     }
     // A name from Content-Disposition only matters once the headers are in. On the
     // --conditional-get path the local file is the point, so the header is ignored there,
@@ -425,10 +500,10 @@ fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limi
     let placed = p.target.clone()
     if meta.ranges && have_length && total > 0 {
         segmented(u, p, meta, total, saved, cfg, policy, limits, creds.clone(), retry, board, gid)?
-        return placed
+        return Outcome { path: placed, payload: true }
     }
     streamed(u, p, meta, total, have_length, saved, cfg, policy, limits, creds, retry, board, gid)?
-    placed
+    Outcome { path: placed, payload: true }
 }
 
 /// B-24: what to do about a target that is already there. `--allow-overwrite` keeps the name
