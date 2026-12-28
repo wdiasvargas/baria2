@@ -16,6 +16,11 @@ pub struct Ctx {
     pub pick: baria2.selection.Pick,
     /// Selected bytes inside each piece; zero pieces are not wanted at all.
     pub piece_bytes: Vec<u64>,
+    /// B-31: pieces the scheduler claims before the rest (head, then tail), in claim order.
+    pub lead: Vec<u64>,
+    /// B-31: take the remaining pieces lowest-index-first (`--stream-piece-selector=head`)
+    /// instead of by this peer's cursor ring.
+    pub inorder: bool,
 }
 
 @derive(std.Show)
@@ -147,12 +152,28 @@ fn await_unchoke(mut w: baria2.peer.Wire, mut bits: Vec<u8>, deadline: u64) -> R
     .Err(baria2.peer.timed_out())
 }
 
-fn claim_next(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, bitfield: Vec<u8>, has_any: bool, index_wanted: u64) -> Option<u64> {
+fn claim_next(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, bitfield: Vec<u8>, has_any: bool, index_wanted: u64, lead: Vec<u64>, inorder: bool) -> Option<u64> {
     std.sync.Shared.with_mutex(shared, { mut s => {
         let n = s.pieces.len()
+        // B-31: the streaming ranges go first — the head pieces, then the tail ones. A
+        // piece that is DONE, CLAIMED by another peer or SKIPped by `--select-file` is
+        // simply passed over, so the priority list never resurrects a finished piece.
+        let k: u64 = 0
+        while k < lead.len() {
+            let idx = lead[k]
+            if idx < n && s.pieces[idx] == FREE {
+                if !has_any || bit_at(bitfield.clone(), idx) {
+                    s.pieces[idx] = CLAIMED
+                    return .Some(idx)
+                }
+            }
+            k += 1
+        }
+        // Everything else: `head` streams in order from the lowest free piece, `default`
+        // keeps the ring that starts where this peer last left off.
         let i: u64 = 0
         while i < n {
-            let idx = (index_wanted + i) % n
+            let idx = if inorder { i } else { (index_wanted + i) % n }
             if s.pieces[idx] == FREE {
                 if !has_any || bit_at(bitfield.clone(), idx) {
                     s.pieces[idx] = CLAIMED
@@ -289,7 +310,7 @@ pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.piece
     let cursor: u64 = 0
 
     while !all_done(shared) {
-        let claimed = claim_next(shared, bits.clone(), has_any, cursor)
+        let claimed = claim_next(shared, bits.clone(), has_any, cursor, ctx.lead.clone(), ctx.inorder)
         let index = match claimed {
             .Some(i) => i,
             .None => break,
@@ -420,6 +441,10 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
 
     // A piece with no selected bytes is never requested, verified or reported.
     let piece_bytes = baria2.selection.piece_bytes(meta.clone(), pick.clone())
+    // B-31: the head/tail byte counts become piece indexes here, against the real piece
+    // count and piece size. Ranges that cover the whole payload collapse to one list, and
+    // SKIP pieces are filtered at claim time by the shared state itself.
+    let plan = baria2.priority.plan(meta.clone(), baria2.priority.Spec { head: cfg.bt_prioritize_head, tail: cfg.bt_prioritize_tail }, cfg.stream_piece_selector == "head")
     let pieces: Vec<u8> = Vec.filled(meta.info.pieces.len(), FREE)
     let need: u64 = 0
     let wi: u64 = 0
@@ -437,6 +462,10 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
         std.sys.Stdio.eprintln("baria2: ${verified}/${target_pieces} pieces already on disk")
     }
     let complete = verified >= target_pieces
+    // Only a run that still has something to fetch reports the streaming order.
+    if !cfg.quiet && !complete && plan.lead.len() > 0 {
+        std.sys.Stdio.eprintln("baria2: streaming: ${plan.head_pieces} head and ${plan.tail_pieces} tail piece(s) before the rest")
+    }
 
     if !complete && peers.len() == 0 {
         std.sys.Stdio.eprintln("baria2: no peers for this torrent")
@@ -525,7 +554,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
         while k < workers {
             tasks.push_linear(fork {
                 let peer = peers[k].clone()
-                let ctx = Ctx { meta: meta.clone(), dir: cfg.dir.clone(), peer_id, quiet: cfg.quiet, pick: pick.clone(), piece_bytes: piece_bytes.clone() }
+                let ctx = Ctx { meta: meta.clone(), dir: cfg.dir.clone(), peer_id, quiet: cfg.quiet, pick: pick.clone(), piece_bytes: piece_bytes.clone(), lead: plan.lead.clone(), inorder: plan.inorder }
                 let sh = shared.share()
                 let cnt = baria2.progress.handle(prog)
                 let fin = finish.share()

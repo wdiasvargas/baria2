@@ -1,0 +1,152 @@
+namespace baria2.priority
+
+/// aria2's default when a keyword carries no size: one mebibyte from that end.
+pub const DEFAULT_BYTES: u64 = 1048576
+
+const NOFIND: u64 = 18446744073709551615
+
+@derive(std.Show)
+pub struct PriorityError {
+    pub why: str,
+}
+
+fn oops(why: str) -> PriorityError {
+    PriorityError { why: why.clone() }
+}
+
+/// Byte counts from each end of the payload (`0` = that end is not prioritised).
+pub struct Spec {
+    pub head: u64,
+    pub tail: u64,
+}
+
+/// What the scheduler tries before everything else: `lead` holds the piece indexes in
+/// claim order (head pieces ascending, then tail pieces ascending), and `inorder` asks for
+/// the remaining pieces lowest-index-first instead of the per-peer cursor ring.
+///
+/// The default ring already walks a peer's pieces in ascending order, so a head range
+/// alone reproduces the default order; head *plus* tail is what visibly pulls the tail in
+/// ahead of the middle. `lead` still matters whenever a peer's cursor starts past the head.
+pub struct Plan {
+    pub lead: Vec<u64>,
+    pub head_pieces: u64,
+    pub tail_pieces: u64,
+    pub inorder: bool,
+}
+
+/// `8388608`, `64K`, `1M` — the same 1024-based suffixes the rate flags use. A zero (or
+/// absent) count is a usage error: a priority range that covers nothing is not a request.
+fn parse_size(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.len() == 0 { return .None }
+    let last = t.byte(t.len() - 1)
+    let shift: u64 = if last == 75 || last == 107 {
+        1024
+    } else if last == 77 || last == 109 {
+        1048576
+    } else if last == 71 || last == 103 {
+        1073741824
+    } else {
+        1
+    }
+    let digits = if shift == 1 { t.clone() } else { t[0..t.len() - 1].clone() }
+    let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(digits.trim())?) } catch { _ => .Err(()) }
+    let n = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if n == 0 { return .None }
+    .Some(n * shift)
+}
+
+/// `--bt-prioritize-piece`'s grammar, aria2's: `head[=SIZE]` and/or `tail[=SIZE]`,
+/// comma separated, at least one keyword. A bare keyword means `DEFAULT_BYTES` (1 MiB)
+/// from that end; `head=64K` reads 64 KiB from the start of the payload, `tail=256K` the
+/// last 256 KiB. Both may be given in either order.
+pub fn parse(text: str) -> Result<Spec, PriorityError> {
+    let t = text.trim()
+    if t.len() == 0 {
+        return .Err(oops("--bt-prioritize-piece needs 'head[=SIZE]' and/or 'tail[=SIZE]'"))
+    }
+    let head: u64 = 0
+    let tail: u64 = 0
+    let saw_head = false
+    let saw_tail = false
+    let parts = t.split(",")
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i].clone().trim()
+        if part.len() == 0 { return .Err(oops("--bt-prioritize-piece has an empty item")) }
+        let eq = part.find("=") ?? NOFIND
+        let keyword = if eq == NOFIND { part.clone() } else { part[0..eq].clone().trim() }
+        let word = std.text.lower(keyword)
+        let size: u64 = if eq == NOFIND {
+            DEFAULT_BYTES
+        } else {
+            let raw = part[eq + 1..].clone()
+            match parse_size(raw) {
+                .Some(n) => n,
+                .None => return .Err(oops("--bt-prioritize-piece size '${raw}' is not a byte count such as 64K or 1M")),
+            }
+        }
+        if word == "head" {
+            if saw_head { return .Err(oops("--bt-prioritize-piece names 'head' twice")) }
+            saw_head = true
+            head = size
+        } else if word == "tail" {
+            if saw_tail { return .Err(oops("--bt-prioritize-piece names 'tail' twice")) }
+            saw_tail = true
+            tail = size
+        } else {
+            return .Err(oops("--bt-prioritize-piece expects 'head[=SIZE]' and/or 'tail[=SIZE]', not '${part}'"))
+        }
+        i += 1
+    }
+    .Ok(Spec { head, tail })
+}
+
+/// `--stream-piece-selector`: `default` keeps the cursor ring, `head` always claims the
+/// lowest free piece so the beginning of the payload arrives in order. aria2's other
+/// selectors (`inorder`, `random`, `geom`) are not implemented in this build.
+pub fn selector(text: str) -> Option<str> {
+    let t = std.text.lower(text.trim())
+    if t == "default" { return .Some("default") }
+    if t == "head" { return .Some("head") }
+    .None
+}
+
+/// How many pieces `bytes` from one end covers, never more than the torrent has.
+fn span(bytes: u64, piece_length: u64, n: u64) -> u64 {
+    if bytes == 0 || piece_length == 0 { return 0 }
+    let k = (bytes + piece_length - 1) / piece_length
+    if k > n { return n }
+    k
+}
+
+/// Turns the byte counts into the claim order for one torrent. The last piece may be
+/// short, so a tail range always covers at least the piece the final byte lives in.
+pub fn plan(meta: baria2.torrent.Meta, spec: Spec, inorder: bool) -> Plan {
+    let n = meta.info.pieces.len()
+    let piece_length = meta.info.piece_length
+    let lead = Vec.with_capacity(n)
+    // A piece that both ranges name belongs to the head pass, not twice in `lead`.
+    let seen: Vec<u8> = Vec.filled(n, 0u8)
+    let head_pieces = span(spec.head, piece_length, n)
+    let i: u64 = 0
+    while i < head_pieces {
+        lead.push(i)
+        seen[i] = 1
+        i += 1
+    }
+    let tail_pieces = span(spec.tail, piece_length, n)
+    let from = if n > tail_pieces { n - tail_pieces } else { 0 }
+    let j = from
+    while j < n {
+        if seen[j] == 0 {
+            lead.push(j)
+            seen[j] = 1
+        }
+        j += 1
+    }
+    Plan { lead, head_pieces, tail_pieces, inorder }
+}

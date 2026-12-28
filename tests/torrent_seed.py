@@ -218,6 +218,11 @@ def serve_peer(conn):
             mid = msg[0]
             if mid == 6:  # request
                 index, begin, length = struct.unpack(">III", msg[1:13])
+                if ARGS.request_log:
+                    # One line per request, in arrival order: the suite reads this to prove
+                    # which pieces a leecher asked for first (B-31).
+                    with open(ARGS.request_log, "a") as log:
+                        log.write("%d\n" % index)
                 start = index * PIECE_LEN + begin
                 block = bytearray(PAYLOAD[start:start + length])
                 if ARGS.corrupt >= 0 and index == ARGS.corrupt and len(block) > 0:
@@ -278,6 +283,7 @@ def main():
     ap.add_argument("--dht-port", type=int, default=0, help="answer DHT get_peers on this UDP port")
     ap.add_argument("--udp-tracker-port", type=int, default=0, help="answer BEP 15 announces on this UDP port")
     ap.add_argument("--announce-udp", action="store_true", help="publish a udp:// announce URL")
+    ap.add_argument("--request-log", default="", help="append every requested piece index to this file")
     ARGS = ap.parse_args()
     PIECE_LEN = ARGS.piece
 
