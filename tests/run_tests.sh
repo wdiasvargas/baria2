@@ -50,6 +50,7 @@ done
 BASE="http://127.0.0.1:$PORT"
 curl -sS "$BASE/file.bin" -o "$WORK/ref.bin" || { say "reference download failed"; exit 1; }
 REF=$(shasum -a 256 "$WORK/ref.bin" | cut -d' ' -f1)
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
 
 cmp_hash() { # name file
   if [ -f "$2" ] && [ "$(shasum -a 256 "$2" | cut -d' ' -f1)" = "$REF" ]; then
@@ -563,10 +564,9 @@ expect_code "a missing source file" 9 $?
 kill "$UPJOB" 2>/dev/null; wait "$UPJOB" 2>/dev/null
 
 say "== socks5 proxy =="
-# Derived from PORT so two suites on different PORTs do not fight over the proxy sockets
-# (PORT+1 is the TLS server, so the proxies start at PORT+2).
-PROXYPORT=$((PORT + 2))
-AUTHPORT=$((PORT + 3))
+# Free ports, so two suites on different PORTs do not fight over the proxy sockets.
+PROXYPORT=$(free_port)
+AUTHPORT=$(free_port)
 python3 tests/proxy.py --port "$PROXYPORT" > "$WORK/proxy.log" 2>&1 &
 PROXYJOB=$!
 for _ in $(seq 1 20); do grep -q "listening" "$WORK/proxy.log" 2>/dev/null && break; sleep 0.2; done
@@ -1173,7 +1173,6 @@ done
 say "== BitTorrent =="
 # Local seeder + HTTP tracker: deterministic swarm, no internet needed.
 TOR=$WORK/tor; mkdir -p "$TOR"
-free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
 wait_port() { # A seeder may print "seed:" before the OS has finished binding; wait for accept.
   python3 - "$1" <<'PY' >/dev/null 2>&1
 import socket, sys, time
