@@ -99,7 +99,9 @@ pub fn sample(h: std.sync.Shared<std.sync.Mutex<Counters>>, now: u64) {
     std.sync.Shared.with_mutex(h, { mut c => {
         let i: u64 = 0
         while i < c.per.len() {
-            let span = now - c.per[i].mark_ns
+            // A worker can register with a mark from a different clock resolution; never let
+            // the subtraction underflow (Blood traps integer overflow).
+            let span = if now > c.per[i].mark_ns { now - c.per[i].mark_ns } else { 0 }
             if span >= 500000000 {
                 let moved = c.per[i].bytes - c.per[i].mark_bytes
                 c.per[i].speed = moved * 1000000000 / span
