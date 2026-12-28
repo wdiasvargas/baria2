@@ -251,7 +251,11 @@ units — and the fixed pool of `-x` connections pulls units from one shared que
 connection that finishes a unit takes the next one, so a fast connection ends up carrying
 more of the file and a connection the server throttles holds only its own unit instead of
 capping the whole download at its speed. `-s 1` still means "do not split", and a resumed
-run keeps the unit layout recorded in `<file>.baria2`, so its offsets stay valid.
+run keeps the unit layout recorded in `<file>.baria2`, so its offsets stay valid. The same
+sidecar carries a SHA-256 for every completed 1 MiB chunk: `-c` re-hashes those chunks before
+trusting them, and a chunk that no longer matches — a torn write, a truncated `.part`, a
+different file at that path — sends the resume back to that chunk's first byte instead of
+keeping bytes that are no longer what they claim to be.
 
 Batch mode deserves a note of its own: an input file is the same format aria2 uses — one
 download per line, extra URIs on that line separated by a TAB are mirrors, and indented

@@ -11,7 +11,11 @@ What baria2 speaks, what it deliberately does not, and the parts that are easy t
 3. Each connection writes at its absolute offset. A dropped connection reconnects on a fresh
    socket for the remaining bytes of that segment.
 4. No ranges, or unknown length: one sequential stream, decoded from `chunked` when present.
-5. `-c` reads `<file>.baria2` (size, validator, completed ranges) and requests only the gaps.
+5. `-c` reads `<file>.baria2` (size, validator, completed ranges, and a SHA-256 per 1 MiB chunk)
+   and requests only the gaps. Completed chunks are re-hashed before any byte is trusted: the
+   first chunk that no longer matches rewinds the resume to its first byte, so a torn write, a
+   truncated `.part` or a different file at that path is fetched again instead of kept. A sidecar
+   with no chunk block — an older baria2's — falls back to trusting the recorded ranges.
 
 Redirects `301/302/303/307/308` are followed up to 10 hops; every hop re-validates the URL.
 

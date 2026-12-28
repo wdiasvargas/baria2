@@ -18,6 +18,20 @@ pub struct Plan {
     pub connections: u64,
 }
 
+/// Fixed chunk lattice for the resume sidecar's digests (B-10). 1 MiB keeps one digest cheap
+/// to recompute and re-fetch while bounding what a torn write can cost: the grid is over the
+/// file, not over the work units, so a digest never depends on how the units happened to land.
+const CHUNK: u64 = 1048576
+
+/// One completed 1 MiB chunk and the SHA-256 of its bytes on disk.
+pub struct Chunk {
+    pub index: u64,
+    /// Absolute offset of the chunk in the file (`index * CHUNK`).
+    pub offset: u64,
+    pub len: u64,
+    pub hex: str,
+}
+
 pub fn len(s: Segment) -> u64 {
     if s.end < s.start { return 0 }
     s.end - s.start + 1
@@ -85,8 +99,181 @@ fn ceil_div(total: u64, unit: u64) -> u64 {
     if total % unit == 0 { q } else { q + 1 }
 }
 
-/// Control-file text (`<out>.baria2`): total size, validator, and per-segment progress.
+/// One chunk's byte range: `start` and `end` are both inclusive, like `Segment`.
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn count_chunks(total: u64) -> u64 {
+    if total == 0 { return 0 }
+    ceil_div(total, CHUNK)
+}
+
+pub fn chunk_span(index: u64, total: u64) -> Span {
+    let start = index * CHUNK
+    if start >= total { return Span { start: total, end: total } }
+    let end = std.num.min(start + CHUNK, total) - 1
+    Span { start, end }
+}
+
+/// A chunk can only be hashed once every segment overlapping it has its bytes: a digest of a
+/// half-written chunk would be a digest of the hole.
+pub fn covered(segments: [Segment], offset: u64, len: u64) -> bool {
+    if len == 0 || segments.len() == 0 { return false }
+    let end = offset + len - 1
+    let i: u64 = 0
+    while i < segments.len() {
+        let s = segments[i]
+        if s.start <= end && s.end >= offset {
+            if s.done < s.end - s.start + 1 { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+/// SHA-256 of `len` bytes at `at`, read straight from the file. `None` means the bytes could
+/// not be read in full, which is never mistaken for a match.
+fn hash_at(fd: std.os.Fd, at: u64, len: u64) -> Option<str> needs { std.sys.Fs } {
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(262144)
+    let done: u64 = 0
+    while done < len {
+        let want = std.num.min(262144, len - done)
+        buf.clear()
+        let step: Result<u64, ()> = try { .Ok(std.sys.Fs.read_at(fd, at + done, want, mut buf)?) } catch { _ => .Err(()) }
+        let n = match step {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if n != want { return .None }
+        let view = buf.view_of()
+        std.crypto.Sha256.update(mut h, view[0..n])
+        done += n
+    }
+    .Some(baria2.checksum.hex_of(std.crypto.Sha256.finish(mut h)))
+}
+
+fn open_read(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { _ => .Err(()) }
+    match opened {
+        .Ok(fd) => .Some(fd),
+        .Err(_) => .None,
+    }
+}
+
+/// Digests for every chunk that is now complete and has none yet. Called from the control-file
+/// checkpoint, so a `kill -9` leaves digests for everything that was already on disk. Each
+/// chunk is hashed once: a chunk already in `known` is never re-read.
+pub fn fresh(part: str, total: u64, segments: [Segment], known: [Chunk]) -> Vec<Chunk> needs { std.sys.Fs } {
+    let out = Vec.with_capacity(4)
+    let n = count_chunks(total)
+    if n == 0 { return out }
+    let fd = open_read(part) ?? { return out }
+    let i: u64 = 0
+    // `known` is written and appended in ascending index order, so one cursor keeps this linear
+    // instead of a scan per chunk on a file with thousands of them.
+    let k: u64 = 0
+    while i < n {
+        while k < known.len() && known[k].index < i { k += 1 }
+        let seen = k < known.len() && known[k].index == i
+        if !seen {
+            let span = chunk_span(i, total)
+            let len0 = span.end - span.start + 1
+            if covered(segments, span.start, len0) {
+                match hash_at(fd, span.start, len0) {
+                    .Some(hex) => out.push(Chunk { index: i, offset: span.start, len: len0, hex }),
+                    .None => {}
+                }
+            }
+        }
+        i += 1
+    }
+    std.sys.Fs.close_quiet(move fd)
+    out
+}
+
+/// Recorded chunks whose bytes on disk no longer hash to their digest — a torn write, a
+/// truncated file, or a different file under the same path. A chunk that cannot be read at all
+/// counts as bad: a resume re-fetches it instead of trusting it.
+pub fn verify(part: str, chunks: [Chunk]) -> Vec<Chunk> needs { std.sys.Fs } {
+    let bad = Vec.with_capacity(4)
+    if chunks.len() == 0 { return bad }
+    let opened = open_read(part)
+    let fd = match opened {
+        .Some(f) => f,
+        .None => {
+            let i: u64 = 0
+            while i < chunks.len() {
+                let c = chunks[i]
+                bad.push(Chunk { index: c.index, offset: c.offset, len: c.len, hex: c.hex.clone() })
+                i += 1
+            }
+            return bad
+        }
+    }
+    let i: u64 = 0
+    while i < chunks.len() {
+        let c = chunks[i]
+        let matches = match hash_at(fd, c.offset, c.len) {
+            .Some(hex) => hex == c.hex,
+            .None => false,
+        }
+        if !matches {
+            bad.push(Chunk { index: c.index, offset: c.offset, len: c.len, hex: c.hex.clone() })
+        }
+        i += 1
+    }
+    std.sys.Fs.close_quiet(move fd)
+    bad
+}
+
+/// Rewinds the resume to the first byte the sidecar can no longer vouch for: every segment keeps
+/// the bytes before that chunk and asks again for everything from it on. Past the first bad chunk
+/// nothing is provably what the sidecar says it is — the tail may be a hole from a truncated file
+/// or bytes from whatever else is at that path — so only the verified prefix survives. With no
+/// bad chunk every segment is returned untouched.
+pub fn repair(segments: [Segment], bad: [Chunk]) -> Vec<Segment> {
+    let frontier = first_bad(bad)
+    let out = Vec.with_capacity(segments.len())
+    let i: u64 = 0
+    while i < segments.len() {
+        let s = segments[i]
+        let done = if s.start >= frontier {
+            0
+        } else {
+            let room = frontier - s.start
+            if s.done < room { s.done } else { room }
+        }
+        out.push(Segment { index: s.index, start: s.start, end: s.end, done })
+        i += 1
+    }
+    out
+}
+
+/// `NOFIND` (the largest u64) when nothing is bad, so the clamp above is a no-op.
+fn first_bad(bad: [Chunk]) -> u64 {
+    if bad.len() == 0 { return NOFIND }
+    let low = bad[0].offset
+    let i: u64 = 1
+    while i < bad.len() {
+        if bad[i].offset < low { low = bad[i].offset }
+        i += 1
+    }
+    low
+}
+
+/// Control-file text (`<out>.baria2`): total size, validator, per-segment progress.
 pub fn encode(total: u64, etag: Option<str>, last_modified: Option<str>, segments: [Segment]) -> str {
+    let no_chunks: Vec<Chunk> = Vec.new()
+    encode_with(total, etag, last_modified, segments, no_chunks.view_of())
+}
+
+/// Same file, with the per-chunk digests appended after the segment table. The chunk block is
+/// trailing on purpose: a reader that only knows the segment table stops after `segments N`
+/// lines, so an older baria2 still resumes from a sidecar written by this one (B-10).
+pub fn encode_with(total: u64, etag: Option<str>, last_modified: Option<str>, segments: [Segment], chunks: [Chunk]) -> str {
     let b = std.bytes.Bytes.with_capacity(256)
     b.push_str("baria2 1\ntotal ")
     b.push_u64(total)
@@ -110,6 +297,25 @@ pub fn encode(total: u64, etag: Option<str>, last_modified: Option<str>, segment
         b.push_str("\n")
         i += 1
     }
+    if chunks.len() > 0 {
+        b.push_str("chunks ")
+        b.push_u64(chunks.len())
+        b.push_str("\n")
+        i = 0
+        while i < chunks.len() {
+            let c = chunks[i]
+            b.push_str("chunk ")
+            b.push_u64(c.index)
+            b.push_str(" ")
+            b.push_u64(c.offset)
+            b.push_str(" ")
+            b.push_u64(c.len)
+            b.push_str(" ")
+            b.push_str(c.hex)
+            b.push_str("\n")
+            i += 1
+        }
+    }
     b.to_str() ?? ""
 }
 
@@ -118,6 +324,8 @@ pub struct State {
     pub etag: Option<str>,
     pub last_modified: Option<str>,
     pub segments: Vec<Segment>,
+    /// Per-chunk digests; empty for a sidecar written before B-10 (trust the bytes we have).
+    pub chunks: Vec<Chunk>,
 }
 
 /// Parses a control file. Anything unexpected yields `None` (a corrupt state is a restart,
@@ -146,7 +354,49 @@ pub fn decode(text: str) -> Option<State> {
         segments.push(Segment { index: idx, start, end, done })
         i += 1
     }
-    .Some(State { total, etag, last_modified, segments })
+    // The chunk block is optional and trailing: a sidecar from before B-10 has nothing here,
+    // and an unknown trailing block is ignored rather than treated as corruption, so a newer
+    // baria2's sidecar still resumes here with the segment table alone.
+    let chunks = Vec.with_capacity(0)
+    let at = 5 + count
+    if lines.len() > at {
+        let header = lines[at].trim()
+        if header.starts_with("chunks ") {
+            let n = std.num.parse_u64(value_after(header, "chunks")) ?? { return .None }
+            if n > count_chunks(total) { return .None }
+            if lines.len() < at + 1 + n { return .None }
+            let j: u64 = 0
+            while j < n {
+                let parts = lines[at + 1 + j].trim().split(" ")
+                if parts.len() != 5 { return .None }
+                if parts[0] != "chunk" { return .None }
+                let idx = std.num.parse_u64(parts[1]) ?? { return .None }
+                let offset = std.num.parse_u64(parts[2]) ?? { return .None }
+                let len0 = std.num.parse_u64(parts[3]) ?? { return .None }
+                if idx >= count_chunks(total) { return .None }
+                // The digest has to sit exactly on the lattice it was written for.
+                let span = chunk_span(idx, total)
+                if offset != span.start || len0 != span.end - span.start + 1 { return .None }
+                if !is_hex64(parts[4]) { return .None }
+                chunks.push(Chunk { index: idx, offset, len: len0, hex: parts[4].clone() })
+                j += 1
+            }
+        }
+    }
+    .Some(State { total, etag, last_modified, segments, chunks })
+}
+
+fn is_hex64(hex: str) -> bool {
+    if hex.len() != 64 { return false }
+    let i: u64 = 0
+    while i < hex.len() {
+        let c = hex.byte(i)
+        let digit = c >= 48 && c <= 57
+        let lower = c >= 97 && c <= 102
+        if !digit && !lower { return false }
+        i += 1
+    }
+    true
 }
 
 fn value_after(line: str, key: str) -> str {
