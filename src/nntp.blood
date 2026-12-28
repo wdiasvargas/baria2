@@ -11,10 +11,18 @@ namespace baria2.nntp
 
 const NOFIND: u64 = 18446744073709551615
 pub const DEFAULT_PORT: u16 = 563
+/// RFC 4642 STARTTLS is the clear-text-entry door, which providers serve on 119.
+pub const STARTTLS_PORT: u16 = 119
 /// Persistent connections are cheap, but a provider bills a session; aria2's `-x` is a
 /// different concept and does not drive this pool.
 pub const MAX_CONNECTIONS: u64 = 16
+/// Failover is a short list, not a search: four providers is what a backup plan looks like.
+pub const MAX_PROVIDERS: u64 = 4
+/// Pipelined `BODY` commands per connection. One is strictly sequential.
+pub const MAX_PIPELINE: u64 = 8
 const LINE_LIMIT: u64 = 1048576
+/// A whole NZB is a few hundred KiB; 16 MiB is the point where the index is not one.
+const NZB_CAP: u64 = 16777216
 
 /// One `BODY` command failed; the code is the process exit code this failure maps to.
 pub struct NntpError {
@@ -599,9 +607,55 @@ fn tls_host(host: str) -> str {
     host.clone()
 }
 
-/// Implicit TLS (as a provider serves on 563), then the RFC 3977 greeting. The socket is a
-/// plain `http.Socket`; NNTP never sends ALPN, so the handshake offers no protocol name.
-pub fn connect(host: str, port: u16, policy: baria2.net.TlsPolicy) -> Result<Client, NntpError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+/// Reads one CRLF/LF-terminated line over the **unencrypted** socket, before STARTTLS:
+/// `recv` hands back whole chunks, so the accumulator keeps them until a line is complete.
+/// A news provider writes exactly one status line per command, so bytes beyond the first
+/// terminator would be the answer to a command we have not sent yet.
+fn plain_line(fd: std.os.Fd, read_ms: u64) -> Result<str, NntpError> needs { std.sys.Net, std.sys.Clock } {
+    let acc = Vec.with_capacity(256)
+    let limit = deadline(read_ms)
+    let done = false
+    while !done {
+        if std.sys.Clock.now() >= limit {
+            return .Err(oops(6, "NNTP: the provider did not answer in the clear in time"))
+        }
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let got: Result<u64, ()> = try { .Ok(std.sys.Net.recv(fd, mut chunk)?) } catch { _ => .Err(()) }
+        let n = match got {
+            .Ok(v) => v,
+            .Err(_) => return .Err(oops(6, "NNTP: read failed before STARTTLS")),
+        }
+        if n == 0 { return .Err(oops(6, "NNTP: provider closed the connection before STARTTLS")) }
+        let view = chunk.view_of()
+        let i: u64 = 0
+        while i < view.len() {
+            let b = view[i]
+            if b == 10 {
+                done = true
+                break
+            }
+            if b != 13 { acc.push(b) }
+            i += 1
+        }
+        if acc.len() > LINE_LIMIT { return .Err(oops(6, "NNTP: response line too long")) }
+    }
+    let text: Result<str, NntpError> = try { .Ok(std.text.from_utf8_slice(acc.view_of())?) } catch { _ => .Err(oops(6, "NNTP: response line is not UTF-8")) }
+    text
+}
+
+fn plain_send(fd: std.os.Fd, text: str) -> Result<(), NntpError> needs { std.sys.Net } {
+    let sent: Result<(), ()> = try { .Ok(std.sys.Net.send(fd, text.clone())?) } catch { _ => .Err(()) }
+    match sent {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err(oops(6, "NNTP: cannot send STARTTLS to the provider")),
+    }
+}
+
+/// Implicit TLS (as a provider serves on 563), or plain TCP upgraded by STARTTLS (RFC 4642,
+/// what providers serve on 119): in that mode the greeting and the 382 arrive in the clear
+/// on the same socket, which then becomes the TLS record layer. The socket is a plain
+/// `http.Socket` either way; NNTP never sends ALPN, so the handshake offers no protocol name.
+pub fn connect(host: str, port: u16, policy: baria2.net.TlsPolicy, starttls: bool) -> Result<Client, NntpError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
     let dialed: Result<std.os.Fd, NntpError> = try {
         .Ok(baria2.net.dial(host.clone(), port, policy.connect_ms, policy.ipv6)?)
     } catch {
@@ -611,6 +665,42 @@ pub fn connect(host: str, port: u16, policy: baria2.net.TlsPolicy) -> Result<Cli
     let fd = match dialed {
         .Ok(f) => f,
         .Err(e) => return .Err(e),
+    }
+    if starttls {
+        // Greeting first: a provider that is refusing service must not see STARTTLS.
+        let greeting = match plain_line(fd, policy.read_ms) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+        }
+        let hello = status_code(greeting.clone())
+        if hello != 200 && hello != 201 {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(oops(6, "NNTP: provider refused service: ${greeting}"))
+        }
+        let asked = plain_send(fd, "STARTTLS\r\n")
+        match asked {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+        }
+        let answer = match plain_line(fd, policy.read_ms) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+        }
+        // 382 is the only go-ahead; 500/502 (not supported) and 454 (temporarily
+        // unavailable) mean this provider cannot be used in this mode.
+        if status_code(answer.clone()) != 382 {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(oops(6, "NNTP: provider refused STARTTLS: ${answer}"))
+        }
     }
     let roots: Result<tls.TrustStore, NntpError> = match policy.ca_pem {
         .Some(pem) => try { .Ok(tls.TrustStore.from_pem(pem)?) } catch { _ => .Err(oops(6, "NNTP: bad --ca-certificate")) },
@@ -672,18 +762,21 @@ pub fn connect(host: str, port: u16, policy: baria2.net.TlsPolicy) -> Result<Cli
         .Err(e) => return .Err(e),
     }
     let client = Client { sock, read_ms: policy.read_ms }
-    // Greeting: 200/201 ready (posting allowed or not), 4xx/5xx refusing service.
-    let greeting = match read_line(mut client) {
-        .Ok(v) => v,
-        .Err(e) => {
-            http.Socket.close(move client.sock)
-            return .Err(e)
+    // Greeting: 200/201 ready (posting allowed or not), 4xx/5xx refusing service. In
+    // STARTTLS mode it already arrived in the clear, before the handshake.
+    if !starttls {
+        let greeting = match read_line(mut client) {
+            .Ok(v) => v,
+            .Err(e) => {
+                http.Socket.close(move client.sock)
+                return .Err(e)
+            }
         }
-    }
-    let code = status_code(greeting.clone())
-    if code != 200 && code != 201 {
-        http.Socket.close(move client.sock)
-        return .Err(oops(6, "NNTP: provider refused service: ${greeting}"))
+        let code = status_code(greeting.clone())
+        if code != 200 && code != 201 {
+            http.Socket.close(move client.sock)
+            return .Err(oops(6, "NNTP: provider refused service: ${greeting}"))
+        }
     }
     .Ok(client)
 }
@@ -707,15 +800,26 @@ pub fn auth(mut c: Client, user: str, pass: str) -> Result<(), NntpError> needs 
     .Ok(())
 }
 
-/// `BODY <message-id>` by Message-ID. 222 carries the article, 430 says the provider does not
-/// have it; every other status is a protocol error. Lines are dot-unstuffed here, because
-/// the transport adds a leading dot to any line that starts with one.
-pub fn body(mut c: Client, id: str) -> Result<Article, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    write_line(mut c, "BODY ${id}\r\n")?
+/// Reads one `BODY` status line and classifies it: 222 carries an article, 430 says the
+/// provider does not have it, anything else is a protocol error.
+fn read_status(mut c: Client, id: str) -> Result<u64, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let status = read_line(mut c)?
     let code = status_code(status.clone())
-    if code == 430 { return .Err(oops(3, "NNTP: article ${id} is missing (430)")) }
-    if code != 222 { return .Err(oops(6, "NNTP: BODY ${id} answered: ${status}")) }
+    if code == 222 { return .Ok(222) }
+    if code == 430 { return .Ok(430) }
+    .Err(oops(6, "NNTP: BODY ${id} answered: ${status}"))
+}
+
+/// `BODY <message-id>`: send the command and read only its status line. Kept apart from the
+/// article body so pipelining can write N commands first and then read N replies in order.
+fn body_status(mut c: Client, id: str) -> Result<u64, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    write_line(mut c, "BODY ${id}\r\n")?
+    read_status(mut c, id.clone())
+}
+
+/// The article lines between a 222 and the terminating `"."`, dot-unstuffed here because
+/// the transport adds a leading dot to any line that starts with one.
+fn body_lines(mut c: Client, id: str) -> Result<Article, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let lines = Vec.new()
     while true {
         let got = read_bytes_line(mut c)?
@@ -730,6 +834,37 @@ pub fn body(mut c: Client, id: str) -> Result<Article, NntpError> needs { std.sy
         lines.push(line)
     }
     .Ok(Article { lines })
+}
+
+/// `BODY <message-id>` by Message-ID. 222 carries the article, 430 says the provider does not
+/// have it; every other status is a protocol error.
+pub fn body(mut c: Client, id: str) -> Result<Article, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let code = body_status(mut c, id.clone())?
+    if code == 430 { return .Err(oops(3, "NNTP: article ${id} is missing (430)")) }
+    body_lines(mut c, id.clone())
+}
+
+/// yEnc-decode an article and hold it to the NZB's byte count and the poster's CRC32.
+fn decode_part(article: Article, id: str, want: u64) -> Result<Vec<u8>, NntpError> {
+    let decoded = decode(article.lines)
+    let part = match decoded {
+        .Ok(p) => p,
+        .Err(why) => {
+            return .Err(oops(18, "article ${id}: ${why}"))
+        }
+    }
+    if part.bytes.len() != want {
+        return .Err(oops(18, "article ${id} decoded ${part.bytes.len()} bytes, NZB says ${want}"))
+    }
+    match part.crc {
+        .Some(expected) => {
+            if crc32(part.bytes.view_of()) != expected {
+                return .Err(oops(32, "article ${id} failed its yEnc CRC32"))
+            }
+        }
+        .None => {}
+    }
+    .Ok(part.bytes)
 }
 
 // ---------------------------------------------------------------- sidecar helpers
@@ -868,82 +1003,306 @@ fn checkpoint(state: str, total: u64, segs: std.sync.Shared<std.sync.Mutex<Vec<b
     persist(state.clone(), baria2.segment.encode(total, Option<str>.None, Option<str>.None, current.view_of()))
 }
 
-/// One article attempt with the connection the worker already holds, or a fresh one when
-/// `held` is empty. Returns the connection to keep: a 430 or a yEnc mismatch leaves the
-/// socket usable, while a transport/protocol failure drops it so the next attempt dials
-/// again. Keeping this in one function is what lets `worker` hold a linear socket without
-/// ever extracting it from its `Option` in place.
-fn fetch_article(
+/// One article to fetch: its index in the NZB, its Message-ID, the byte offset it lands at
+/// and the decoded count the NZB promises.
+pub struct Unit {
+    pub idx: u64,
+    pub id: str,
+    pub start: u64,
+    pub want: u64,
+}
+
+/// What one pipelined `BODY` produced. `code` is 0 for a decoded article, otherwise the exit
+/// code the failure maps to (3 = the provider does not have it, 6 = the stream broke).
+pub struct UnitOutcome {
+    pub bytes: Vec<u8>,
+    pub code: u16,
+    pub message: str,
+}
+
+fn no_bytes(code: u16, message: str) -> UnitOutcome {
+    UnitOutcome { bytes: Vec.new(), code, message: message.clone() }
+}
+
+fn no_outcomes() -> Vec<UnitOutcome> {
+    Vec.new()
+}
+
+/// Connect and authenticate to one provider. The single place a worker opens a connection,
+/// so STARTTLS and AUTHINFO are exercised identically on every path.
+fn open_provider(prov: Provider, pool: Pool, policy: baria2.net.TlsPolicy) -> Result<Client, NntpError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+    let made = connect(prov.host.clone(), prov.port, policy.clone(), pool.starttls)
+    let opened = match made {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let authorized = auth(mut opened, prov.user.clone(), prov.pass.clone())
+    match authorized {
+        .Ok(_) => .Ok(opened),
+        .Err(e) => {
+            close_client(move opened)
+            .Err(e)
+        }
+    }
+}
+
+/// One article attempt against provider `p`, reusing `held` only when it belongs to that
+/// provider: a client authenticated to one server must never be pointed at another, so a
+/// client from a different provider is closed instead.
+fn attempt_once(
     move held: Option<Client>,
-    host: str,
-    port: u16,
-    user: str,
-    pass: str,
+    held_idx: u64,
+    pool: Pool,
+    p: u64,
     policy: baria2.net.TlsPolicy,
     article_id: str,
     want: u64,
-) -> (Option<Client>, Result<Vec<u8>, NntpError>) needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let c = match held {
-        .Some(v) => v,
-        .None => {
-            let made = connect(host.clone(), port, policy.clone())
-            let opened = match made {
-                .Ok(v) => v,
-                .Err(e) => return (Option.None, .Err(e)),
-            }
-            let authorized = auth(mut opened, user.clone(), pass.clone())
-            match authorized {
-                .Ok(_) => {}
-                .Err(e) => {
-                    close_client(move opened)
-                    return (Option.None, .Err(e))
-                }
-            }
-            opened
+) -> (Option<Client>, Result<Vec<u8>, NntpError>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+    // A held client is only reusable against the provider it authenticated to; one that
+    // belongs elsewhere is closed rather than pointed at a foreign server.
+    if p == held_idx {
+        match held {
+            .Some(c) => { return article_over(move c, article_id.clone(), want) }
+            .None => {}
+        }
+    } else {
+        match held {
+            .Some(c) => close_client(move c),
+            .None => {}
         }
     }
-    let fetched = body(mut c, article_id.clone())
-    let article = match fetched {
-        .Ok(a) => a,
-        .Err(e) => {
-            // 430 is an answer from a live connection; every other failure is the socket.
-            if e.code == 3 { return (Option.Some(c), .Err(e)) }
-            close_client(move c)
-            return (Option.None, .Err(e))
-        }
+    let made = open_provider(pool.providers[p].clone(), pool.clone(), policy.clone())
+    match made {
+        .Ok(c) => article_over(move c, article_id.clone(), want),
+        .Err(e) => (Option.None, .Err(e)),
     }
-    let decoded = decode(article.lines)
-    let part = match decoded {
-        .Ok(p) => p,
-        .Err(why) => {
-            return (Option.Some(c), .Err(oops(18, "article ${article_id}: ${why}")))
-        }
-    }
-    if part.bytes.len() != want {
-        return (Option.Some(c), .Err(oops(18, "article ${article_id} decoded ${part.bytes.len()} bytes, NZB says ${want}")))
-    }
-    match part.crc {
-        .Some(expected) => {
-            if crc32(part.bytes.view_of()) != expected {
-                // A truncated/mis-encoded article is worth another request, but the socket
-                // is not at fault: keep it for the retry.
-                return (Option.Some(c), .Err(oops(32, "article ${article_id} failed its yEnc CRC32")))
-            }
-        }
-        .None => {}
-    }
-    (Option.Some(c), .Ok(part.bytes))
 }
 
-/// A worker pulls article indices from the shared queue and keeps one authenticated
-/// connection for all of them (persistent connections, RFC 3977). An article is retried up
-/// to `--max-tries`; a dropped socket is re-established by the helper, not per article.
+/// One `BODY` on a live connection, then the yEnc check. The connection is kept when the
+/// failure is about the article (430, a yEnc mismatch) and dropped when it is the socket.
+fn article_over(move c: Client, article_id: str, want: u64) -> (Option<Client>, Result<Vec<u8>, NntpError>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let got = body(mut c, article_id.clone())
+    match got {
+        .Ok(article) => {
+            let decoded = decode_part(article, article_id.clone(), want)
+            match decoded {
+                .Ok(bytes) => (Option.Some(c), .Ok(bytes)),
+                .Err(e) => {
+                    // A yEnc/size failure is about the article, not the socket: the
+                    // connection stays usable, so keep it for the next unit.
+                    (Option.Some(c), .Err(e))
+                }
+            }
+        }
+        .Err(e) => {
+            // 430 is an answer from a live connection; every other failure is the socket.
+            if e.code == 3 { (Option.Some(c), .Err(e)) } else { close_client(move c); (Option.None, .Err(e)) }
+        }
+    }
+}
+
+/// The strictly sequential path (`--nntp-pipeline=1`, the default): one article at a time,
+/// every provider in order, `--max-tries` attempts. A 430 or a connection/auth failure moves
+/// to the next provider before the attempt is counted as failed, so the run exits 3 only when
+/// every provider answered 430 and 6 when none could be reached.
+fn sequential_unit(
+    move held: Option<Client>,
+    held_idx: u64,
+    pool: Pool,
+    policy: baria2.net.TlsPolicy,
+    fd: std.os.Fd,
+    segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>,
+    counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>,
+    unit: Unit,
+    retry: baria2.worker.Retry,
+    conn: u64,
+) -> (Option<Client>, u64, Option<(u16, str)>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let client = held
+    let client_idx = held_idx
+    let nprov = pool.providers.len()
+    let max_tries = if retry.max_tries == 0 { 1 } else { retry.max_tries }
+    let outcome: Option<(u16, str)> = Option.None
+    let attempt: u64 = 0
+    while attempt < max_tries {
+        if attempt > 0 { baria2.backoff.sleep_with(retry.retry_wait_ms, attempt) }
+        attempt += 1
+        let saved = false
+        let stop_now = false
+        let write_error: Option<(u16, str)> = Option.None
+        let hard_error: Option<(u16, str)> = Option.None
+        let missing = false
+        let unreachable = false
+        let unreachable_msg = "NNTP: no provider could be reached".clone()
+        let tried: u64 = 0
+        // Strict provider order: every article is asked of provider 0 first, so the primary
+        // stays the primary and the backup only fills the gaps.
+        while tried < nprov && !saved && !stop_now {
+            let p = tried
+            let made = attempt_once(move client, client_idx, pool.clone(), p, policy.clone(), unit.id.clone(), unit.want)
+            client = made.0
+            client_idx = p
+            match made.1 {
+                .Ok(bytes) => {
+                    let wrote: Result<u64, NntpError> = try {
+                        .Ok(std.sys.Fs.write_at(fd, unit.start, bytes.view_of())?)
+                    } catch { _ => .Err(oops(9, "cannot write article ${unit.id} at ${unit.start}")) }
+                    match wrote {
+                        .Ok(_) => {
+                            mark_done(segs, unit.idx, unit.want)
+                            baria2.progress.add_worker_bytes(counters, conn, unit.want)
+                            baria2.progress.finish_segment(counters)
+                            saved = true
+                        }
+                        .Err(e) => {
+                            write_error = Option.Some((e.code, e.message.clone()))
+                            stop_now = true
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if e.code == 3 {
+                        missing = true
+                    } else if e.code == 6 {
+                        unreachable = true
+                        unreachable_msg = e.message.clone()
+                    } else {
+                        hard_error = Option.Some((e.code, e.message.clone()))
+                        stop_now = true
+                    }
+                }
+            }
+            tried += 1
+        }
+        if saved {
+            outcome = Option.None
+            break
+        }
+        if write_error.is_some() {
+            outcome = write_error.clone()
+            break
+        }
+        if hard_error.is_some() {
+            outcome = hard_error.clone()
+        } else if unreachable {
+            outcome = Option.Some((6, unreachable_msg.clone()))
+        } else if missing {
+            outcome = Option.Some((3, "NNTP: article ${unit.id} is missing on every provider (430)".clone()))
+        }
+    }
+    (client, client_idx, outcome)
+}
+
+/// One pipelined round: write up to `units.len()` `BODY` commands, then read the replies in
+/// order, which is the order the provider answers them. A 430 is a complete answer and keeps
+/// the stream in sync; a broken stream marks every unread unit as failed so the caller can
+/// retry them elsewhere instead of trusting the remaining replies.
+fn pipeline_round(move c: Client, units: Vec<Unit>) -> (Option<Client>, Vec<UnitOutcome>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let outcomes = Vec.new()
+    let sent = true
+    let i: u64 = 0
+    while i < units.len() {
+        let asked = write_line(mut c, "BODY ${units[i].id}\r\n")
+        match asked {
+            .Ok(_) => {}
+            .Err(_) => { sent = false }
+        }
+        if !sent { break }
+        i += 1
+    }
+    if !sent {
+        close_client(move c)
+        let k: u64 = 0
+        while k < units.len() {
+            outcomes.push(no_bytes(6, "NNTP: could not write the pipelined commands"))
+            k += 1
+        }
+        return (Option.None, outcomes)
+    }
+    let alive = true
+    let j: u64 = 0
+    while j < units.len() {
+        if !alive {
+            outcomes.push(no_bytes(6, "NNTP: the pipelined connection dropped"))
+            j += 1
+            continue
+        }
+        let status = read_status(mut c, units[j].id.clone())
+        match status {
+            .Ok(code) => {
+                if code == 222 {
+                    let article = body_lines(mut c, units[j].id.clone())
+                    match article {
+                        .Ok(a) => {
+                            let decoded = decode_part(a, units[j].id.clone(), units[j].want)
+                            match decoded {
+                                .Ok(bytes) => outcomes.push(UnitOutcome { bytes, code: 0, message: "".clone() }),
+                                .Err(e) => outcomes.push(no_bytes(e.code, e.message.clone())),
+                            }
+                        }
+                        .Err(e) => {
+                            outcomes.push(no_bytes(e.code, e.message.clone()))
+                            alive = false
+                        }
+                    }
+                } else {
+                    outcomes.push(no_bytes(3, "NNTP: article ${units[j].id} is missing (430)".clone()))
+                }
+            }
+            .Err(e) => {
+                outcomes.push(no_bytes(e.code, e.message.clone()))
+                alive = false
+            }
+        }
+        j += 1
+    }
+    if alive {
+        (Option.Some(c), outcomes)
+    } else {
+        close_client(move c)
+        (Option.None, outcomes)
+    }
+}
+
+/// A connection for a pipelined round: the one already held, or the first provider that
+/// answers. Every provider failing here is exit 6 — nothing could be reached at all.
+fn ensure_client(
+    move held: Option<Client>,
+    held_idx: u64,
+    pool: Pool,
+    policy: baria2.net.TlsPolicy,
+) -> (Option<Client>, u64, Option<NntpError>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+    match held {
+        .Some(c) => (Option.Some(c), held_idx, Option.None),
+        .None => {
+            let n = pool.providers.len()
+            let last = oops(6, "NNTP: no provider could be reached")
+            let i: u64 = 0
+            while i < n {
+                let p = i
+                let made = open_provider(pool.providers[p].clone(), pool.clone(), policy.clone())
+                match made {
+                    .Ok(c) => return (Option.Some(c), p, Option.None),
+                    .Err(e) => { last = e },
+                }
+                i += 1
+            }
+            (Option.None, 0, Option.Some(last))
+        }
+    }
+}
+
+fn push_failure(errors: std.sync.Shared<std.sync.Mutex<Vec<(u16, str)>>>, code: u16, message: str) {
+    std.sync.Shared.with_mutex(errors, { mut v => { v.push((code, message.clone())) } })
+}
+
+/// A worker pulls article indices from the shared queue and runs them over the provider list,
+/// keeping one authenticated connection per provider it is currently served by (persistent
+/// connections, RFC 3977). With `--nntp-pipeline` above 1 a connection carries several `BODY`
+/// commands at once; an article is retried up to `--max-tries` and, for 430 or a
+/// connection/auth failure, on the next provider before the run fails.
 fn worker(
     part: str,
-    host: str,
-    port: u16,
-    user: str,
-    pass: str,
+    pool: Pool,
     ids: Vec<str>,
     policy: baria2.net.TlsPolicy,
     move queue: std.sync.Shared<std.sync.Mutex<u64>>,
@@ -960,7 +1319,7 @@ fn worker(
     let fd = match fd_open {
         .Ok(f) => f,
         .Err(e) => {
-            std.sync.Shared.with_mutex(errors, { mut v => { v.push((e.code, e.message.clone())) } })
+            push_failure(errors, e.code, e.message.clone())
             baria2.progress.fail_with(counters, e.code.to_u64())
             std.sync.Shared.release_mutex(move queue)
             std.sync.Shared.release_mutex(move segs)
@@ -973,64 +1332,129 @@ fn worker(
 
     baria2.progress.conn_begin(counters, id)
     let client: Option<Client> = Option.None
-    let max_tries = if retry.max_tries == 0 { 1 } else { retry.max_tries }
+    let client_idx: u64 = 0
+    let depth = if pool.pipeline > 1 { pool.pipeline } else { 1 }
     while true {
         if baria2.progress.stop_requested(counters) { break }
-        let idx = std.sync.Shared.with_mutex(queue, { mut c => {
-            let v = c
-            c += 1
-            v
-        } })
-        if idx >= nseg { break }
-        let seg = match segment_at(segs, idx) {
-            .Some(s) => s,
-            .None => break,
-        }
-        let article_id = ids[idx].clone()
-        let want = seg.end - seg.start + 1
-        if seg.done >= want {
-            // A unit a previous run finished still has to be reported to the completion
-            // counter: the poll loop counts finished units, so silently skipping one waits
-            // forever on work nobody will pull again (B-03's resume rule).
-            baria2.progress.finish_segment(counters)
-            continue
-        }
-        let attempt: u64 = 0
-        let outcome: Option<(u16, str)> = Option.None
-        while attempt < max_tries {
-            if attempt > 0 { baria2.backoff.sleep_with(retry.retry_wait_ms, attempt) }
-            attempt += 1
-            let (next, fetched) = fetch_article(move client, host.clone(), port, user.clone(), pass.clone(), policy.clone(), article_id.clone(), want)
-            client = next
-            match fetched {
-                .Ok(bytes) => {
-                    let wrote: Result<u64, NntpError> = try {
-                        .Ok(std.sys.Fs.write_at(fd, seg.start, bytes.view_of())?)
-                    } catch { _ => .Err(oops(9, "cannot write article ${article_id} at ${seg.start}")) }
-                    match wrote {
-                        .Ok(_) => {
-                            mark_done(segs, idx, want)
-                            baria2.progress.add_worker_bytes(counters, id, want)
+        // Plan one round: one unit when sequential, up to `depth` when pipelining.
+        let batch: Vec<Unit> = Vec.new()
+        let pulling = true
+        while pulling && batch.len() < depth {
+            let idx = std.sync.Shared.with_mutex(queue, { mut c => {
+                let v = c
+                c += 1
+                v
+            } })
+            if idx >= nseg {
+                pulling = false
+            } else {
+                match segment_at(segs, idx) {
+                    .Some(s) => {
+                        let want = s.end - s.start + 1
+                        if s.done >= want {
+                            // A unit a previous run finished still has to be reported to the
+                            // completion counter: the poll loop counts finished units, so
+                            // silently skipping one waits forever on work nobody will pull.
                             baria2.progress.finish_segment(counters)
-                            outcome = Option.None
-                            break
-                        }
-                        .Err(e) => {
-                            outcome = Option.Some((e.code, e.message.clone()))
-                            break
+                        } else {
+                            batch.push(Unit { idx, id: ids[idx].clone(), start: s.start, want })
                         }
                     }
-                }
-                .Err(e) => {
-                    // The attempt budget is honoured for every failure, including 430: a
-                    // provider's spool glitch is transient even though the status is final.
-                    outcome = Option.Some((e.code, e.message.clone()))
+                    .None => { pulling = false }
                 }
             }
         }
-        match outcome {
+        if batch.len() == 0 { break }
+        if batch.len() == 1 {
+            let unit = batch[0].clone()
+            let made = sequential_unit(move client, client_idx, pool.clone(), policy.clone(), fd, segs, counters, unit, retry.clone(), id)
+            let (conn, where, trouble) = made
+            client = conn
+            client_idx = where
+            match trouble.clone() {
+                .Some((code, message)) => {
+                    push_failure(errors, code, message.clone())
+                    baria2.progress.fail_with(counters, code.to_u64())
+                    break
+                }
+                .None => {}
+            }
+            continue
+        }
+        // Pipelined round: one connection, `batch.len()` BODY commands in flight.
+        let secured = ensure_client(move client, client_idx, pool.clone(), policy.clone())
+        let (ready, where, trouble) = secured
+        client_idx = where
+        if trouble.is_some() {
+            let e = trouble.clone().unwrap_or(oops(6, "NNTP: no provider could be reached"))
+            push_failure(errors, e.code, e.message.clone())
+            baria2.progress.fail_with(counters, e.code.to_u64())
+            // Both linear slots have to be consumed before leaving: `client` went into
+            // ensure_client, and the connection it handed back (if any) is not wanted.
+            match ready {
+                .Some(c) => close_client(move c),
+                .None => {}
+            }
+            client = Option.None
+            break
+        }
+        let round: (Option<Client>, Vec<UnitOutcome>) = match ready {
+            .Some(c) => pipeline_round(move c, batch.clone()),
+            .None => (Option.None, no_outcomes()),
+        }
+        let (conn, results) = round
+        client = conn
+        let give_up: Option<(u16, str)> = Option.None
+        let retry_units: Vec<Unit> = Vec.new()
+        let r: u64 = 0
+        while r < results.len() {
+            let out = results[r].clone()
+            let unit = batch[r].clone()
+            if out.code == 0 {
+                let wrote: Result<u64, NntpError> = try {
+                    .Ok(std.sys.Fs.write_at(fd, unit.start, out.bytes.view_of())?)
+                } catch { _ => .Err(oops(9, "cannot write article ${unit.id} at ${unit.start}")) }
+                match wrote {
+                    .Ok(_) => {
+                        mark_done(segs, unit.idx, unit.want)
+                        baria2.progress.add_worker_bytes(counters, id, unit.want)
+                        baria2.progress.finish_segment(counters)
+                    }
+                    .Err(e) => { give_up = Option.Some((e.code, e.message.clone())) }
+                }
+            } else if out.code == 3 || out.code == 6 || out.code == 7 {
+                // A 430 inside the pipeline and a dropped stream are both "ask again,
+                // elsewhere": the failover path owns this unit from here.
+                retry_units.push(unit.clone())
+            } else {
+                give_up = Option.Some((out.code, out.message.clone()))
+            }
+            r += 1
+        }
+        match give_up {
             .Some((code, message)) => {
-                std.sync.Shared.with_mutex(errors, { mut v => { v.push((code, message.clone())) } })
+                push_failure(errors, code, message.clone())
+                baria2.progress.fail_with(counters, code.to_u64())
+                break
+            }
+            .None => {}
+        }
+        let k: u64 = 0
+        while k < retry_units.len() && give_up.is_none() {
+            let unit = retry_units[k].clone()
+            let made = sequential_unit(move client, client_idx, pool.clone(), policy.clone(), fd, segs, counters, unit, retry.clone(), id)
+            let (conn, where, trouble) = made
+            client = conn
+            client_idx = where
+            match trouble.clone() {
+                .Some((code, message)) => { give_up = Option.Some((code, message.clone())) }
+                .None => {}
+            }
+            k += 1
+        }
+        match give_up {
+            .Some((code, message)) => {
+                push_failure(errors, code, message.clone())
                 baria2.progress.fail_with(counters, code.to_u64())
                 break
             }
@@ -1052,7 +1476,7 @@ fn worker(
 /// One NZB file: plan one segment per article at its cumulative byte offset (an article is
 /// already a fixed work unit), resume from the sidecar when `-c` finds one, run the fixed
 /// connection pool, then rename the `.part` into place.
-fn download_file(file: NzbFile, index: u64, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, host: str, port: u16, user: str, pass: str) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } {
+fn download_file(file: NzbFile, index: u64, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, pool: Pool) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } {
     let segments = Vec.new()
     let offset: u64 = 0
     let i: u64 = 0
@@ -1163,7 +1587,7 @@ fn download_file(file: NzbFile, index: u64, cfg: baria2.cli.Config, policy: bari
                 let segs = seg_base.share()
                 let q = queue_base.share()
                 let errs = err_base.share()
-                worker(part.clone(), host.clone(), port, user.clone(), pass.clone(), ids.clone(), policy.clone(), move q, move segs, move counters, move errs, k, nseg, retry.clone())
+                worker(part.clone(), pool.clone(), ids.clone(), policy.clone(), move q, move segs, move counters, move errs, k, nseg, retry.clone())
             })
             k += 1
         }
@@ -1227,52 +1651,250 @@ fn download_file(file: NzbFile, index: u64, cfg: baria2.cli.Config, policy: bari
     }
 }
 
-/// Does `argv` name a local NZB? `--nzb=` is explicit; a positional `.nzb` path is the
-/// convenience form. An HTTP `.nzb` URL is not followed in this MVP.
+/// Does `argv` name an NZB? `--nzb=` is explicit; a positional `.nzb` path or an http(s) URL
+/// that ends in `.nzb` is the convenience form.
 pub fn is_nzb_arg(text: str) -> bool {
-    text.ends_with(".nzb") && !text.starts_with("http://") && !text.starts_with("https://")
+    text.ends_with(".nzb")
 }
 
-/// `--nntp-server`: `host` or `host:port`. IPv6 literals may be bracketed, as URLs write them.
-pub fn split_server(spec: str) -> Result<(str, u16), str> {
+fn is_remote(text: str) -> bool {
+    text.starts_with("http://") || text.starts_with("https://")
+}
+
+/// One provider: an NNTP server and the credentials that belong to it. A provider with an
+/// empty `user` falls back to the global `--nntp-user`/`--nntp-pass`.
+pub struct Provider {
+    pub host: str,
+    pub port: u16,
+    pub user: str,
+    pub pass: str,
+}
+
+/// Everything a worker needs to know about the run: the ordered provider list, the transport
+/// mode and the pipeline depth. Plain data, so a `fork` may capture it.
+pub struct Pool {
+    pub providers: Vec<Provider>,
+    pub starttls: bool,
+    pub pipeline: u64,
+}
+
+/// `--nntp-server`: `host`, then optional `:port`, then optional `#user:pass`
+/// (`news.example.net:563#alice:secret`, `news.example.net#bob:pw`). An IPv6 literal keeps
+/// its brackets, so `[::1]:563#u:p` is unambiguous.
+pub fn split_provider(spec: str, fallback_port: u16) -> Result<Provider, str> {
     let text = trim(spec.clone())
     if text.len() == 0 { return .Err("--nntp-server needs a host".clone()) }
-    let colon = NOFIND
-    let i: u64 = 0
-    while i < text.len() {
-        if text.byte(i) == 58 { colon = i }
-        i += 1
+    let hash = find_from(text, "#", 0)
+    let authority = if hash == NOFIND { text.clone() } else { text[0..hash].clone() }
+    let user = ""
+    let pass = ""
+    if hash != NOFIND {
+        let creds = text[hash + 1..].clone()
+        if creds.len() == 0 { return .Err("'#' needs USER:PASS after it".clone()) }
+        let colon = find_from(creds, ":", 0)
+        if colon == NOFIND || colon == 0 {
+            return .Err("provider credentials are USER:PASS".clone())
+        }
+        user = creds[0..colon].clone()
+        pass = creds[colon + 1..].clone()
     }
-    if colon == NOFIND { return .Ok((text.clone(), DEFAULT_PORT)) }
-    let host = text[0..colon].clone()
-    let port_text = text[colon + 1..].clone()
-    if host.len() == 0 { return .Err("--nntp-server has no host".clone()) }
-    let port: Result<u64, ()> = try { .Ok(std.num.parse_u64(port_text.clone())?) } catch { _ => .Err(()) }
+    let split = split_host_port(authority.clone(), fallback_port)
+    match split {
+        .Ok((host, port)) => .Ok(Provider { host, port, user, pass }),
+        .Err(why) => .Err(why),
+    }
+}
+
+fn parse_port(text: str) -> Result<u16, str> {
+    let port: Result<u64, ()> = try { .Ok(std.num.parse_u64(text)?) } catch { _ => .Err(()) }
     match port {
         .Ok(n) => {
             if n == 0 || n > 65535 { return .Err("--nntp-server port must be 1..65535".clone()) }
-            .Ok((host, n.to_u16()))
+            .Ok(n.to_u16())
         }
         .Err(_) => .Err("--nntp-server port is not a number".clone()),
     }
 }
 
-/// Runs an NZB. Exactly one provider is used in this MVP; one pool per file, files in NZB
-/// order. Provider credentials are passed to AUTHINFO only when `--nntp-user` is set.
-pub fn run(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } {
+fn split_host_port(authority: str, fallback: u16) -> Result<(str, u16), str> {
+    if authority.len() == 0 { return .Err("--nntp-server needs a host".clone()) }
+    if authority.byte(0) == 91 {
+        let close = find_from(authority, "]", 0)
+        if close == NOFIND { return .Err("unterminated IPv6 literal".clone()) }
+        let host = authority[0..close + 1].clone()
+        let after = authority[close + 1..].clone()
+        if after.len() == 0 { return .Ok((host, fallback)) }
+        if after.byte(0) != 58 { return .Err("a provider port follows ':'".clone()) }
+        let port = parse_port(after[1..].clone())
+        return match port {
+            .Ok(n) => .Ok((host, n)),
+            .Err(why) => .Err(why),
+        }
+    }
+    let colon = find_from(authority, ":", 0)
+    if colon == NOFIND { return .Ok((authority.clone(), fallback)) }
+    let host = authority[0..colon].clone()
+    if host.len() == 0 { return .Err("--nntp-server has no host".clone()) }
+    let port = parse_port(authority[colon + 1..].clone())
+    match port {
+        .Ok(n) => .Ok((host, n)),
+        .Err(why) => .Err(why),
+    }
+}
+
+/// Fetches an NZB over HTTP(S) with the project's own plumbing: proxy selection per scheme,
+/// `--http-user`/`--http-passwd` (and `.netrc`), `--header`, the User-Agent, `--max-tries`
+/// and the CA policy all come from the same path a payload download uses.
+fn fetch_nzb(source: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> Result<Vec<u8>, NntpError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(source.clone())?) } catch { _ => .Err(()) }
+    let u = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return .Err(oops(3, "NZB URL '${source}' is not a usable http(s) URL")),
+    }
+    let creds = baria2.auth.for_url(cfg.clone(), u.host.clone())
+    let retry = baria2.download.retry_from(cfg.clone())
+    let ua = baria2.download.effective_ua(cfg.clone())
+    let fetched = baria2.worker.fetch(move u, "GET", Vec.new(), cfg.headers.clone(), ua, policy.clone(), creds, retry)
+    let reply = match fetched {
+        .Ok(r) => r,
+        .Err(f) => {
+            // 3 is the URL-level code (not found, refused, malformed); a TLS/DNS failure
+            // keeps the network code (6) every other download uses.
+            return .Err(oops(f.code, "NZB fetch '${source}': ${f.message}"))
+        }
+    }
+    let status = reply.head.status
+    if status != 200 {
+        baria2.http.close_reply(move reply)
+        return .Err(oops(3, "NZB fetch '${source}' answered HTTP ${status}"))
+    }
+    let head = reply.head.clone()
+    let reader = reply.reader
+    let body = std.bytes.Bytes.with_capacity(65536)
+    let size = baria2.http.read_body_all(mut reader, mut body, head.clone(), NZB_CAP)
+    baria2.net.close_reader(move reader)
+    match size {
+        .Some(_) => {}
+        .None => { return .Err(oops(3, "reading the NZB from '${source}' failed (or it is over 16 MiB)")) }
+    }
+    .Ok(body.into_vec())
+}
+
+/// A value the command line/config supplied, else its environment variable. `std.sys.Env` is
+/// not shareable, so this is only ever reached from the orchestrator, never a fork worker.
+fn env_or(value: Option<str>, name: str) -> str needs { std.sys.Env } {
+    match value {
+        .Some(v) => {
+            if v.len() > 0 { v.clone() } else { std.sys.Env.var_non_empty(name) ?? "".clone() }
+        }
+        .None => std.sys.Env.var_non_empty(name) ?? "".clone(),
+    }
+}
+
+/// Resolves the ordered provider list: `--nntp-server` flags (or config keys), else the
+/// comma-separated `BARIA2_NNTP_SERVER`. Credentials are the provider's own `#user:pass`,
+/// else `--nntp-user`/`--nntp-pass` (flag, then config), else `BARIA2_NNTP_USER`/`_PASS`.
+fn resolve_pool(cfg: baria2.cli.Config) -> Result<Pool, str> needs { std.sys.Env } {
+    let specs = Vec.new()
+    let i: u64 = 0
+    while i < cfg.nntp_servers.len() {
+        specs.push(cfg.nntp_servers[i].clone())
+        i += 1
+    }
+    if specs.len() == 0 {
+        match std.sys.Env.var_non_empty("BARIA2_NNTP_SERVER") {
+            .Some(v) => {
+                let parts = v.split(",")
+                let k: u64 = 0
+                while k < parts.len() {
+                    let one = trim(parts[k].clone())
+                    if one.len() > 0 { specs.push(one) }
+                    k += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    if specs.len() == 0 {
+        return .Err("an NZB download needs --nntp-server=HOST[:PORT][#USER:PASS] (or BARIA2_NNTP_SERVER)".clone())
+    }
+    if specs.len() > MAX_PROVIDERS {
+        return .Err("--nntp-server takes at most ${MAX_PROVIDERS} providers (${specs.len()} given)".clone())
+    }
+    let user = env_or(cfg.nntp_user.clone(), "BARIA2_NNTP_USER")
+    let pass = env_or(cfg.nntp_pass.clone(), "BARIA2_NNTP_PASS")
+    if user.len() == 0 && pass.len() > 0 {
+        return .Err("--nntp-pass needs --nntp-user (or BARIA2_NNTP_USER)".clone())
+    }
+    // A STARTTLS provider without a written port is 119; implicit TLS stays 563.
+    let fallback: u16 = if cfg.nntp_starttls { STARTTLS_PORT } else { DEFAULT_PORT }
+    let providers = Vec.new()
+    let k: u64 = 0
+    while k < specs.len() {
+        let parsed = split_provider(specs[k].clone(), fallback)
+        match parsed {
+            .Ok(p) => {
+                let own = p.user.len() > 0
+                let who = if own { p.user.clone() } else { user.clone() }
+                let secret = if own { p.pass.clone() } else { pass.clone() }
+                providers.push(Provider { host: p.host, port: p.port, user: who, pass: secret })
+            }
+            .Err(why) => {
+                return .Err("--nntp-server '${specs[k]}': ${why}".clone())
+            }
+        }
+        k += 1
+    }
+    let pipeline = if cfg.nntp_pipeline > 1 { std.num.min(cfg.nntp_pipeline, MAX_PIPELINE) } else { 1 }
+    .Ok(Pool { providers, starttls: cfg.nntp_starttls, pipeline })
+}
+
+/// Runs an NZB: fetch it (a path, or an http(s) URL through the HTTP plumbing), then one pool
+/// per file, files in NZB order, over the provider list in order.
+pub fn run(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } {
     let source = match cfg.nzb_file.clone() {
         .Some(v) => v,
         .None => if cfg.urls.len() > 0 { cfg.urls[0].clone() } else { "".clone() },
     }
-    if source.len() == 0 || source.starts_with("http://") || source.starts_with("https://") {
-        std.sys.Stdio.eprintln("baria2: NNTP needs a local .nzb file (NZB over HTTP is not implemented)")
+    if source.len() == 0 {
+        std.sys.Stdio.eprintln("baria2: NNTP needs a local .nzb path or an http(s) .nzb URL")
         return 2
     }
-    let text: Result<str, ()> = try { .Ok(std.sys.Fs.read_text(source.clone())?) } catch { _ => .Err(()) }
-    let body = match text {
+    let policy = match baria2.download.policy_from(cfg.clone()) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("baria2: cannot read --ca-certificate")
+            return 2
+        }
+    }
+    let remote = is_remote(source.clone())
+    let bytes: Result<Vec<u8>, NntpError> = if remote {
+        // A URL is a URL: --disable-ipv6 refuses a bracketed literal here with exit 3,
+        // exactly as it does for a payload.
+        if cfg.disable_ipv6 && baria2.download.v6_literal_url(source.clone()) {
+            std.sys.Stdio.eprintln("baria2: --disable-ipv6 refuses an IPv6 literal URL: ${source}")
+            return 3
+        }
+        fetch_nzb(source.clone(), cfg.clone(), policy.clone())
+    } else {
+        let read: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(source.clone())?) } catch { _ => .Err(()) }
+        match read {
+            .Ok(b) => .Ok(b),
+            .Err(_) => .Err(oops(2, "cannot read NZB '${source}'")),
+        }
+    }
+    let content = match bytes {
+        .Ok(b) => b,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("baria2: ${e.message}")
+            return e.code
+        }
+    }
+    let decoded: Result<str, ()> = try { .Ok(std.text.from_utf8_slice(content.view_of())?) } catch { _ => .Err(()) }
+    let body = match decoded {
         .Ok(t) => t,
         .Err(_) => {
-            std.sys.Stdio.eprintln("baria2: cannot read NZB '${source}'")
+            std.sys.Stdio.eprintln("baria2: NZB '${source}' is not valid UTF-8")
             return 2
         }
     }
@@ -1283,30 +1905,10 @@ pub fn run(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.s
             return 2
         }
     }
-    let server = match cfg.nntp_server.clone() {
-        .Some(v) => v,
-        .None => {
-            std.sys.Stdio.eprintln("baria2: an NZB download needs --nntp-server=<host[:port]>")
-            return 2
-        }
-    }
-    let (host, port) = match split_server(server.clone()) {
+    let pool = match resolve_pool(cfg.clone()) {
         .Ok(p) => p,
         .Err(why) => {
             std.sys.Stdio.eprintln("baria2: ${why}")
-            return 2
-        }
-    }
-    let user = cfg.nntp_user.clone() ?? ""
-    let pass = cfg.nntp_pass.clone() ?? ""
-    if user.len() == 0 && pass.len() > 0 {
-        std.sys.Stdio.eprintln("baria2: --nntp-pass without --nntp-user")
-        return 2
-    }
-    let policy = match baria2.download.policy_from(cfg.clone()) {
-        .Ok(p) => p,
-        .Err(_) => {
-            std.sys.Stdio.eprintln("baria2: cannot read --ca-certificate")
             return 2
         }
     }
@@ -1325,12 +1927,15 @@ pub fn run(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.s
         return 2
     }
     if !cfg.quiet {
-        std.sys.Stdio.eprintln("baria2: NZB ${source}: ${nzb.files.len()} file(s), provider ${host}:${port}, ${std.num.min(cfg.nntp_connections, MAX_CONNECTIONS)} connection(s)")
+        let first = pool.providers[0]
+        let mode = if pool.starttls { "STARTTLS" } else { "implicit TLS" }
+        let pipe = if pool.pipeline > 1 { ", pipeline ${pool.pipeline}" } else { "" }
+        std.sys.Stdio.eprintln("baria2: NZB ${source}: ${nzb.files.len()} file(s), ${pool.providers.len()} provider(s) (${first.host}:${first.port}, ${mode}${pipe}), ${std.num.min(cfg.nntp_connections, MAX_CONNECTIONS)} connection(s)")
     }
     let worst: u16 = 0
     let i: u64 = 0
     while i < nzb.files.len() {
-        let code = download_file(nzb.files[i].clone(), i, cfg.clone(), policy.clone(), host.clone(), port, user.clone(), pass.clone())
+        let code = download_file(nzb.files[i].clone(), i, cfg.clone(), policy.clone(), pool.clone())
         if code != 0 { return code }
         worst = code
         i += 1
