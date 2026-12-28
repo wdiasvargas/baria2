@@ -1,0 +1,93 @@
+namespace baria2.cache
+
+/// B-26: an enabled cache answers a stored digest and moves exactly one counter; a disabled one
+/// answers nothing and leaves the counters alone, so `--disk-cache=0` is truly off.
+test "a disabled cache neither stores nor counts" {
+    let c = new(0)
+    assert !enabled(c)
+    put(mut c, "k", "hex")
+    let got = get(mut c, "k")
+    match got {
+        .Some(_) => assert false,
+        .None => {}
+    }
+    assert stats(c).hits == 0
+    assert stats(c).misses == 0
+    assert stats(c).entries == 0
+    assert stats(c).bytes == 0
+}
+
+/// A miss is counted once per lookup; a second lookup of the key that was stored in between is
+/// a hit, and the digest comes back byte for byte.
+test "hits and misses follow the stored keys" {
+    let c = new(4096)
+    let got = get(mut c, "a")
+    match got {
+        .Some(_) => assert false,
+        .None => {}
+    }
+    put(mut c, "a", "aaaa")
+    let again = get(mut c, "a")
+    let value = match again {
+        .Some(v) => v,
+        .None => {
+            assert false
+            "".clone()
+        }
+    }
+    assert value == "aaaa"
+    assert stats(c).hits == 1
+    assert stats(c).misses == 1
+    assert stats(c).entries == 1
+}
+
+/// The cap is over the bytes the entries occupy, never over the payload: storing more distinct
+/// keys than fit evicts the oldest until the sum is back under the ceiling.
+test "the byte cap evicts the oldest entries" {
+    let c = new(400)
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let i: u64 = 0
+    while i < 20 {
+        put(mut c, "key-${i}", hex.clone())
+        i += 1
+    }
+    let s = stats(c)
+    assert s.bytes <= 400
+    assert s.entries > 0
+    // The newest key must still be there; the first one must have been evicted.
+    let newest = get(mut c, "key-19")
+    match newest {
+        .Some(v) => assert v == hex,
+        .None => assert false,
+    }
+    let oldest = get(mut c, "key-0")
+    match oldest {
+        .Some(_) => assert false,
+        .None => {}
+    }
+}
+
+/// Replacing a key does not grow the cache, and `forget` gives its bytes back so a caller can
+/// drop a digest whose bytes it knows were rewritten.
+test "replacement and forget keep the accounting exact" {
+    let c = new(4096)
+    put(mut c, "k", "one")
+    let first = stats(c).bytes
+    put(mut c, "k", "two")
+    assert stats(c).entries == 1
+    assert stats(c).bytes == first
+    forget(mut c, "k")
+    assert stats(c).entries == 0
+    assert stats(c).bytes == 0
+}
+
+/// Keys are built from the file stamp and the range, so two states of the same file can never be
+/// confused.
+test "a key names the file stamp and the range" {
+    let a = key("sha1", "a.bin", (10, 100), 0, 10)
+    let b = key("sha1", "a.bin", (10, 101), 0, 10)
+    let c = key("sha1", "a.bin", (10, 100), 10, 10)
+    assert a != b
+    assert a != c
+    assert a == key("sha1", "a.bin", (10, 100), 0, 10)
+}

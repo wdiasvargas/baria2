@@ -743,27 +743,15 @@ fn exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-fn prepare_part(part: str, total: u64, resumed: bool) -> () needs { std.sys.Fs } fails { baria2.worker.Failure } {
-    let opened: Result<std.os.Fd, baria2.worker.Failure> = try { .Ok(std.sys.Fs.open(part, std.sys.OpenHow.ReadWriteCreate)?) } catch {
-        _ => .Err(baria2.worker.failure_public(9, "cannot create ${part}")),
+fn prepare_part(part: str, total: u64, resumed: bool, mode: str) -> () needs { std.sys.Fs } fails { baria2.worker.Failure } {
+    // B-26: the file's shape before the first byte is a policy, not a write path detail.
+    // `baria2.alloc` refuses the modes this toolchain cannot honour (falloc) at parse time, so
+    // here a failure is always the disk.
+    let made = baria2.alloc.prepare(part, total, mode, resumed)
+    match made {
+        .Ok(_) => {}
+        .Err(e) => fail baria2.worker.failure_public(9, e.why),
     }
-    let fd = match opened {
-        .Ok(f) => f,
-        .Err(e) => fail e,
-    }
-    if !resumed {
-        let trunc: Result<(), baria2.worker.Failure> = try { .Ok(std.sys.Fs.truncate(fd, total)?) } catch {
-            _ => .Err(baria2.worker.failure_public(9, "cannot pre-allocate ${part}")),
-        }
-        match trunc {
-            .Ok(_) => {}
-            .Err(e) => {
-                std.sys.Fs.close_quiet(move fd)
-                fail e
-            }
-        }
-    }
-    std.sys.Fs.close_quiet(move fd)
 }
 
 fn segmented(
@@ -788,6 +776,9 @@ fn segmented(
     // unit layout recorded in the control file so its offsets stay valid.
     let plan = baria2.segment.plan(total, cfg.split, cfg.min_split_size, cfg.max_conn_per_server)
     let resumed = saved.is_some()
+    // B-26: one digest cache per transfer, so a chunk read by the resume check is not read
+    // again by the checkpoint (or vice versa) while the file stamp holds.
+    let cache = baria2.cache.new(cfg.disk_cache)
     // A resumed run keeps the unit layout recorded in the control file so its offsets stay
     // valid, but the bytes it claims to hold are only trusted while the sidecar's per-chunk
     // digests still match the file (B-10). The first chunk that no longer matches is the
@@ -796,7 +787,7 @@ fn segmented(
     // bytes past it are never trusted on a file that has already lied once.
     let (segments, known) = match saved {
         .Some(st) => {
-            let bad = baria2.segment.verify(p.part.clone(), st.chunks.view_of())
+            let bad = baria2.segment.verify(p.part.clone(), st.chunks.view_of(), mut cache)
             if bad.len() > 0 && !cfg.quiet {
                 note(cfg, "baria2: ${bad.len()} chunk(s) of ${p.part} no longer match their digest; re-fetching from the first one")
             }
@@ -811,7 +802,7 @@ fn segmented(
     let conns = std.num.min(plan.connections, nseg)
     let headers = cfg.headers.clone()
     let ua = effective_ua(cfg.clone())
-    prepare_part(p.part, total, resumed)?
+    prepare_part(p.part, total, resumed, cfg.file_allocation.clone())?
 
     // B-20: from here to the end of the poll loop a Ctrl-C is a friendly interrupt. The watcher
     // is opened on this thread *before* the workers are forked — on Linux a watched signal is
@@ -889,7 +880,7 @@ fn segmented(
                 ticks += 1
                 // Persist the control file about twice a second so even `kill -9`
                 // leaves a resumable state, like aria2c does.
-                if ticks == 1 || ticks % 4 == 0 { checkpoint(p, total, meta, seg_base, dig_base) }
+                if ticks == 1 || ticks % 4 == 0 { checkpoint(p, total, meta, seg_base, dig_base, mut cache) }
             }
             if cfg.summary_interval > 0 {
                 let every = cfg.summary_interval * 1000000000
@@ -916,7 +907,7 @@ fn segmented(
     // leave with the project's incomplete code (7) — the same code `--lowest-speed-limit` and
     // the RPC cancel use for a transfer that did not finish.
     if snap.stop {
-        checkpoint(p, total, meta, seg_base, dig_base)
+        checkpoint(p, total, meta, seg_base, dig_base, mut cache)
         std.sync.Shared.release_mutex(move base)
         std.sync.Shared.release_mutex(move seg_base)
         std.sync.Shared.release_mutex(move dig_base)
@@ -940,7 +931,7 @@ fn segmented(
     }
 
     if snap.failed != 0 {
-        checkpoint(p, total, meta, seg_base, dig_base)
+        checkpoint(p, total, meta, seg_base, dig_base, mut cache)
         std.sync.Shared.release_mutex(move base)
         std.sync.Shared.release_mutex(move seg_base)
         std.sync.Shared.release_mutex(move dig_base)
@@ -989,10 +980,10 @@ fn write_stream_state(p: Paths, total: u64, meta: baria2.worker.Meta, done: u64)
 /// Writes the per-segment progress snapshot used by `-c`, sealing a digest for every chunk that
 /// just became complete (B-10). Hashing happens here, on the checkpoint thread, and only for
 /// chunks that are fully on disk, so the sidecar always describes bytes it actually saw.
-fn checkpoint(p: Paths, total: u64, meta: baria2.worker.Meta, segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>, digests: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Chunk>>>) needs { std.sys.Fs } {
+fn checkpoint(p: Paths, total: u64, meta: baria2.worker.Meta, segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>, digests: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Chunk>>>, mut cache: baria2.cache.Cache) needs { std.sys.Fs } {
     let current = std.sync.Shared.with_mutex(segs, { v => v.clone() })
     let known = std.sync.Shared.with_mutex(digests, { v => v.clone() })
-    let sealed = baria2.segment.fresh(p.part.clone(), total, current.view_of(), known.view_of())
+    let sealed = baria2.segment.fresh(p.part.clone(), total, current.view_of(), known.view_of(), mut cache)
     if sealed.len() > 0 {
         std.sync.Shared.with_mutex(digests, { mut v => {
             let i: u64 = 0

@@ -166,11 +166,12 @@ fn open_read(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
 /// Digests for every chunk that is now complete and has none yet. Called from the control-file
 /// checkpoint, so a `kill -9` leaves digests for everything that was already on disk. Each
 /// chunk is hashed once: a chunk already in `known` is never re-read.
-pub fn fresh(part: str, total: u64, segments: [Segment], known: [Chunk]) -> Vec<Chunk> needs { std.sys.Fs } {
+pub fn fresh(part: str, total: u64, segments: [Segment], known: [Chunk], mut cache: baria2.cache.Cache) -> Vec<Chunk> needs { std.sys.Fs } {
     let out = Vec.with_capacity(4)
     let n = count_chunks(total)
     if n == 0 { return out }
     let fd = open_read(part) ?? { return out }
+    let stamp = stamp_of(fd)
     let i: u64 = 0
     // `known` is written and appended in ascending index order, so one cursor keeps this linear
     // instead of a scan per chunk on a file with thousands of them.
@@ -182,8 +183,20 @@ pub fn fresh(part: str, total: u64, segments: [Segment], known: [Chunk]) -> Vec<
             let span = chunk_span(i, total)
             let len0 = span.end - span.start + 1
             if covered(segments, span.start, len0) {
-                match hash_at(fd, span.start, len0) {
-                    .Some(hex) => out.push(Chunk { index: i, offset: span.start, len: len0, hex }),
+                let key = baria2.cache.key("sha256".clone(), part.clone(), stamp, span.start, len0)
+                let cached = baria2.cache.get(mut cache, key)
+                let hex: Option<str> = match cached {
+                    .Some(h) => Option.Some(h),
+                    .None => match hash_at(fd, span.start, len0) {
+                        .Some(h) => {
+                            baria2.cache.put(mut cache, key, h.clone())
+                            Option.Some(h)
+                        }
+                        .None => Option.None,
+                    },
+                }
+                match hex {
+                    .Some(h) => out.push(Chunk { index: i, offset: span.start, len: len0, hex: h }),
                     .None => {}
                 }
             }
@@ -194,10 +207,21 @@ pub fn fresh(part: str, total: u64, segments: [Segment], known: [Chunk]) -> Vec<
     out
 }
 
+/// Size and mtime (ns) of an open file: part of every cache key, so a digest is only ever
+/// answered for the exact file state it was written for.
+fn stamp_of(fd: std.os.Fd) -> (u64, i64) needs { std.sys.Fs } {
+    let st: Result<std.sys.Stat, ()> = try { .Ok(std.sys.Fs.stat_fd(fd)?) } catch { _ => .Err(()) }
+    match st {
+        .Ok(s) => (s.len, s.modified.ns),
+        .Err(_) => (0, 0),
+    }
+}
+
 /// Recorded chunks whose bytes on disk no longer hash to their digest — a torn write, a
 /// truncated file, or a different file under the same path. A chunk that cannot be read at all
-/// counts as bad: a resume re-fetches it instead of trusting it.
-pub fn verify(part: str, chunks: [Chunk]) -> Vec<Chunk> needs { std.sys.Fs } {
+/// counts as bad: a resume re-fetches it instead of trusting it. B-26: with a `--disk-cache`,
+/// a chunk hashed before under the same file stamp is answered without reading it again.
+pub fn verify(part: str, chunks: [Chunk], mut cache: baria2.cache.Cache) -> Vec<Chunk> needs { std.sys.Fs } {
     let bad = Vec.with_capacity(4)
     if chunks.len() == 0 { return bad }
     let opened = open_read(part)
@@ -213,10 +237,26 @@ pub fn verify(part: str, chunks: [Chunk]) -> Vec<Chunk> needs { std.sys.Fs } {
             return bad
         }
     }
+    let stamp = stamp_of(fd)
     let i: u64 = 0
     while i < chunks.len() {
         let c = chunks[i]
-        let matches = match hash_at(fd, c.offset, c.len) {
+        let key = baria2.cache.key("sha256".clone(), part.clone(), stamp, c.offset, c.len)
+        let seen = baria2.cache.get(mut cache, key)
+        let computed: Option<str> = match seen {
+            .Some(hex) => Option.Some(hex),
+            .None => {
+                let got = hash_at(fd, c.offset, c.len)
+                match got {
+                    .Some(hex) => {
+                        baria2.cache.put(mut cache, key, hex.clone())
+                        Option.Some(hex)
+                    }
+                    .None => Option.None,
+                }
+            }
+        }
+        let matches = match computed {
             .Some(hex) => hex == c.hex,
             .None => false,
         }

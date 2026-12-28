@@ -39,6 +39,7 @@ cleanup() {
   [ -n "${RPC_SRV:-}" ] && kill "$RPC_SRV" 2>/dev/null
   [ -n "${B35_OFF_PID:-}" ] && kill "$B35_OFF_PID" 2>/dev/null
   [ -n "${V6_SRV:-}" ] && kill "$V6_SRV" 2>/dev/null
+  [ -n "${B26_SRV:-}" ] && kill "$B26_SRV" 2>/dev/null
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -3699,6 +3700,133 @@ if [ "$B20K_CODE" = 130 ] || [ "$B20K_CODE" = 7 ]; then
 else
   bad "B-20: the second SIGINT exited $B20K_CODE"
 fi
+
+say "== file allocation and digest cache (B-26) =="
+# A second server with a 32 MiB body: a sparse file only stays sparse on APFS above roughly
+# 20 MiB, so the 5 MiB fixture cannot show `trunc` and `prealloc` apart by block count.
+B26_PORT=$(free_port)
+python3 tests/server.py --port "$B26_PORT" --size 33554432 >"$WORK/b26-server.log" 2>&1 &
+B26_SRV=$!
+for _ in $(seq 1 60); do
+  curl -sS -o /dev/null "http://127.0.0.1:$B26_PORT/echo" 2>/dev/null && break
+  sleep 0.1
+done
+B26_BASE="http://127.0.0.1:$B26_PORT"
+curl -sS "$B26_BASE/file.bin" -o "$WORK/b26-ref.bin"
+B26_REF=$(shasum -a 256 "$WORK/b26-ref.bin" | cut -d' ' -f1)
+b26_cmp() { # name file
+  if [ -f "$2" ] && [ "$(shasum -a 256 "$2" | cut -d' ' -f1)" = "$B26_REF" ]; then
+    ok "$1"
+  else
+    bad "$1 (bytes differ)"
+  fi
+}
+b26_bytes() { stat -c %s "$1" 2>/dev/null || stat -f%z "$1"; }
+b26_kb() { python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_blocks * 512 // 1024)' "$1"; }
+
+# The three modes must leave three different file shapes behind an interrupted transfer:
+# `none` only what arrived, `trunc` the full logical length with (almost) no blocks, and
+# `prealloc` the full length with the blocks actually allocated.
+for b26_mode in none trunc prealloc; do
+  B26D="$WORK/b26-$b26_mode"
+  mkdir -p "$B26D"
+  "$BIN" -q -x 2 -s 2 --file-allocation="$b26_mode" -d "$B26D" -o f.bin "$B26_BASE/file.bin?delay=2" >/dev/null 2>&1 &
+  B26P=$!
+  # The probe sleeps 2 s; the body requests sleep too, so nothing is written before ~4 s.
+  sleep 3.4
+  kill -9 "$B26P" 2>/dev/null
+  wait "$B26P" 2>/dev/null
+  if [ ! -f "$B26D/f.bin.part" ]; then
+    bad "B-26: --file-allocation=$b26_mode produced no .part"
+    continue
+  fi
+  B26_SIZE=$(b26_bytes "$B26D/f.bin.part")
+  B26_KB=$(b26_kb "$B26D/f.bin.part")
+  if [ "$b26_mode" = none ]; then
+    if [ "$B26_SIZE" -lt 33554432 ]; then
+      ok "B-26: none leaves only the bytes that arrived (${B26_SIZE})"
+    else
+      bad "B-26: none extended the file to ${B26_SIZE}"
+    fi
+  elif [ "$b26_mode" = trunc ]; then
+    if [ "$B26_SIZE" -eq 33554432 ] && [ "$B26_KB" -lt 8192 ]; then
+      ok "B-26: trunc is a sparse ${B26_SIZE}-byte file using ${B26_KB} KiB"
+    else
+      bad "B-26: trunc gave size ${B26_SIZE}, ${B26_KB} KiB (wanted full size, <8 MiB)"
+    fi
+  else
+    if [ "$B26_SIZE" -eq 33554432 ] && [ "$B26_KB" -ge 30000 ]; then
+      ok "B-26: prealloc allocated ${B26_KB} KiB for a ${B26_SIZE}-byte file"
+    else
+      bad "B-26: prealloc gave size ${B26_SIZE}, ${B26_KB} KiB (wanted full size, >=30 MiB)"
+    fi
+  fi
+  # A resume works under every policy: the sidecar, not the file length, says what is good.
+  "$BIN" -q -x 2 -s 2 -c --file-allocation="$b26_mode" -d "$B26D" -o f.bin "$B26_BASE/file.bin"
+  expect_code "B-26: resume under --file-allocation=$b26_mode" 0 $?
+  b26_cmp "B-26: a resumed $b26_mode download is byte-exact" "$B26D/f.bin"
+done
+
+# A normal download is byte-exact under each policy, and the cache flag changes no content.
+for b26_mode in none trunc prealloc; do
+  B26F="$WORK/b26-full-$b26_mode"
+  "$BIN" -q -x 2 -s 2 --file-allocation="$b26_mode" --disk-cache=1M -d "$B26F" -o f.bin "$B26_BASE/file.bin"
+  expect_code "B-26: a normal download with --file-allocation=$b26_mode --disk-cache=1M" 0 $?
+  b26_cmp "B-26: the $b26_mode download is byte-exact" "$B26F/f.bin"
+done
+
+# falloc cannot keep its promise in this toolchain, so it is refused instead of silently mapped.
+"$BIN" --file-allocation=falloc "$B26_BASE/file.bin" >"$WORK/b26-falloc.log" 2>&1
+expect_code "B-26: --file-allocation=falloc is refused" 2 $?
+if grep -q "fallocate is not available in this toolchain" "$WORK/b26-falloc.log"; then
+  ok "B-26: falloc says fallocate is not available"
+else
+  bad "B-26: falloc was refused without the reason ($(cat "$WORK/b26-falloc.log" | tr '\n' ' '))"
+fi
+for b26_bad in sparse none=1 ""; do
+  "$BIN" "--file-allocation=$b26_bad" "$B26_BASE/file.bin" >/dev/null 2>&1
+  expect_code "B-26: --file-allocation='$b26_bad' is a usage error" 2 $?
+done
+for b26_bad in bogus 12Q; do
+  "$BIN" "--disk-cache=$b26_bad" "$B26_BASE/file.bin" >/dev/null 2>&1
+  expect_code "B-26: --disk-cache=$b26_bad is a usage error" 2 $?
+done
+
+# Both keys come from ~/.baria2.toml, and a refused value there is still exit 2.
+mkdir -p "$WORK/b26cfg/home"
+printf 'file-allocation = "trunc"\ndisk-cache = "2M"\n' > "$WORK/b26cfg/home/.baria2.toml"
+HOME="$WORK/b26cfg/home" "$BIN" -q -x 2 -s 2 -d "$WORK/b26cfg/out" -o f.bin "$B26_BASE/file.bin"
+expect_code "B-26: config file-allocation/disk-cache keys exit 0" 0 $?
+b26_cmp "B-26: the config-mode download is byte-exact" "$WORK/b26cfg/out/f.bin"
+printf 'file-allocation = "falloc"\n' > "$WORK/b26cfg/home/.baria2.toml"
+HOME="$WORK/b26cfg/home" "$BIN" -q "$B26_BASE/file.bin" >/dev/null 2>&1
+expect_code "B-26: config file-allocation=falloc is a usage error" 2 $?
+printf 'disk-cache = "lots"\n' > "$WORK/b26cfg/home/.baria2.toml"
+HOME="$WORK/b26cfg/home" "$BIN" -q "$B26_BASE/file.bin" >/dev/null 2>&1
+expect_code "B-26: config disk-cache=lots is a usage error" 2 $?
+
+# The digest cache is a pure data structure: bounds, eviction and hit/miss counters are proven
+# without a transfer.
+if [ -x "$BLOOD_BIN" ]; then
+  for b26_case in "a disabled cache neither stores nor counts" "hits and misses follow the stored keys" "the byte cap evicts the oldest entries" "replacement and forget keep the accounting exact" "a key names the file stamp and the range"; do
+    if "$BLOOD_BIN" test "baria2.cache.${b26_case}" --engine native > "$WORK/b26-unit.log" 2>&1; then
+      ok "B-26: ${b26_case}"
+    else
+      bad "B-26: ${b26_case}"
+      tail -n 4 "$WORK/b26-unit.log" | sed 's/^/       /'
+    fi
+  done
+  if "$BLOOD_BIN" test "baria2.alloc.the allocation grammar names three modes and refuses falloc" --engine native > "$WORK/b26-unit.log" 2>&1; then
+    ok "B-26: the allocation grammar names three modes and refuses falloc"
+  else
+    bad "B-26: the allocation grammar names three modes and refuses falloc"
+    tail -n 4 "$WORK/b26-unit.log" | sed 's/^/       /'
+  fi
+else
+  say "  skip B-26 unit tests: no blood toolchain at $BLOOD_BIN"
+fi
+kill "$B26_SRV" 2>/dev/null
+B26_SRV=""
 
 say ""
 say "passed: $PASS   failed: $FAIL"

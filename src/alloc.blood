@@ -1,0 +1,74 @@
+namespace baria2.alloc
+
+/// B-26 `--file-allocation`: how the `.part` file is extended before the first byte is written.
+///
+/// - `none`: the file is created empty and the writes extend it as they land.
+/// - `prealloc`: every byte up to the announced length is written as zero, in bounded 1 MiB
+///   steps, so the blocks exist before the transfer starts and a full disk fails at once.
+/// - `trunc`: the file is cut/extended to the announced length with `ftruncate`, which creates a
+///   sparse file: a 100 MiB part reads back as 100 MiB of zeros but occupies almost no blocks.
+/// - `falloc`: aria2's cheap allocation (`fallocate`/`F_PREALLOCATE`) is not in this toolchain's
+///   stdlib, so it is refused by the CLI instead of being mapped onto another mode.
+pub const NONE: str = "none"
+pub const PREALLOC: str = "prealloc"
+pub const TRUNC: str = "trunc"
+
+/// Bytes written per step by `prealloc`: the zeros stay bounded no matter how large the file is.
+const STEP: u64 = 1048576
+
+pub struct AllocError {
+    pub why: str,
+}
+
+fn bad(why: str) -> AllocError {
+    AllocError { why: why.clone() }
+}
+
+/// Canonical mode for a CLI/config value, or the usage error that names what is accepted.
+pub fn parse(text: str) -> Result<str, AllocError> {
+    let value = text.trim()
+    if value == NONE { return .Ok(NONE.clone()) }
+    if value == PREALLOC { return .Ok(PREALLOC.clone()) }
+    if value == TRUNC { return .Ok(TRUNC.clone()) }
+    if value == "falloc" {
+        return .Err(bad("fallocate is not available in this toolchain; use none, prealloc or trunc"))
+    }
+    .Err(bad("expected none, prealloc or trunc"))
+}
+
+/// Creates `path` (never truncating a resumed file) and shapes it according to `mode`. A resumed
+/// `.part` is left exactly as it is: the sidecar, not the length, says which bytes are good.
+pub fn prepare(path: str, total: u64, mode: str, resumed: bool) -> Result<(), AllocError> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWriteCreate)?) } catch { _ => .Err(()) }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(_) => return .Err(bad("cannot create ${path}")),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    if resumed || total == 0 { return .Ok(()) }
+    if mode == PREALLOC {
+        let zeros = Vec.filled(STEP, 0u8)
+        let buf = zeros.view_of()
+        let at: u64 = 0
+        while at < total {
+            let want = std.num.min(STEP, total - at)
+            let wrote: Result<u64, ()> = try { .Ok(std.sys.Fs.write_at(fd, at, buf[0..want])?) } catch { _ => .Err(()) }
+            match wrote {
+                .Ok(n) => {
+                    if n != want { return .Err(bad("cannot pre-allocate ${path}")) }
+                }
+                .Err(_) => return .Err(bad("cannot pre-allocate ${path}")),
+            }
+            at += want
+        }
+        return .Ok(())
+    }
+    if mode == TRUNC {
+        let cut: Result<(), ()> = try { .Ok(std.sys.Fs.truncate(fd, total)?) } catch { _ => .Err(()) }
+        match cut {
+            .Ok(_) => {}
+            .Err(_) => return .Err(bad("cannot pre-allocate ${path}")),
+        }
+    }
+    .Ok(())
+}

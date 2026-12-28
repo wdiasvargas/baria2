@@ -230,6 +230,8 @@ curl -s -X POST -H 'Content-Type: application/json' \
 | `-j, --max-concurrent-downloads=<N>` | 4 | URLs downloaded at the same time |
 | `-i, --input-file=<FILE\|->` | — | read URIs from a file (`-` = stdin) |
 | `--checksum=<TYPE=HEX>` | — | verify the finished file: `sha-1`, `sha-256` or `md5` |
+| `--file-allocation=<none\|prealloc\|trunc>` | prealloc | how the `.part` is extended: `none` = writes extend it, `prealloc` = zero-fill to the length (real blocks), `trunc` = `ftruncate` to the length (sparse). `falloc` is refused because `fallocate` is not in this toolchain's stdlib |
+| `--disk-cache=<SIZE>` | 0 (off) | bytes of an in-memory cache of piece/chunk digests used by verification and scans; same bytes are not hashed twice while the file's size/mtime stamp holds (`8M`, `0` = off) |
 | `--check-integrity=<true\|false>` | false | hash what is already on disk and exit; a torrent's bad pieces are listed |
 | `--hash-check-only=<true\|false>` | false | the same verify-only pass: nothing is downloaded or seeded after the check |
 | `--max-overall-download-limit=<SPEED>` | 0 (off) | cap on total download throughput |
@@ -313,6 +315,8 @@ off).
 | `no-proxy` | `--no-proxy` |
 | `log` | `--log` |
 | `summary-interval` | `--summary-interval` |
+| `file-allocation` | `--file-allocation` |
+| `disk-cache` | `--disk-cache` |
 | `exec` | `--exec` (repeatable: one line per command) |
 
 Example:
