@@ -3,6 +3,13 @@ namespace baria2.dht
 /// Default routers; a real client keeps a node table on disk, this one bootstraps per run.
 pub const ROUTERS: str = "router.bittorrent.com,dht.transmissionbt.com,router.utorrent.com"
 
+/// Kademlia's concurrency parameter: queries in flight per round.
+const ALPHA: u64 = 3
+/// How many candidates a lookup keeps sorted; enough for the k closest and what they return.
+const SHORTLIST: u64 = 64
+/// Rounds in a row that fail to surface a closer node mean the lookup has converged.
+const STALE_ROUNDS: u64 = 3
+
 @derive(std.Show)
 pub struct DhtError {
     pub why: str,
@@ -31,7 +38,8 @@ pub struct Dht {
     pub fd: std.os.Fd,
     pub tokens: Vec<Token>,
     pub id: [u8; 20],
-    pub nodes: Vec<Node>,
+    /// k-buckets of 8, keyed by XOR distance from our own id.
+    pub table: baria2.dhttable.Table,
     pub tx: u8,
     /// Diagnostics: datagrams sent, answers that matched our transaction id, last failure.
     pub sent: u64,
@@ -108,7 +116,7 @@ pub fn start() -> Result<Dht, DhtError> needs { std.sys.Net, std.sys.Random } {
         id[i] = if i < raw.len() { raw[i] } else { 0 }
         i += 1
     }
-    .Ok(Dht { fd, tokens: Vec.new(), id, nodes: Vec.new(), tx: 0, sent: 0, recv: 0, last_error: "" })
+    .Ok(Dht { fd, tokens: Vec.new(), id, table: baria2.dhttable.new_table(id), tx: 0, sent: 0, recv: 0, last_error: "" })
 }
 
 pub fn close(move d: Dht) needs { std.sys.Net } {
@@ -246,8 +254,10 @@ fn matches_tx(raw: [u8], tx: u8) -> bool {
     false
 }
 
-/// Pulls `nodes` and `values` out of a response.
+/// Pulls `id`, `nodes` and `values` out of a response.
 pub struct Answer {
+    /// The responder's own node id, when it sent one: it is a live node worth keeping.
+    pub id: Option<[u8; 20]>,
     pub nodes: Vec<Node>,
     pub peers: Vec<baria2.tracker.Peer>,
     pub token: Option<Vec<u8>>,
@@ -256,7 +266,7 @@ pub struct Answer {
 fn read_answer(move raw: Vec<u8>) -> Answer {
     let nodes: Vec<Node> = Vec.new()
     let peers: Vec<baria2.tracker.Peer> = Vec.new()
-    let empty = Answer { nodes: Vec.new(), peers: Vec.new(), token: Option.None }
+    let empty = Answer { id: Option.None, nodes: Vec.new(), peers: Vec.new(), token: Option.None }
     let parsed = baria2.bencode.parse(raw)
     let doc = match parsed {
         .Ok(d) => d,
@@ -265,7 +275,24 @@ fn read_answer(move raw: Vec<u8>) -> Answer {
     let root = doc.root.clone()
     let r = match baria2.bencode.dict_get(doc, root, "r") {
         .Some(v) => v,
-        .None => return Answer { nodes, peers, token: Option.None },
+        .None => return Answer { id: Option.None, nodes, peers, token: Option.None },
+    }
+    let id: Option<[u8; 20]> = match baria2.bencode.dict_get_str(doc, r.clone(), "id") {
+        .Some(span) => {
+            let raw_id = baria2.bencode.bytes_of(doc, span)
+            if raw_id.len() >= 20 {
+                let out = [0u8; 20]
+                let i: u64 = 0
+                while i < 20 {
+                    out[i] = raw_id[i]
+                    i += 1
+                }
+                Option.Some(out)
+            } else {
+                Option.None
+            }
+        }
+        .None => Option.None,
     }
     let nodes_span = baria2.bencode.dict_get_str(doc, r.clone(), "nodes")
     match nodes_span {
@@ -316,7 +343,35 @@ fn read_answer(move raw: Vec<u8>) -> Answer {
         }
         .None => Option.None,
     }
-    Answer { nodes, peers, token }
+    Answer { id, nodes, peers, token }
+}
+
+fn entry_of(node: Node, now: u64) -> baria2.dhttable.Entry {
+    baria2.dhttable.Entry { id: node.id, host: node.host.clone(), port: node.port, seen: now, fails: 0 }
+}
+
+fn node_of(e: baria2.dhttable.Entry) -> Node {
+    Node { id: e.id, host: e.host.clone(), port: e.port }
+}
+
+fn key_of(node: Node) -> str {
+    "${node.host}:${node.port}"
+}
+
+/// Inserts what a reply handed us; returns how many nodes were new to the table.
+fn remember(mut d: Dht, incoming: Vec<Node>, now: u64) -> u64 {
+    let added: u64 = 0
+    let i: u64 = 0
+    while i < incoming.len() {
+        match incoming.get_cloned(i) {
+            .Some(node) => {
+                if baria2.dhttable.insert(mut d.table, entry_of(node, now)) { added += 1 }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    added
 }
 
 /// Asks the routers who they know, so the first `get_peers` has somewhere to go.
@@ -354,7 +409,16 @@ pub fn bootstrap(mut d: Dht, wait_ms: u64, override: Option<str>) needs { std.sy
         match answer {
             .Some(raw) => {
                 let answer = read_answer(raw)
-                add_nodes(mut d, answer.nodes)
+                let now = std.sys.Clock.now()
+                // The router answered, so it is alive too: keep it, not just what it listed.
+                match answer.id {
+                    .Some(rid) => {
+                        let node = Node { id: rid, host: host.clone(), port }
+                        let _ = baria2.dhttable.insert(mut d.table, entry_of(node, now))
+                    }
+                    .None => {}
+                }
+                let _ = remember(mut d, answer.nodes, now)
             }
             .None => {}
         }
@@ -362,111 +426,288 @@ pub fn bootstrap(mut d: Dht, wait_ms: u64, override: Option<str>) needs { std.sy
     }
 }
 
-fn add_nodes(mut d: Dht, incoming: Vec<Node>) {
+/// Adds a node to the lookup shortlist: sorted by distance, no duplicates, capped.
+/// Returns true when the node was not already known.
+fn push_candidate(mut cands: Vec<Node>, move node: Node, target: [u8; 20]) -> bool {
+    let key = key_of(node)
     let i: u64 = 0
-    while i < incoming.len() {
-        let candidate = incoming[i].clone()
-        if d.nodes.len() < 512 && !d.nodes.contains(candidate.clone()) {
-            d.nodes.push(candidate)
-        }
+    while i < cands.len() {
+        let known = key_of(cands[i]) == key || baria2.dhttable.same(cands[i].id, node.id)
+        if known { return false }
         i += 1
     }
+    let pos = cands.len()
+    let at: u64 = 0
+    while at < cands.len() {
+        if baria2.dhttable.closer(node.id, cands[at].id, target) {
+            pos = at
+            break
+        }
+        at += 1
+    }
+    // Past the shortlist's end the node is of no further use to this lookup.
+    if pos >= SHORTLIST { return false }
+    let placed: Result<(), ()> = try {
+        cands.insert(pos, node)?
+        .Ok(())
+    } catch { _ => .Err(()) }
+    match placed {
+        .Ok(_) => {}
+        .Err(_) => return false,
+    }
+    if cands.len() > SHORTLIST {
+        let trimmed: Result<(), ()> = try {
+            let _gone = cands.pop()?
+            .Ok(())
+        } catch { _ => .Err(()) }
+        match trimmed {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    true
 }
 
-/// XOR distance order: is `a` closer to `target` than `b`?
-fn closer(a: [u8; 20], b: [u8; 20], target: [u8; 20]) -> bool {
+fn has_peer(peers: Vec<baria2.tracker.Peer>, host: str, port: u16) -> bool {
     let i: u64 = 0
-    while i < 20 {
-        let da = a[i] ^ target[i]
-        let db = b[i] ^ target[i]
-        if da != db { return da < db }
+    while i < peers.len() {
+        if peers[i].host == host && peers[i].port == port { return true }
         i += 1
     }
     false
 }
 
-/// Keeps `list` sorted by distance to `target` (insertion sort; the list stays small).
-fn insert_sorted(mut list: Vec<Node>, move node: Node, target: [u8; 20]) {
-    let pos = list.len()
+/// Keeps one token per node: the freshest one is the only one worth using.
+fn keep_token(mut d: Dht, host: str, port: u16, move token: Vec<u8>) {
     let i: u64 = 0
-    while i < list.len() {
-        if closer(node.id, list[i].id, target) {
-            pos = i
-            break
+    while i < d.tokens.len() {
+        if d.tokens[i].host == host && d.tokens[i].port == port {
+            d.tokens[i].token = token
+            return
         }
         i += 1
     }
-    let placed: Result<(), ()> = try {
-        list.insert(pos, node)?
-        .Ok(())
-    } catch { _ => .Err(()) }
-    match placed {
-        .Ok(_) => {}
-        .Err(_) => {}
+    if d.tokens.len() < 64 {
+        d.tokens.push(Token { host: host.clone(), port, token })
     }
 }
 
-/// Closest-first `get_peers`: ask the node nearest the target, fold in what it returns,
-/// and repeat while the frontier improves. This is what makes a public DHT converge —
-/// a breadth-first sweep over random nodes almost never meets a peer.
-pub fn get_peers(mut d: Dht, info_hash: [u8; 20], budget: u64, wait_ms: u64) -> Vec<baria2.tracker.Peer> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+/// Iterative `get_peers` (BEP 5 + Kademlia §2.3): keep alpha queries in flight to the closest
+/// nodes we have not asked yet, fold every answer back into the shortlist, and stop when the
+/// k closest known nodes have all been asked — or when a full round finds nothing closer.
+pub fn find_peers(mut d: Dht, info_hash: [u8; 20], want_peers: u64, budget: u64, wait_ms: u64) -> Vec<baria2.tracker.Peer> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
     let peers: Vec<baria2.tracker.Peer> = Vec.new()
-    let frontier: Vec<Node> = Vec.new()
-    let seed = d.nodes.clone()
+    let cands: Vec<Node> = Vec.new()
+    let asked: Vec<str> = Vec.new()
+
+    // The shortlist starts from our own table, closest first.
+    let seeds = baria2.dhttable.closest(d.table, info_hash, SHORTLIST)
     let s: u64 = 0
-    while s < seed.len() {
-        insert_sorted(mut frontier, seed[s].clone(), info_hash)
-        s += 1
-    }
-    let queried: Vec<str> = Vec.new()
-    let asked: u64 = 0
-    while asked < budget && frontier.len() > 0 {
-        // closest node we have not talked to yet
-        let target_node: Option<Node> = Option.None
-        let i: u64 = 0
-        while i < frontier.len() {
-            let key = "${frontier[i].host}:${frontier[i].port}"
-            if !queried.contains(key.clone()) {
-                target_node = Option.Some(frontier[i].clone())
-                break
-            }
-            i += 1
-        }
-        let node = match target_node {
-            .Some(n) => n,
-            .None => break,
-        }
-        queried.push("${node.host}:${node.port}")
-        asked += 1
-        let tx = next_tx(mut d)
-        let query = get_peers_query(d.id, info_hash, tx)
-        let answer = exchange(mut d, node.host, node.port, query, tx, wait_ms)
-        match answer {
-            .Some(raw) => {
-                let answer = read_answer(raw)
-                let nodes = answer.nodes.clone()
-                let k: u64 = 0
-                while k < nodes.len() {
-                    insert_sorted(mut frontier, nodes[k].clone(), info_hash)
-                    k += 1
-                }
-                let j: u64 = 0
-                while j < answer.peers.len() {
-                    peers.push(answer.peers[j].clone())
-                    j += 1
-                }
-                // Keep the token: without it this peer cannot be announced to later.
-                match answer.token {
-                    .Some(t) => d.tokens.push(Token { host: node.host.clone(), port: node.port, token: t }),
-                    .None => {}
-                }
+    while s < seeds.len() {
+        match seeds.get_cloned(s) {
+            .Some(e) => {
+                let _ = push_candidate(mut cands, node_of(e), info_hash)
             }
             .None => {}
         }
-        // The DHT is deep; a handful of distinct peers is plenty to start downloading.
-        if peers.len() >= 32 { break }
+        s += 1
+    }
+
+    let sent_total: u64 = 0
+    let converged = false
+    let stale: u64 = 0
+    while sent_total < budget && peers.len() < want_peers && !converged {
+        // The closest node we know right now: progress is measured against its distance.
+        let before = [255u8; 20]
+        if cands.len() > 0 { before = baria2.dhttable.distance(cands[0].id, info_hash) }
+
+        // Batch: the alpha closest nodes nobody has asked yet.
+        let batch: Vec<Node> = Vec.new()
+        let i: u64 = 0
+        while i < cands.len() && batch.len() < ALPHA {
+            match cands.get_cloned(i) {
+                .Some(node) => {
+                    if !asked.contains(key_of(node)) {
+                        batch.push(node)
+                    }
+                }
+                .None => {}
+            }
+            i += 1
+        }
+        if batch.len() == 0 { converged = true; continue }
+
+        // Send the whole batch first: that is what makes the round parallel.
+        let txs: Vec<u8> = Vec.with_capacity(batch.len())
+        let j: u64 = 0
+        while j < batch.len() {
+            txs.push(0)
+            let node = match batch.get_cloned(j) {
+                .Some(n) => n,
+                .None => {
+                    j += 1
+                    continue
+                }
+            }
+            asked.push(key_of(node))
+            sent_total += 1
+            let tx = next_tx(mut d)
+            let query = get_peers_query(d.id, info_hash, tx)
+            let addr = match resolve(node.host, node.port) {
+                .Ok(a) => a,
+                .Err(_) => {
+                    // An address we cannot even resolve is never coming back: drop the node.
+                    d.last_error = "cannot resolve ${node.host}"
+                    let _ = baria2.dhttable.remove(mut d.table, node.id)
+                    j += 1
+                    continue
+                }
+            }
+            let sent: Result<u64, ()> = try { .Ok(std.sys.Net.send_to(d.fd, addr, query.view_of())?) } catch { _ => .Err(()) }
+            match sent {
+                .Ok(_) => {
+                    d.sent += 1
+                    txs[j] = tx
+                }
+                .Err(_) => {
+                    d.last_error = "send_to failed for ${node.host}:${node.port}"
+                    let _ = baria2.dhttable.mark_fail(mut d.table, node.id)
+                }
+            }
+            j += 1
+        }
+
+        // Drain the replies until every query of the batch is answered or the wait runs out.
+        let answered_now: u64 = 0
+        let open: u64 = 0
+        let k: u64 = 0
+        while k < txs.len() {
+            if txs[k] != 0 { open += 1 }
+            k += 1
+        }
+        let deadline = std.sys.Clock.now() + wait_ms * 1000000
+        while open > 0 && std.sys.Clock.now() < deadline {
+            let buf = std.bytes.Bytes.with_capacity(2048)
+            let step: Result<(), str> = try {
+                let _info = std.sys.Net.recv_from(d.fd, mut buf, 2048)?
+                .Ok(())
+            } catch { e => .Err("${e}") }
+            match step {
+                .Ok(_) => {
+                    if buf.len() == 0 { continue }
+                    let raw = buf.into_vec()
+                    // Which query of this batch is it an answer to?
+                    let slot: u64 = txs.len()
+                    let m: u64 = 0
+                    while m < txs.len() {
+                        if txs[m] != 0 && matches_tx(raw.view_of(), txs[m]) {
+                            slot = m
+                            break
+                        }
+                        m += 1
+                    }
+                    if slot >= txs.len() {
+                        // A late answer from an earlier round, or somebody else's datagram.
+                        continue
+                    }
+                    txs[slot] = 0
+                    open -= 1
+                    answered_now += 1
+                    d.recv += 1
+                    let node = match batch.get_cloned(slot) {
+                        .Some(n) => n,
+                        .None => continue,
+                    }
+                    let now = std.sys.Clock.now()
+                    let _ = baria2.dhttable.touch(mut d.table, node.id, now)
+                    let answer = read_answer(raw)
+                    // The node answered: whatever it returned is worth keeping.
+                    let got = answer.nodes
+                    let _ = remember(mut d, got.clone(), now)
+                    let n: u64 = 0
+                    while n < got.len() {
+                        match got.get_cloned(n) {
+                            .Some(v) => {
+                                let _ = push_candidate(mut cands, v, info_hash)
+                            }
+                            .None => {}
+                        }
+                        n += 1
+                    }
+                    let p: u64 = 0
+                    while p < answer.peers.len() && peers.len() < want_peers {
+                        match answer.peers.get_cloned(p) {
+                            .Some(peer) => {
+                                if !has_peer(peers, peer.host, peer.port) {
+                                    peers.push(peer)
+                                }
+                            }
+                            .None => {}
+                        }
+                        p += 1
+                    }
+                    // Keep the token: without it this node cannot be announced to later.
+                    match answer.token {
+                        .Some(t) => keep_token(mut d, node.host, node.port, t),
+                        .None => {}
+                    }
+                }
+                // WouldBlock: nothing has arrived yet, wait out the rest of the budget.
+                .Err(why) => {
+                    d.last_error = why
+                    let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(5))?) } catch { _ => .Err(()) }
+                }
+            }
+        }
+
+        // Whoever stayed silent has missed a query: charge it to the routing table.
+        let u: u64 = 0
+        while u < txs.len() {
+            if txs[u] != 0 {
+                match batch.get_view(u) {
+                    .Some(node) => {
+                        let _ = baria2.dhttable.mark_fail(mut d.table, node.id)
+                    }
+                    .None => {}
+                }
+            }
+            u += 1
+        }
+
+        // Convergence: did this round actually bring us closer to the target? A round where
+        // nobody answered says nothing about the distance, so it is not progress but not proof
+        // of convergence either — the budget and the k-closest rule bound that case.
+        let closer_now = false
+        if cands.len() > 0 {
+            closer_now = baria2.dhttable.less(baria2.dhttable.distance(cands[0].id, info_hash), before)
+        }
+        if closer_now {
+            stale = 0
+        } else if answered_now > 0 {
+            stale += 1
+        }
+        // Every one of the k closest known nodes has been asked: there is nothing left to narrow.
+        let kk = std.num.min(cands.len(), baria2.dhttable.K)
+        let all_asked = true
+        let v: u64 = 0
+        while v < kk {
+            match cands.get_view(v) {
+                .Some(node) => {
+                    if !asked.contains(key_of(node)) { all_asked = false }
+                }
+                .None => {}
+            }
+            v += 1
+        }
+        if all_asked || stale >= STALE_ROUNDS { converged = true }
     }
     peers
+}
+
+/// The entry point torrents use: an iterative `get_peers` capped at `budget` queries,
+/// stopping at 32 peers (enough to start downloading).
+pub fn get_peers(mut d: Dht, info_hash: [u8; 20], budget: u64, wait_ms: u64) -> Vec<baria2.tracker.Peer> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    find_peers(mut d, info_hash, 32, budget, wait_ms)
 }
 
 fn announce_query(id: [u8; 20], info_hash: [u8; 20], port: u16, token: Vec<u8>, tx: u8) -> Vec<u8> {
@@ -528,18 +769,23 @@ pub fn nodes_path() -> Option<str> needs { std.sys.Env } {
 
 /// Persists the node table so the next run starts warm: `id_hex host:port` per line.
 pub fn save_nodes(d: Dht, path: str) -> u64 needs { std.sys.Fs } {
-    let b = std.bytes.Bytes.with_capacity(d.nodes.len() * 48)
+    let entries = baria2.dhttable.all(d.table)
+    let b = std.bytes.Bytes.with_capacity(entries.len() * 48)
     let i: u64 = 0
     let written: u64 = 0
-    while i < d.nodes.len() && i < 200 {
-        let n = d.nodes[i].clone()
-        b.push_str(baria2.torrent.hex_hash(n.id))
-        b.push_byte(32)
-        b.push_str(n.host.clone())
-        b.push_byte(58)
-        b.push_u64(n.port.to_u64())
-        b.push_byte(10)
-        written += 1
+    while i < entries.len() && i < 200 {
+        match entries.get_cloned(i) {
+            .Some(e) => {
+                b.push_str(baria2.torrent.hex_hash(e.id))
+                b.push_byte(32)
+                b.push_str(e.host.clone())
+                b.push_byte(58)
+                b.push_u64(e.port.to_u64())
+                b.push_byte(10)
+                written += 1
+            }
+            .None => {}
+        }
         i += 1
     }
     if written == 0 { return 0 }
@@ -599,10 +845,7 @@ pub fn load_nodes(mut d: Dht, path: str) -> u64 needs { std.sys.Fs } {
             .Err(_) => continue,
         }
         let node = Node { id, host, port }
-        if !d.nodes.contains(node.clone()) {
-            d.nodes.push(node)
-            loaded += 1
-        }
+        if baria2.dhttable.insert(mut d.table, entry_of(node, 0)) { loaded += 1 }
     }
     loaded
 }
@@ -634,11 +877,11 @@ pub fn contribute_with(path: Option<str>, info_hash: [u8; 20], port: u16, bootst
         }
         .None => {}
     }
-    if dd.nodes.len() < 8 {
+    if baria2.dhttable.len(dd.table) < 8 {
         baria2.dht.bootstrap(mut dd, 1000, bootstrap.clone())
     }
     // get_peers is what earns the tokens announce_peer needs.
-    let found = get_peers(mut dd, info_hash, 8, 800)
+    let found = find_peers(mut dd, info_hash, 32, 32, 800)
     let ack = announce_peer(mut dd, info_hash, port, 1000)
     match path {
         .Some(p) => {

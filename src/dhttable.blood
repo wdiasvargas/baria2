@@ -1,0 +1,334 @@
+namespace baria2.dhttable
+
+/// Kademlia (BEP 5) routing table: 160-bit node ids, XOR distance, k = 8 per bucket.
+///
+/// Every node we know lands in the bucket named by the first bit its id differs from ours in,
+/// so a bucket only ever holds nodes that are equally far away. That is what makes `closest`
+/// cheap and what keeps a lookup from drowning in far-away nodes: the table is already
+/// organised by distance.
+pub const K: u64 = 8
+pub const ID_BYTES: u64 = 20
+pub const ID_BITS: u64 = 160
+
+/// A node that misses this many consecutive queries is the first to lose its slot.
+pub const MAX_FAILS: u8 = 3
+
+pub struct Entry {
+    pub id: [u8; 20],
+    pub host: str,
+    pub port: u16,
+    /// `Clock.now()` of the last proof of life (reply or query), for eviction ordering.
+    pub seen: u64,
+    /// Consecutive unanswered queries; reset by a reply.
+    pub fails: u8,
+}
+
+pub struct Bucket {
+    pub entries: Vec<Entry>,
+}
+
+pub struct Table {
+    pub id: [u8; 20],
+    pub buckets: Vec<Bucket>,
+}
+
+/// A table with all 160 buckets, empty. `id` is our own node id.
+pub fn new_table(id: [u8; 20]) -> Table {
+    let buckets: Vec<Bucket> = Vec.new()
+    let i: u64 = 0
+    while i < ID_BITS {
+        buckets.push(Bucket { entries: Vec.new() })
+        i += 1
+    }
+    Table { id, buckets }
+}
+
+/// Index of the first id bit that differs: 0 is the most significant bit of the first byte,
+/// 159 the least significant bit of the last. `None` means the ids are equal.
+pub fn bucket_of(a: [u8; 20], b: [u8; 20]) -> Option<u64> {
+    let i: u64 = 0
+    while i < ID_BYTES {
+        let x = a[i] ^ b[i]
+        if x != 0 {
+            let bit: u64 = 0
+            let mask: u16 = 128
+            while bit < 8 {
+                if (x.to_u16() & mask) != 0 { return Option.Some(i * 8 + bit) }
+                mask = mask / 2
+                bit += 1
+            }
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// Lexicographic order on 20-byte keys is XOR distance order: the smaller key is the closer one.
+pub fn less(a: [u8; 20], b: [u8; 20]) -> bool {
+    let i: u64 = 0
+    while i < ID_BYTES {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i += 1
+    }
+    false
+}
+
+/// `a ^ target`, the distance key itself.
+pub fn distance(id: [u8; 20], target: [u8; 20]) -> [u8; 20] {
+    let out = [0u8; 20]
+    let i: u64 = 0
+    while i < ID_BYTES {
+        out[i] = id[i] ^ target[i]
+        i += 1
+    }
+    out
+}
+
+/// Is `a` closer to `target` than `b`?
+pub fn closer(a: [u8; 20], b: [u8; 20], target: [u8; 20]) -> bool {
+    less(distance(a, target), distance(b, target))
+}
+
+pub fn same(a: [u8; 20], b: [u8; 20]) -> bool {
+    let i: u64 = 0
+    while i < ID_BYTES {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn entry_is(e: Entry, id: [u8; 20]) -> bool {
+    same(e.id, id)
+}
+
+/// One bucket without the entry at `skip`: eviction and refresh both rebuild it this way.
+fn without(t: Table, at: u64, skip: u64) -> Vec<Entry> {
+    let kept: Vec<Entry> = Vec.new()
+    let k: u64 = 0
+    while k < t.buckets[at].entries.len() {
+        if k != skip {
+            match t.buckets[at].entries.get_cloned(k) {
+                .Some(v) => kept.push(v),
+                .None => {}
+            }
+        }
+        k += 1
+    }
+    kept
+}
+
+/// How many nodes the table holds, across every bucket.
+pub fn len(t: Table) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < t.buckets.len() {
+        total += t.buckets[i].entries.len()
+        i += 1
+    }
+    total
+}
+
+/// Inserts a node, refreshing its slot when the id is already known.
+///
+/// A full bucket never grows past K: it either replaces a node that has stopped answering
+/// (MAX_FAILS, the old Kademlia eviction rule) or drops the newcomer. Returns true when the
+/// table gained a node.
+pub fn insert(mut t: Table, move e: Entry) -> bool {
+    if entry_is(e, t.id) { return false }
+    let at = match bucket_of(e.id, t.id) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    // Known id (or known address): refresh, never duplicate.
+    let i: u64 = 0
+    while i < t.buckets[at].entries.len() {
+        let known = entry_is(t.buckets[at].entries[i], e.id)
+        let addr = t.buckets[at].entries[i].host == e.host && t.buckets[at].entries[i].port == e.port
+        if known || addr {
+            t.buckets[at].entries[i].seen = e.seen
+            t.buckets[at].entries[i].fails = 0
+            return false
+        }
+        i += 1
+    }
+    if t.buckets[at].entries.len() < K {
+        t.buckets[at].entries.push(e)
+        return true
+    }
+    // Full: give the slot to the newcomer only if someone in it is already dead to us.
+    let j: u64 = 0
+    while j < t.buckets[at].entries.len() {
+        if t.buckets[at].entries[j].fails >= MAX_FAILS {
+            t.buckets[at].entries[j] = e
+            return true
+        }
+        j += 1
+    }
+    false
+}
+
+/// Refresh: a node we just heard from keeps its slot and moves to the freshest position.
+pub fn touch(mut t: Table, id: [u8; 20], now: u64) -> bool {
+    let at = match bucket_of(id, t.id) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let i: u64 = 0
+    while i < t.buckets[at].entries.len() {
+        if entry_is(t.buckets[at].entries[i], id) {
+            let known = match t.buckets[at].entries.get_cloned(i) {
+                .Some(v) => v,
+                .None => return false,
+            }
+            let fresh = Entry { id: known.id, host: known.host.clone(), port: known.port, seen: now, fails: 0 }
+            // Move to the back: the bucket reads front-to-back as least-recently-seen first.
+            let kept = without(t, at, i)
+            kept.push(fresh)
+            t.buckets[at].entries = kept
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// A query went unanswered: count it, and drop the node once it has missed MAX_FAILS in a row.
+/// Returns true when the node was evicted.
+pub fn mark_fail(mut t: Table, id: [u8; 20]) -> bool {
+    let at = match bucket_of(id, t.id) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let i: u64 = 0
+    while i < t.buckets[at].entries.len() {
+        if entry_is(t.buckets[at].entries[i], id) {
+            let misses = t.buckets[at].entries[i].fails + 1
+            if misses < MAX_FAILS {
+                t.buckets[at].entries[i].fails = misses
+                return false
+            }
+            t.buckets[at].entries = without(t, at, i)
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Drops a node outright: an address that no longer resolves is not coming back.
+pub fn remove(mut t: Table, id: [u8; 20]) -> bool {
+    let at = match bucket_of(id, t.id) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let i: u64 = 0
+    while i < t.buckets[at].entries.len() {
+        if entry_is(t.buckets[at].entries[i], id) {
+            t.buckets[at].entries = without(t, at, i)
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Inserts into `chosen` keeping it sorted by distance to `target`, capped at `want`.
+fn place(mut chosen: Vec<Entry>, move e: Entry, target: [u8; 20], want: u64) {
+    let pos = chosen.len()
+    let i: u64 = 0
+    while i < chosen.len() {
+        if closer(e.id, chosen[i].id, target) {
+            pos = i
+            break
+        }
+        i += 1
+    }
+    if pos >= want { return }
+    let placed: Result<(), ()> = try {
+        chosen.insert(pos, e)?
+        .Ok(())
+    } catch { _ => .Err(()) }
+    match placed {
+        .Ok(_) => {}
+        .Err(_) => return,
+    }
+    if chosen.len() > want {
+        let dropped: Result<(), ()> = try {
+            let _gone = chosen.pop()?
+            .Ok(())
+        } catch { _ => .Err(()) }
+        match dropped {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+/// The `want` nodes closest to `target`, closest first.
+pub fn closest(t: Table, target: [u8; 20], want: u64) -> Vec<Entry> {
+    let chosen: Vec<Entry> = Vec.new()
+    if want == 0 { return chosen }
+    let i: u64 = 0
+    while i < t.buckets.len() {
+        let j: u64 = 0
+        while j < t.buckets[i].entries.len() {
+            match t.buckets[i].entries.get_cloned(j) {
+                .Some(e) => place(mut chosen, e, target, want),
+                .None => {}
+            }
+            j += 1
+        }
+        i += 1
+    }
+    chosen
+}
+
+/// Every node, oldest sighting first (the order an eviction would consider them in).
+pub fn all(t: Table) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.new()
+    let i: u64 = 0
+    while i < t.buckets.len() {
+        let j: u64 = 0
+        while j < t.buckets[i].entries.len() {
+            match t.buckets[i].entries.get_cloned(j) {
+                .Some(e) => out.push(e),
+                .None => {}
+            }
+            j += 1
+        }
+        i += 1
+    }
+    // Stable insertion sort on `seen`, so the file we persist is in recency order.
+    let sorted: Vec<Entry> = Vec.new()
+    let k: u64 = 0
+    while k < out.len() {
+        let e = match out.get_cloned(k) {
+            .Some(v) => v,
+            .None => {
+                k += 1
+                continue
+            }
+        }
+        let pos = sorted.len()
+        let m: u64 = 0
+        while m < sorted.len() {
+            if less_seen(e.seen, sorted[m].seen) {
+                pos = m
+                break
+            }
+            m += 1
+        }
+        let placed: Result<(), ()> = try {
+            sorted.insert(pos, e)?
+            .Ok(())
+        } catch { _ => .Err(()) }
+        let _ = placed
+        k += 1
+    }
+    sorted
+}
+
+fn less_seen(a: u64, b: u64) -> bool {
+    a < b
+}
