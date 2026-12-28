@@ -14,6 +14,11 @@ phase lands with tests that prove the behaviour end to end.
   upload chunk. Precedence: `--user-agent` > `User-Agent` in `--header` > `baria2/0.1`.
   The suite asserts the headers arrive on `/echo` and on a segmented download via the
   server's header log, and on the upload POSTs.
+- `~/.baria2.toml`: defaults file layered under the CLI (`dir`, `split`,
+  `max-connection-per-server`, `max-concurrent-downloads`, the four rate limits, `user-agent`,
+  `socks`; `_` accepted for `-`). Precedence: built-in defaults < config file < CLI. Missing
+  file = defaults; unknown key or invalid value exits 2. 24 new suite cases, including range
+  request counts that prove the configured split/connections and the CLI override.
 
 ### Notes
 - `aria2c` is deliberately absent from that comparison: it has no HTTP upload at all, only

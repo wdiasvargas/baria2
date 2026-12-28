@@ -117,8 +117,8 @@ exit codes: 0 ok, 2 bad CLI, 3 bad URL/404, 6 network/DNS, 7 incomplete,
             9 write/disk, 18 file validation, 32 checksum mismatch
 """
 
-pub fn parse(args: Vec<str>) -> Result<Config, str> {
-    let cfg = Config {
+pub fn default_config() -> Config {
+    Config {
         urls: Vec.new(),
         max_conn_per_server: 8,
         split: 8,
@@ -158,6 +158,14 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
         help: false,
         version: false,
     }
+}
+
+pub fn parse(args: Vec<str>) -> Result<Config, str> {
+    parse_with_base(args, move default_config())
+}
+
+pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str> {
+    let cfg = base
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
@@ -321,6 +329,136 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
     if cfg.help || cfg.version { return .Ok(cfg) }
     if cfg.urls.len() == 0 && cfg.input_file.is_none() && cfg.upload_url.is_none() {
         return .Err("baria2: no URL given (try --help)")
+    }
+    .Ok(cfg)
+}
+
+/// `~/.baria2.toml` as the base the CLI layers on top. A missing file means defaults.
+pub fn load_home() -> Result<Config, str> needs { std.sys.Fs, std.sys.Env } {
+    let home = match std.sys.Env.var_non_empty("HOME") {
+        .Some(h) => h,
+        .None => return .Ok(default_config()),
+    }
+    let path = "${home}/.baria2.toml"
+    let present: Result<bool, ()> = try { .Ok(std.sys.Fs.exists(path)?) } catch { _ => .Err(()) }
+    let present = match present {
+        .Ok(true) => true,
+        .Ok(false) => false,
+        .Err(_) => return .Err("baria2: cannot access '${path}'"),
+    }
+    if !present { return .Ok(default_config()) }
+    let bytes: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(path)?) } catch { _ => .Err(()) }
+    let bytes = match bytes {
+        .Ok(b) => b,
+        .Err(_) => return .Err("baria2: cannot read '${path}'"),
+    }
+    let text: Result<str, ()> = try { .Ok(std.text.from_utf8_slice(bytes.view_of())?) } catch { _ => .Err(()) }
+    let text = match text {
+        .Ok(t) => t,
+        .Err(_) => return .Err("baria2: '${path}' is not valid UTF-8"),
+    }
+    parse_toml(text, path)
+}
+
+/// Drop a `#` comment outside quotes and trim the line.
+fn strip_comment(line: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let quoted = false
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 34 || b == 39 {
+            quoted = !quoted
+            out.push(line[i..i + 1].clone())
+        } else if b == 35 && !quoted {
+            break
+        } else {
+            out.push(line[i..i + 1].clone())
+        }
+        i += 1
+    }
+    out.trim()
+}
+
+/// Quoted string (single or double) -> (inner, quoted); anything else -> trimmed bare text.
+fn parse_scalar(raw: str) -> (str, bool) {
+    let t = raw.trim()
+    let len = t.len()
+    if len >= 2 && (t.byte(0) == 34 || t.byte(0) == 39) && t.byte(len - 1) == t.byte(0) {
+        return (t[1..len - 1].clone(), true)
+    }
+    (t.clone(), false)
+}
+
+fn config_int(raw: str, key: str, line_no: u64, source: str) -> Result<u64, str> {
+    let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(raw.trim())?) } catch { _ => .Err(()) }
+    match parsed {
+        .Ok(n) => .Ok(n),
+        .Err(_) => .Err("baria2: ${source}: line ${line_no}: '${key}' expects an integer"),
+    }
+}
+
+fn config_rate(raw: str, key: str, line_no: u64, source: str) -> Result<u64, str> {
+    match baria2.limit.parse_rate(raw.trim()) {
+        .Some(n) => .Ok(n),
+        .None => .Err("baria2: ${source}: line ${line_no}: '${key}' expects a rate such as 5M or 800K"),
+    }
+}
+
+fn config_string(raw: str, key: str, line_no: u64, source: str) -> Result<str, str> {
+    if raw.len() == 0 {
+        return .Err("baria2: ${source}: line ${line_no}: '${key}' needs a value")
+    }
+    .Ok(raw.clone())
+}
+
+pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
+    let cfg = default_config()
+    let lines = text.lines()
+    let idx: u64 = 0
+    while idx < lines.len() {
+        let line_no = idx + 1
+        let line = strip_comment(lines[idx].clone())
+        idx += 1
+        if line.len() == 0 { continue }
+        let eq = line.find("=") ?? NOFIND
+        if eq == NOFIND {
+            return .Err("baria2: ${source}: line ${line_no}: expected 'key = value'")
+        }
+        let key = line[0..eq].trim().replace("_", "-")
+        if key.len() == 0 {
+            return .Err("baria2: ${source}: line ${line_no}: empty key")
+        }
+        let (raw_value, _quoted) = parse_scalar(line[eq + 1..])
+        if key == "dir" {
+            cfg.dir = config_string(raw_value, key, line_no, source)?
+        } else if key == "split" {
+            let n = config_int(raw_value, key, line_no, source)?
+            if n == 0 { return .Err("baria2: ${source}: line ${line_no}: 'split' must be greater than zero") }
+            cfg.split = n
+        } else if key == "max-connection-per-server" {
+            let n = config_int(raw_value, key, line_no, source)?
+            if n == 0 { return .Err("baria2: ${source}: line ${line_no}: 'max-connection-per-server' must be greater than zero") }
+            cfg.max_conn_per_server = n
+        } else if key == "max-concurrent-downloads" {
+            let n = config_int(raw_value, key, line_no, source)?
+            if n == 0 { return .Err("baria2: ${source}: line ${line_no}: 'max-concurrent-downloads' must be greater than zero") }
+            cfg.max_concurrent = n
+        } else if key == "max-overall-download-limit" {
+            cfg.max_overall_download = config_rate(raw_value, key, line_no, source)?
+        } else if key == "max-download-limit" {
+            cfg.max_download = config_rate(raw_value, key, line_no, source)?
+        } else if key == "max-overall-upload-limit" {
+            cfg.max_overall_upload = config_rate(raw_value, key, line_no, source)?
+        } else if key == "max-upload-limit" {
+            cfg.max_upload = config_rate(raw_value, key, line_no, source)?
+        } else if key == "user-agent" {
+            cfg.user_agent = Option.Some(config_string(raw_value, key, line_no, source)?)
+        } else if key == "socks" {
+            cfg.socks = Option.Some(config_string(raw_value, key, line_no, source)?)
+        } else {
+            return .Err("baria2: ${source}: line ${line_no}: unknown key '${key}'")
+        }
     }
     .Ok(cfg)
 }

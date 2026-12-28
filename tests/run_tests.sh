@@ -461,6 +461,97 @@ printf '%s\n  max-download-limit=fast\n' "$BASE/file.bin" > "$WORK/rl-bad.txt"
 $BIN -q -i "$WORK/rl-bad.txt" >/dev/null 2>&1
 expect_code "malformed rate in the input file" 2 $?
 
+say "== config file (B-08) =="
+cfg_run() { # out home [args...]  (out = "-" lets the config choose the directory)
+  local before t0 t1
+  before=$(wc -l < "$WORK/hdr.log")
+  t0=$(date +%s%N)
+  if [ "$1" = "-" ]; then
+    HOME="$2" timeout 60 "$BIN" -q -o f.bin "${@:3}" 2>"$WORK/cfg-err"
+  else
+    HOME="$2" timeout 60 "$BIN" -q -d "$1" -o f.bin "${@:3}" 2>"$WORK/cfg-err"
+  fi
+  CFG_RC=$?
+  t1=$(date +%s%N)
+  CFG_SECS=$(( (t1 - t0) / 1000000 ))
+  CFG_RANGES=$(tail -n +$((before + 1)) "$WORK/hdr.log" | grep -c '^Range: bytes=')
+}
+mkdir -p "$WORK/cfg1/home" "$WORK/cfg1/out" "$WORK/cfg2/home" "$WORK/cfg2/out" "$WORK/cfg3/home" "$WORK/cfg3/out" "$WORK/cli1" "$WORK/empty-home" "$WORK/nocfg"
+cat > "$WORK/cfg1/home/.baria2.toml" <<EOF
+# leading comment: ignored
+dir = "$WORK/cfg1/out"
+split = 4
+max-connection-per-server = 4
+max-download-limit = 2M
+user-agent = "cfg-agent/1"
+
+# trailing comment: ignored
+EOF
+cfg_run "-" "$WORK/cfg1/home" "$BASE/file.bin"
+expect_code "config: exit 0" 0 "$CFG_RC"
+cmp_hash "config: dir/split/connections content" "$WORK/cfg1/out/f.bin"
+expect_code "config: split/connections 4 (range requests)" 4 "$CFG_RANGES"
+if [ "$CFG_SECS" -ge 1200 ]; then ok "config: rate limit 2M applied (${CFG_SECS}ms)"; else bad "config: rate limit not applied (${CFG_SECS}ms)"; fi
+grep -q "^User-Agent: cfg-agent/1$" "$WORK/hdr.log" && ok "config: user-agent sent" || bad "config: user-agent missing"
+
+cat > "$WORK/cfg2/home/.baria2.toml" <<EOF
+dir = "$WORK/cfg2/out"
+split = 8
+max-connection-per-server = 8
+max-download-limit = 2M
+user-agent = "cfg-agent/2"
+EOF
+cfg_run "$WORK/cli1" "$WORK/cfg2/home" "$BASE/file.bin" --split 2 --max-connection-per-server 2 --user-agent "cli-agent/2" --max-download-limit 8M
+expect_code "CLI: exit 0" 0 "$CFG_RC"
+cmp_hash "CLI: content with overrides" "$WORK/cli1/f.bin"
+if [ -f "$WORK/cfg2/out/f.bin" ]; then bad "CLI: -d did not override config dir"; else ok "CLI: -d overrides config dir"; fi
+expect_code "CLI: split/connections 2 (range requests)" 2 "$CFG_RANGES"
+if [ "$CFG_SECS" -lt 1200 ]; then ok "CLI: 8M overrode config 2M (${CFG_SECS}ms)"; else bad "CLI: rate override did not apply (${CFG_SECS}ms)"; fi
+grep -q "^User-Agent: cli-agent/2$" "$WORK/hdr.log" && ok "CLI: user-agent overrides config" || bad "CLI: user-agent did not override"
+
+cat > "$WORK/cfg3/home/.baria2.toml" <<EOF
+dir = "$WORK/cfg3/out"
+split = 2  # inline comment
+max_connection_per_server = 4
+max_download_limit = 8M
+user-agent = "cfg-agent/3"
+EOF
+mkdir -p "$WORK/cfg3/out"
+cfg_run "-" "$WORK/cfg3/home" "$BASE/file.bin"
+expect_code "config: underscore keys exit 0" 0 "$CFG_RC"
+cmp_hash "config: underscore keys content" "$WORK/cfg3/out/f.bin"
+expect_code "config: underscore split 2 (range requests)" 2 "$CFG_RANGES"
+if [ "$CFG_SECS" -lt 1200 ]; then ok "config: underscore rate 8M applied (${CFG_SECS}ms)"; else bad "config: underscore rate not applied (${CFG_SECS}ms)"; fi
+
+mkdir -p "$WORK/bad1/home" "$WORK/bad2/home" "$WORK/bad3/home" "$WORK/bad4/home" "$WORK/bad5/home"
+printf 'split = 0\n' > "$WORK/bad1/home/.baria2.toml"
+printf 'this is not toml\n' > "$WORK/bad2/home/.baria2.toml"
+printf 'unknown-key = 1\n' > "$WORK/bad3/home/.baria2.toml"
+printf 'max_download_limit = abc\n' > "$WORK/bad4/home/.baria2.toml"
+printf 'max-connection-per-server = 0\n' > "$WORK/bad5/home/.baria2.toml"
+cfg_run "$WORK/bad1/out" "$WORK/bad1/home" "$BASE/file.bin"
+expect_code "config: zero split rejected" 2 "$CFG_RC"
+cfg_run "$WORK/bad2/out" "$WORK/bad2/home" "$BASE/file.bin"
+expect_code "config: malformed file rejected" 2 "$CFG_RC"
+cfg_run "$WORK/bad3/out" "$WORK/bad3/home" "$BASE/file.bin"
+expect_code "config: unknown key rejected" 2 "$CFG_RC"
+cfg_run "$WORK/bad4/out" "$WORK/bad4/home" "$BASE/file.bin"
+expect_code "config: bad rate rejected" 2 "$CFG_RC"
+cfg_run "$WORK/bad5/out" "$WORK/bad5/home" "$BASE/file.bin"
+expect_code "config: zero connections rejected" 2 "$CFG_RC"
+
+cfg_run "$WORK/nocfg" "$WORK/empty-home" "$BASE/file.bin"
+expect_code "config: missing file falls back to defaults" 0 "$CFG_RC"
+cmp_hash "config: missing file content" "$WORK/nocfg/f.bin"
+
+mkdir -p "$WORK/socks-home"
+printf 'socks = "127.0.0.1:1"\n' > "$WORK/socks-home/.baria2.toml"
+cfg_run "$WORK/socks-out" "$WORK/socks-home" "$BASE/file.bin"
+expect_code "config: socks applied (dead proxy exit 6)" 6 "$CFG_RC"
+
+HOME="$WORK/bad2/home" timeout 20 "$BIN" --help >/dev/null 2>&1
+expect_code "config: --help works with a broken config" 0 $?
+
 say "== BitTorrent =="
 # Local seeder + HTTP tracker: deterministic swarm, no internet needed.
 TOR=$WORK/tor; mkdir -p "$TOR"

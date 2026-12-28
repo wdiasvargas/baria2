@@ -57,9 +57,12 @@ in `--header` > `baria2/0.1`) is sent on the probe HEAD, on every range request 
 every upload chunk; `tests/run_tests.sh` proves it through the servers' header logs for
 both downloads (single and segmented) and uploads.
 
-### B-08 — Config file (P1, S)
-Defaults live only on the command line. `~/.baria2.toml` with CLI taking precedence, covering
-dir, split, connections, rate limits, user agent and socks.
+### B-08 — Config file (P1, S) — DONE
+`~/.baria2.toml` is read at startup and layered under the CLI: `dir`, `split`,
+`max-connection-per-server`, `max-concurrent-downloads`, the four rate limits, `user-agent` and
+`socks` (`_` accepted for `-`; comments/blank lines ignored; missing file = defaults; unknown
+key or invalid value exits 2). The suite runs the config at 4/4 (four range requests), overrides
+every knob from the CLI (2/2, 8M over 2M, `-d`, `--user-agent`) and covers the rejection cases.
 
 ### B-09 — `--exec` hook after a successful transfer (P2, S)
 Run a command with `{file}` substituted, as aria2 and onionRush both offer. Small, but it is what

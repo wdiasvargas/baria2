@@ -4,7 +4,18 @@ namespace baria2
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
-        let parsed = baria2.cli.parse(args)
+        let base = match baria2.cli.load_home() {
+            .Ok(cfg) => cfg,
+            .Err(message) => {
+                if has_help_or_version(args) {
+                    baria2.cli.default_config()
+                } else {
+                    std.sys.Stdio.eprintln(message)
+                    return 2u8
+                }
+            }
+        }
+        let parsed = baria2.cli.parse_with_base(args, move base)
         match parsed {
             .Err(message) => {
                 std.sys.Stdio.eprintln(message)
@@ -95,6 +106,18 @@ fn run_batch(source: str, cfg: baria2.cli.Config) -> u8 needs { std.sys.Fs, std.
         std.sys.Stdio.eprintln("baria2: ${entries.len()} entrie(s) from ${source}")
     }
     baria2.download.run_batch(entries, cfg).to_u8()
+}
+
+/// True when the command line asks for help/version, so a broken config file must not
+/// hide `--help`/`--version`.
+fn has_help_or_version(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" || a == "-V" || a == "--version" { return true }
+        i += 1
+    }
+    false
 }
 
 /// Best-effort stdout write: a closed pipe must not change the exit code.

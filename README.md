@@ -162,6 +162,39 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 
 Both `--flag=value` and `--flag value` are accepted, as are glued short forms (`-x8`, `-s4`).
 
+## Config file
+
+`~/.baria2.toml` holds defaults; the CLI overrides them. A missing file means the built-in
+defaults. Keys are flat (no tables/arrays), one per line, with `#` comments; `_` is accepted
+where `-` is used. Values are quoted strings or bare integers/rate limits (`2M`, `800K`, `0` =
+off).
+
+| Key | Flag |
+|---|---|
+| `dir` | `-d, --dir` |
+| `split` | `-s, --split` |
+| `max-connection-per-server` | `-x, --max-connection-per-server` |
+| `max-concurrent-downloads` | `-j, --max-concurrent-downloads` |
+| `max-overall-download-limit` | `--max-overall-download-limit` |
+| `max-download-limit` | `--max-download-limit` |
+| `max-overall-upload-limit` | `--max-overall-upload-limit` |
+| `max-upload-limit` | `--max-upload-limit` |
+| `user-agent` | `--user-agent` |
+| `socks` | `--socks` |
+
+Example:
+
+```toml
+# ~/.baria2.toml
+dir = "Downloads"
+split = 4
+max-connection-per-server = 4
+max-download-limit = 2M
+user-agent = "baria2/0.17"
+```
+
+An unknown key or an invalid value exits 2; the CLI wins over the file for anything it sets.
+
 ## Exit codes
 
 Compatible with aria2c, so wrappers and cron jobs keep working:
