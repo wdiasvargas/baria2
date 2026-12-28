@@ -918,6 +918,82 @@ expect_code "config: socks applied (dead proxy exit 6)" 6 "$CFG_RC"
 HOME="$WORK/bad2/home" timeout 20 "$BIN" --help >/dev/null 2>&1
 expect_code "config: --help works with a broken config" 0 $?
 
+say "== post-download hook (--exec, B-09) =="
+mkdir -p "$WORK/b09/out1" "$WORK/b09/out2" "$WORK/b09/out3" "$WORK/b09/out4" "$WORK/b09/out5" "$WORK/b09/cfgout" "$WORK/b09/hook dir" "$WORK/b09/home"
+HOOK_LAST="$WORK/b09/hook dir/last.sh"
+cat > "$HOOK_LAST" <<EOF
+#!/bin/sh
+for last in "\$@"; do :; done
+printf '%s\\n' "\$last" > "$WORK/b09/marker1"
+EOF
+chmod +x "$HOOK_LAST"
+
+# A quoted command token may contain spaces; the finished path arrives as the last argument.
+"$BIN" -q -d "$WORK/b09/out1" -o f.bin --exec "\"$HOOK_LAST\"" "$BASE/file.bin"
+expect_code "B-09: download with --exec exits 0" 0 $?
+if [ -f "$WORK/b09/marker1" ] && [ "$(wc -l < "$WORK/b09/marker1")" -eq 1 ] \
+   && [ "$(cat "$WORK/b09/marker1")" = "$WORK/b09/out1/f.bin" ]; then
+  ok "B-09: hook ran once with the finished path appended"
+else
+  bad "B-09: hook marker missing or wrong ($(cat "$WORK/b09/marker1" 2>/dev/null))"
+fi
+
+cat > "$WORK/b09/bad.sh" <<'EOF'
+#!/bin/sh
+echo "hook exploded" >&2
+exit 3
+EOF
+chmod +x "$WORK/b09/bad.sh"
+"$BIN" -q -d "$WORK/b09/out2" -o f.bin --exec "$WORK/b09/bad.sh" "$BASE/file.bin" 2>"$WORK/b09/bad-err"
+expect_code "B-09: a failing hook leaves the download at exit 0" 0 $?
+grep -q "warning: --exec" "$WORK/b09/bad-err" && ok "B-09: a failing hook prints a warning" || bad "B-09: no warning for a failing hook"
+
+cat > "$WORK/b09/fail.sh" <<EOF
+#!/bin/sh
+printf 'ran\\n' > "$WORK/b09/marker3"
+EOF
+chmod +x "$WORK/b09/fail.sh"
+rm -f "$WORK/b09/marker3"
+"$BIN" -q -d "$WORK/b09/out3" --exec "$WORK/b09/fail.sh" "$BASE/missing" >/dev/null 2>&1
+expect_code "B-09: a failed download still exits 3" 3 $?
+if [ -f "$WORK/b09/marker3" ]; then bad "B-09: the hook ran after a failed download"; else ok "B-09: no hook after a failed download"; fi
+
+"$BIN" -q -d "$WORK/b09/out4" --exec= "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-09: --exec with an empty value exits 2" 2 $?
+
+cat > "$WORK/b09/ordered.sh" <<EOF
+#!/bin/sh
+printf '%s:%s\\n' "\$1" "\$2" >> "$WORK/b09/order"
+EOF
+chmod +x "$WORK/b09/ordered.sh"
+rm -f "$WORK/b09/order"
+"$BIN" -q -d "$WORK/b09/out5" -o f.bin \
+  --exec "\"$WORK/b09/ordered.sh\" A" --exec "\"$WORK/b09/ordered.sh\" B" \
+  "$BASE/file.bin"
+expect_code "B-09: two --exec flags exit 0" 0 $?
+if [ "$(sed -n 1p "$WORK/b09/order" 2>/dev/null)" = "A:$WORK/b09/out5/f.bin" ] \
+   && [ "$(sed -n 2p "$WORK/b09/order" 2>/dev/null)" = "B:$WORK/b09/out5/f.bin" ] \
+   && [ "$(wc -l < "$WORK/b09/order" 2>/dev/null)" -eq 2 ]; then
+  ok "B-09: both hooks ran once, in flag order"
+else
+  bad "B-09: hooks did not run in order ($(cat "$WORK/b09/order" 2>/dev/null | tr '\\n' ' '))"
+fi
+
+cat > "$WORK/b09/cfg.sh" <<EOF
+#!/bin/sh
+for last in "\$@"; do :; done
+printf '%s\\n' "\$last" > "$WORK/b09/marker6"
+EOF
+chmod +x "$WORK/b09/cfg.sh"
+printf 'exec = "%s"\n' "$WORK/b09/cfg.sh" > "$WORK/b09/home/.baria2.toml"
+HOME="$WORK/b09/home" "$BIN" -q -d "$WORK/b09/cfgout" -o f.bin "$BASE/file.bin"
+expect_code "B-09: exec config key exits 0" 0 $?
+if [ "$(cat "$WORK/b09/marker6" 2>/dev/null)" = "$WORK/b09/cfgout/f.bin" ]; then
+  ok "B-09: the exec config key ran the hook with the path"
+else
+  bad "B-09: the exec config key did not run the hook"
+fi
+
 say "== HTTP authentication (B-22) =="
 mkdir -p "$WORK/auth-basic" "$WORK/auth-digest" "$WORK/auth-digest256" "$WORK/auth-stale" "$WORK/netrc-home" "$WORK/auth-bad"
 printf 'machine 127.0.0.1\nlogin alice\npassword s3cr3t\n' > "$WORK/netrc-home/.netrc"
@@ -1216,6 +1292,21 @@ if [ "$(shasum -a 256 "$TOR/out1/src.bin" 2>/dev/null | cut -d' ' -f1)" = "$BTSR
   ok "downloaded bytes match the seeder"
 else
   bad "downloaded bytes differ"
+fi
+# B-09: a torrent payload runs the hook for its file, with the path appended.
+cat > "$TOR/tor-hook.sh" <<EOF
+#!/bin/sh
+for last in "\$@"; do :; done
+printf '%s\\n' "\$last" > "$TOR/tor-marker"
+EOF
+chmod +x "$TOR/tor-hook.sh"
+rm -f "$TOR/tor-marker"
+$BIN -q -d "$TOR/out1hook" --exec "$TOR/tor-hook.sh" "$TOR/single.torrent"
+expect_code "B-09: torrent with --exec exits 0" 0 $?
+if [ "$(cat "$TOR/tor-marker" 2>/dev/null)" = "$TOR/out1hook/src.bin" ]; then
+  ok "B-09: torrent hook got the payload path"
+else
+  bad "B-09: torrent hook marker missing or wrong"
 fi
 # B-29: selecting the only file is a no-op; there is no second file to ask for.
 $BIN -q -d "$TOR/out1sel" --select-file=1 "$TOR/single.torrent"

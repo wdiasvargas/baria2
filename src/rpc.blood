@@ -37,7 +37,7 @@ struct JobSpec {
     out: Option<str>,
 }
 
-pub fn run(cfg: baria2.cli.Config) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn run(cfg: baria2.cli.Config) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     let board = baria2.progress.new_board()
     let addr = if cfg.rpc_listen_all {
         std.sys.SocketAddr.unspecified(cfg.rpc_listen_port)
@@ -117,7 +117,7 @@ fn push_pending(q: std.sync.Shared<std.sync.Mutex<Vec<JobSpec>>>, spec: JobSpec)
 
 /// Pulls a job off the queue, or waits a few milliseconds when it is empty. The queue is
 /// guarded by a mutex a few bytes wide, so polling it is cheaper than a second wake-up path.
-fn worker_loop(q: std.sync.Shared<std.sync.Mutex<Vec<JobSpec>>>, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, cfg: baria2.cli.Config) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn worker_loop(q: std.sync.Shared<std.sync.Mutex<Vec<JobSpec>>>, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, cfg: baria2.cli.Config) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     while true {
         let next = std.sync.Shared.with_mutex(q, { mut v => {
             if v.len() == 0 { return Option<JobSpec>.None }
@@ -146,7 +146,7 @@ fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.
 
 /// One download, in its own task: resolve the transport policy and limits, run it while the
 /// board carries the progress, and record how it ended.
-fn run_job(spec: JobSpec, cfg: baria2.cli.Config, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn run_job(spec: JobSpec, cfg: baria2.cli.Config, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     let eff = cfg.clone()
     match spec.dir.clone() {
         .Some(d) => eff.dir = d,
@@ -180,8 +180,14 @@ fn run_job(spec: JobSpec, cfg: baria2.cli.Config, board: std.sync.Shared<std.syn
         ul_overall: Option.None,
         ul_local: Option.None,
     }
-    let (code, _placed) = baria2.download.run_tracked(spec.uri.clone(), eff, policy, limits, board, spec.gid.clone())
+    let (code, placed, produced) = baria2.download.run_tracked(spec.uri.clone(), eff, policy, limits, board, spec.gid.clone())
     baria2.limit.close(move limits)
+    if code == 0 && produced {
+        match placed {
+            .Some(path) => baria2.download.run_exec(eff.clone(), path),
+            .None => {}
+        }
+    }
     baria2.progress.board_finish(board, spec.gid.clone(), code)
 }
 
