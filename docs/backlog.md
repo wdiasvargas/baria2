@@ -256,10 +256,18 @@ selection. Magnet/ut_metadata selection and single-file torrents work; malformed
 indexes exit 2 before any network I/O. The three-file fixture covers file-2-only (12/32 pieces),
 `1,3`, `2-3`, `all`, magnet selection and the invalid cases.
 
-### B-30 — Seeding policy (P2, S)
-`--seed-ratio` and `--bt-stop-timeout`: stop after a share ratio, or when the swarm stalls. Today
-seeding stops only on `--seed-time`, which is the wrong unit when you actually care about giving
-back what you took.
+### B-30 — Seeding policy (P2, S) — DONE
+
+`--seed-ratio=<R>` (default 0 = no limit; parsed as thousandths so `1.5` is 1500) and
+`--bt-stop-timeout=<SEC>` (default 0 = off) are flags and config keys. Payload is the selected bytes
+— the whole torrent unless `--select-file` narrows it — so ratio = uploaded/payload. The seeder
+shares an `Activity` (payload bytes served plus the last life sign); the seed loop runs when any of
+`--seed-time`, `--seed-ratio` or `--bt-stop-timeout` is active, polls every 100 ms and stops on the
+first that fires, and a policy ending mid-transfer hangs up after paying the upload bucket.
+`--seed-time`, announce-while-seeding and upload rate limits are untouched. Tests: a paced leecher
+proves a small ratio exits after ~49 KiB (5 s vs a 30 min seed-time), ratio=0 keeps seeding,
+stop-timeout=1 ends 1.35 s after a real download with no leecher, the config keys apply and six
+invalid values exit 2.
 
 ### B-31 — Priority pieces for streaming (P2, M)
 `--bt-prioritize-piece` and `--stream-piece-selector=head`. Fetching the first and last pieces first

@@ -108,6 +108,14 @@ phase lands with tests that prove the behaviour end to end.
   `blood map --sig tls` shows the record-layer `Session.seal/open` but no resumption ticket/cache,
   and `tls.ClientConfig` has no session input, so the ClientHello cannot resume. Documented, not
   faked (same family of gap as B-33).
+- B-30: seeding policy — `--seed-ratio=<R>` (0 = no limit; compared as thousandths) and
+  `--bt-stop-timeout=<SEC>` (0 = off), with config keys and defaults. Payload is the selected bytes
+  (the whole torrent unless `--select-file` narrows it), ratio = uploaded/payload; the seeder
+  shares an `Activity` (bytes served + last sign) and the seed loop runs when any of `--seed-time`,
+  ratio or stop-timeout is active, polling every 100 ms and stopping on the first that fires; a
+  policy ending mid-transfer hangs up after paying the upload bucket. Tests: ratio exits after
+  ~49 KiB served (5 s vs a 30 min seed-time), ratio=0 keeps seeding, stop-timeout=1 ends 1.35 s
+  after completion, config keys and six invalid values (481 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and
