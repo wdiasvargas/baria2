@@ -170,6 +170,14 @@ phase lands with tests that prove the behaviour end to end.
   are preceded by a human line, so `tail -n 1` parses. An unwritable `--log` exits 9 before any
   transfer; invalid values exit 2; both are config keys. New `src/runlog.blood`; 23 suite checks +
   5 unit tests (370 total).
+- `install.sh`: one-command setup that checks the platform and the x86-64-v3 CPU baseline, requires
+  Clang >= 16 (printing the exact package command per distro, with the bookworm `clang`-is-14 trap
+  called out), installs the pinned Blood toolchain, runs `blood pkg fetch`, builds and copies the
+  binary into `PREFIX/bin`. `--check` reports without touching anything, `--prefix`/`--system` pick
+  the destination, and every step is skipped when already satisfied.
+- `make install` / `make uninstall` (`PREFIX`, `DESTDIR`) and a `STRIP=`/`BLOOD=` knob for systems
+  without `binutils`. `make lint` now prints the advisories without failing; `make lint-strict`
+  keeps the exit status as the gate (the tree carries ~180 `needless_clone` hints today).
 
 ## [0.17.0] - 2026-12-27
 
