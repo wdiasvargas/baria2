@@ -3,6 +3,7 @@ namespace baria2.torrent_engine
 const FREE: u8 = baria2.pieces.FREE
 const CLAIMED: u8 = baria2.pieces.CLAIMED
 const DONE: u8 = baria2.pieces.DONE
+const SKIP: u8 = baria2.pieces.SKIP
 
 
 /// Everything a worker needs; cloned per peer.
@@ -11,6 +12,10 @@ pub struct Ctx {
     pub dir: str,
     pub peer_id: [u8; 20],
     pub quiet: bool,
+    /// Which files were selected (`--select-file`), so writes and progress skip the rest.
+    pub pick: baria2.selection.Pick,
+    /// Selected bytes inside each piece; zero pieces are not wanted at all.
+    pub piece_bytes: Vec<u64>,
 }
 
 @derive(std.Show)
@@ -40,23 +45,26 @@ pub fn make_peer_id() -> [u8; 20] needs { std.sys.Random } {
     id
 }
 
-/// Creates the directories the torrent's files live in.
-pub fn prepare_dirs(meta: baria2.torrent.Meta, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Creates the directories the selected files live in.
+pub fn prepare_dirs(meta: baria2.torrent.Meta, dir: str, pick: baria2.selection.Pick) needs { std.sys.Fs } fails { std.sys.IoError } {
     let i: u64 = 0
     while i < meta.info.files.len() {
-        let rel = meta.info.files[i].path.clone()
-        let full = std.path.join(dir, rel)
-        let parent: Result<str, ()> = try { .Ok(std.path.parent(full)?) } catch { _ => .Err(()) }
-        match parent {
-            .Ok(p) => std.sys.Fs.make_dir_all(p)?,
-            .Err(_) => {}
+        if i < pick.files.len() && pick.files[i] {
+            let rel = meta.info.files[i].path.clone()
+            let full = std.path.join(dir, rel)
+            let parent: Result<str, ()> = try { .Ok(std.path.parent(full)?) } catch { _ => .Err(()) }
+            match parent {
+                .Ok(p) => std.sys.Fs.make_dir_all(p)?,
+                .Err(_) => {}
+            }
         }
         i += 1
     }
 }
 
 /// Writes `data` (one whole piece) at its absolute offset, spanning files when needed.
-pub fn write_piece(meta: baria2.torrent.Meta, dir: str, index: u64, data: Vec<u8>) -> Result<(), EngineError> needs { std.sys.Fs } {
+/// Bytes that belong to unselected files are dropped: nothing else is created on disk.
+pub fn write_piece(meta: baria2.torrent.Meta, dir: str, index: u64, data: Vec<u8>, pick: baria2.selection.Pick) -> Result<(), EngineError> needs { std.sys.Fs } {
     let abs = index * meta.info.piece_length
     let end = abs + data.len()
     let i: u64 = 0
@@ -66,7 +74,7 @@ pub fn write_piece(meta: baria2.torrent.Meta, dir: str, index: u64, data: Vec<u8
         // half-open overlap of [abs, end) with this file's [offset, offset+length)
         let lo = if abs > f.offset { abs } else { f.offset }
         let hi = if end < file_end { end } else { file_end }
-        if hi > lo {
+        if hi > lo && i < pick.files.len() && pick.files[i] {
             let from_in_file = lo - f.offset
             let from_in_data = lo - abs
             let n = hi - lo
@@ -176,7 +184,7 @@ fn mark_done(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, index
 }
 
 pub fn all_done(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>) -> bool {
-    std.sync.Shared.with_mutex(shared, { s => s.done >= s.pieces.len() })
+    std.sync.Shared.with_mutex(shared, { s => s.done >= s.need })
 }
 
 pub fn done_count(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>) -> u64 {
@@ -293,8 +301,8 @@ pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.piece
                 let hash = std.crypto.sha1(data.view_of())
                 let expected = ctx.meta.info.pieces[index]
                 if hash == expected {
-                    match write_piece(ctx.meta.clone(), ctx.dir.clone(), index, data) {
-                        .Ok(_) => mark_done(shared, index, ctx.meta.info.piece_length, counters),
+                    match write_piece(ctx.meta.clone(), ctx.dir.clone(), index, data, ctx.pick) {
+                        .Ok(_) => mark_done(shared, index, ctx.piece_bytes[index], counters),
                         .Err(_) => {
                             release(shared, index)
                             baria2.progress.fail_with(counters, 9)
@@ -375,6 +383,14 @@ pub fn run(source: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) ->
 
 /// Everything after metainfo is known: announce, dial peers, verify pieces.
 pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    // `--select-file` is resolved against the real file list before anything touches the net.
+    let pick = match baria2.selection.from_config(meta.clone(), cfg.select_file.clone()) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("baria2: ${e.why}")
+            return 2u16
+        }
+    }
     // The torrent's own announce URL wins; the community list only widens the net.
     let extra = baria2.trackers.load(cfg, policy.clone())
     let added = extra.len()
@@ -382,7 +398,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     if !cfg.quiet && added > 0 {
         std.sys.Stdio.eprintln("baria2: ${added} community trackers added (${meta.trackers.len()} total)")
     }
-    let prepared: Result<(), ()> = try { .Ok(prepare_dirs(meta.clone(), cfg.dir.clone())?) } catch { _ => .Err(()) }
+    let prepared: Result<(), ()> = try { .Ok(prepare_dirs(meta.clone(), cfg.dir.clone(), pick.clone())?) } catch { _ => .Err(()) }
     match prepared {
         .Ok(_) => {}
         .Err(_) => {
@@ -394,21 +410,33 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     if !cfg.quiet {
         std.sys.Stdio.eprintln("baria2: torrent ${meta.info.name} (${baria2.progress.scale(meta.info.total_length)}, ${meta.info.pieces.len()} pieces, ${meta.info.files.len()} file(s))")
         std.sys.Stdio.eprintln("baria2: info hash ${baria2.torrent.hex_hash(meta.info_hash)}")
+        if pick.count < meta.info.files.len() {
+            std.sys.Stdio.eprintln("baria2: selected ${pick.count}/${meta.info.files.len()} file(s) (${baria2.progress.scale(pick.bytes)} of ${baria2.progress.scale(meta.info.total_length)})")
+        }
     }
 
     let listen_port = cfg.listen_port
     let peers = discover_peers(meta.clone(), peer_id, cfg, policy.clone(), listen_port)
 
+    // A piece with no selected bytes is never requested, verified or reported.
+    let piece_bytes = baria2.selection.piece_bytes(meta.clone(), pick.clone())
     let pieces: Vec<u8> = Vec.filled(meta.info.pieces.len(), FREE)
-    let shared = std.sync.Shared.new_mutex(baria2.pieces.State { pieces, done: 0, bytes: 0 })
+    let need: u64 = 0
+    let wi: u64 = 0
+    while wi < pieces.len() {
+        if piece_bytes[wi] == 0 { pieces[wi] = SKIP } else { need += 1 }
+        wi += 1
+    }
+    let target_pieces = need
+    let shared = std.sync.Shared.new_mutex(baria2.pieces.State { pieces, done: 0, bytes: 0, need })
 
     // Anything already on disk counts as done: a restart becomes a resume, and a complete
     // torrent can be seeded without downloading it again.
-    let verified = verify_existing(meta.clone(), cfg.dir.clone(), shared, cfg.quiet)
+    let verified = verify_existing(meta.clone(), cfg.dir.clone(), shared, cfg.quiet, pick.clone())
     if !cfg.quiet && verified > 0 {
-        std.sys.Stdio.eprintln("baria2: ${verified}/${meta.info.pieces.len()} pieces already on disk")
+        std.sys.Stdio.eprintln("baria2: ${verified}/${target_pieces} pieces already on disk")
     }
-    let complete = verified >= meta.info.pieces.len()
+    let complete = verified >= target_pieces
 
     if !complete && peers.len() == 0 {
         std.sys.Stdio.eprintln("baria2: no peers for this torrent")
@@ -446,7 +474,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
 
     let finish = std.sync.Shared.new_mutex<u64>(0)
     let prog = baria2.progress.new_progress()
-    let total = meta.info.total_length
+    let total = pick.bytes
     let workers = if complete { 0 } else { std.num.min(peers.len(), cfg.max_peers) }
 
     let summary = scope {
@@ -493,7 +521,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
         while k < workers {
             tasks.push_linear(fork {
                 let peer = peers[k].clone()
-                let ctx = Ctx { meta: meta.clone(), dir: cfg.dir.clone(), peer_id, quiet: cfg.quiet }
+                let ctx = Ctx { meta: meta.clone(), dir: cfg.dir.clone(), peer_id, quiet: cfg.quiet, pick: pick.clone(), piece_bytes: piece_bytes.clone() }
                 let sh = shared.share()
                 let cnt = baria2.progress.handle(prog)
                 let fin = finish.share()
@@ -509,7 +537,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
         let last_bytes: u64 = 0
         while true {
             let snap = baria2.progress.snapshot(prog)
-            if done_count(shared) >= meta.info.pieces.len() { break }
+            if done_count(shared) >= target_pieces { break }
             if finished_count(finish) >= workers { break }
             let now = std.perf.now_ns()
             let elapsed = if now > last_ns { now - last_ns } else { 1 }
@@ -523,7 +551,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
         }
 
         // Seeding window: keep the uplink alive for `--seed-time` minutes.
-        let done_now = done_count(shared) >= meta.info.pieces.len()
+        let done_now = all_done(shared)
         if done_now && uplink && cfg.seed_time > 0 {
             if !cfg.quiet {
                 out("\n")
@@ -553,15 +581,15 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     let finished = summary.0
     let snap = summary.1
     if !cfg.quiet {
-        let line = baria2.progress.render(snap.bytes, meta.info.total_length, 0, 0)
+        let line = baria2.progress.render(snap.bytes, total, 0, 0)
         out("\r${line}\n")
     }
-    if finished < meta.info.pieces.len() {
-        std.sys.Stdio.eprintln("baria2: incomplete: ${finished}/${meta.info.pieces.len()} pieces (${baria2.progress.scale(snap.bytes)})")
+    if finished < target_pieces {
+        std.sys.Stdio.eprintln("baria2: incomplete: ${finished}/${target_pieces} pieces (${baria2.progress.scale(snap.bytes)})")
         return 7u16
     }
     if !cfg.quiet {
-        std.sys.Stdio.eprintln("baria2: done, ${meta.info.pieces.len()} pieces verified")
+        std.sys.Stdio.eprintln("baria2: done, ${target_pieces} pieces verified")
     }
     0u16
 }
@@ -790,37 +818,50 @@ fn discover_peers(meta: baria2.torrent.Meta, peer_id: [u8; 20], cfg: baria2.cli.
     peers
 }
 
-/// Marks every piece already present and matching its hash as done (2), returning how many.
-fn verify_existing(meta: baria2.torrent.Meta, dir: str, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, quiet: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+/// Marks every wanted piece already present and matching its hash as done (2), returning how many.
+fn verify_existing(meta: baria2.torrent.Meta, dir: str, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, quiet: bool, pick: baria2.selection.Pick) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
     let share = baria2.seeder.Share { meta: meta.clone(), dir: dir.clone() }
-    // Nothing to check when the payload was never written: skip the whole scan.
-    let first = meta.info.files[0].clone()
-    let probe = std.path.join(dir, first.path)
-    let exists: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(probe, std.sys.OpenHow.Read)?) } catch { _ => .Err(()) }
-    match exists {
-        .Ok(fd) => std.sys.Fs.close_quiet(move fd),
-        .Err(_) => return 0,
+    // Nothing to check when none of the selected payload was ever written: skip the scan.
+    let any = false
+    let f: u64 = 0
+    while f < meta.info.files.len() && !any {
+        if f < pick.files.len() && pick.files[f] {
+            let probe = std.path.join(dir, meta.info.files[f].path.clone())
+            let exists: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(probe, std.sys.OpenHow.Read)?) } catch { _ => .Err(()) }
+            match exists {
+                .Ok(fd) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    any = true
+                }
+                .Err(_) => {}
+            }
+        }
+        f += 1
     }
+    if !any { return 0 }
+    let sizes = baria2.selection.piece_bytes(meta.clone(), pick.clone())
     let found: u64 = 0
     let p: u64 = 0
     while p < meta.info.pieces.len() {
-        let data = baria2.seeder.read_piece(share.clone(), p)
-        match data {
-            .Some(bytes) => {
-                let hash = std.crypto.sha1(bytes.view_of())
-                if hash == meta.info.pieces[p] {
-                    let n = bytes.len()
-                    std.sync.Shared.with_mutex(shared, { mut st => {
-                        if st.pieces[p] != 2 {
-                            st.pieces[p] = 2
-                            st.done += 1
-                            st.bytes += n
-                        }
-                    } })
-                    found += 1
+        if sizes[p] > 0 {
+            let data = baria2.seeder.read_piece(share.clone(), p)
+            match data {
+                .Some(bytes) => {
+                    let hash = std.crypto.sha1(bytes.view_of())
+                    if hash == meta.info.pieces[p] {
+                        let n = sizes[p]
+                        std.sync.Shared.with_mutex(shared, { mut st => {
+                            if st.pieces[p] != 2 {
+                                st.pieces[p] = 2
+                                st.done += 1
+                                st.bytes += n
+                            }
+                        } })
+                        found += 1
+                    }
                 }
+                .None => {}
             }
-            .None => {}
         }
         p += 1
     }

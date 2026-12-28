@@ -783,6 +783,16 @@ if [ "$(shasum -a 256 "$TOR/out1/src.bin" 2>/dev/null | cut -d' ' -f1)" = "$BTSR
 else
   bad "downloaded bytes differ"
 fi
+# B-29: selecting the only file is a no-op; there is no second file to ask for.
+$BIN -q -d "$TOR/out1sel" --select-file=1 "$TOR/single.torrent"
+expect_code "B-29: --select-file=1 on a single-file torrent" 0 $?
+if [ "$(shasum -a 256 "$TOR/out1sel/src.bin" 2>/dev/null | cut -d' ' -f1)" = "$BTSRC" ]; then
+  ok "B-29: single-file torrent stays byte-exact"
+else
+  bad "B-29: single-file selection changed the bytes"
+fi
+$BIN -q -d "$TOR/out1sel" --select-file=2 "$TOR/single.torrent" >/dev/null 2>&1
+expect_code "B-29: an index past the last file is a usage error" 2 $?
 stop_seed
 
 start_seed "$TOR/m.bin" "$TOR/multi.torrent" --size 524288 --piece 16384 --multi --tracker-port 49310 --peer-port 49311
@@ -798,6 +808,85 @@ if [ -f "$TOR/out2/m.bin/part1.bin" ] && [ -f "$TOR/out2/m.bin/sub/part2.bin" ] 
   fi
 else
   bad "multi-file layout is wrong"
+fi
+
+# B-29: --select-file picks files out of the same fixture. Only the selected file is
+# written, its own pieces are the only ones fetched, and progress counts those pieces.
+MSIZE=524288; MP1=$((MSIZE / 3)); MP2=$((2 * MSIZE / 3))     # the fixture's three cuts
+python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); open(sys.argv[2],"wb").write(d[int(sys.argv[3]):int(sys.argv[4])])' "$TOR/m.bin" "$TOR/p1.expected" 0 "$MP1"
+python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); open(sys.argv[2],"wb").write(d[int(sys.argv[3]):int(sys.argv[4])])' "$TOR/m.bin" "$TOR/p2.expected" "$MP1" "$MP2"
+python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); open(sys.argv[2],"wb").write(d[int(sys.argv[3]):int(sys.argv[4])])' "$TOR/m.bin" "$TOR/p3.expected" "$MP2" "$MSIZE"
+sel_hash() { shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; }
+SEL_FIRST=$((MP1 / 16384)); SEL_LAST=$(((MP2 - 1) / 16384)); SEL_PIECES=$((SEL_LAST - SEL_FIRST + 1))
+
+$BIN -d "$TOR/sel2" --listen-port 49319 --no-dht-announce --select-file=2 "$TOR/multi.torrent" >"$TOR/sel2.log" 2>&1
+expect_code "B-29: --select-file=2 downloads" 0 $?
+if [ -f "$TOR/sel2/m.bin/sub/part2.bin" ] && [ ! -e "$TOR/sel2/m.bin/part1.bin" ] && [ ! -e "$TOR/sel2/m.bin/part3.bin" ]; then
+  ok "B-29: only the selected file is written"
+else
+  bad "B-29: selection wrote the wrong file set"
+fi
+if [ -f "$TOR/sel2/m.bin/sub/part2.bin" ] && [ "$(sel_hash "$TOR/sel2/m.bin/sub/part2.bin")" = "$(sel_hash "$TOR/p2.expected")" ]; then
+  ok "B-29: selected file is byte-exact"
+else
+  bad "B-29: selected file bytes differ"
+fi
+if grep -q "done, ${SEL_PIECES} pieces verified" "$TOR/sel2.log"; then
+  ok "B-29: only the selected file's pieces are fetched (${SEL_PIECES} of 32)"
+else
+  bad "B-29: piece accounting ignored the selection"
+  grep -a "done," "$TOR/sel2.log" | tail -1 | sed 's/^/       /'
+fi
+
+# `all` and no flag are the same run: every file, reassembled, byte-exact.
+$BIN -q -d "$TOR/selall" --select-file=all "$TOR/multi.torrent"
+expect_code "B-29: --select-file=all downloads" 0 $?
+if [ -f "$TOR/selall/m.bin/part1.bin" ] && [ -f "$TOR/selall/m.bin/sub/part2.bin" ] && [ -f "$TOR/selall/m.bin/part3.bin" ]; then
+  cat "$TOR/selall/m.bin/part1.bin" "$TOR/selall/m.bin/sub/part2.bin" "$TOR/selall/m.bin/part3.bin" > "$TOR/selall.joined"
+  if [ "$(sel_hash "$TOR/selall.joined")" = "$MB" ]; then
+    ok "B-29: --select-file=all matches the default download"
+  else
+    bad "B-29: --select-file=all content differs"
+  fi
+else
+  bad "B-29: --select-file=all skipped a file"
+fi
+
+# A comma list and a range select the same file sets without a range parser bug.
+$BIN -q -d "$TOR/sel13" --select-file=1,3 "$TOR/multi.torrent"
+expect_code "B-29: --select-file=1,3 downloads" 0 $?
+if [ -f "$TOR/sel13/m.bin/part1.bin" ] && [ -f "$TOR/sel13/m.bin/part3.bin" ] && [ ! -e "$TOR/sel13/m.bin/sub/part2.bin" ] \
+   && [ "$(sel_hash "$TOR/sel13/m.bin/part1.bin")" = "$(sel_hash "$TOR/p1.expected")" ] \
+   && [ "$(sel_hash "$TOR/sel13/m.bin/part3.bin")" = "$(sel_hash "$TOR/p3.expected")" ]; then
+  ok "B-29: comma list fetches exactly files 1 and 3"
+else
+  bad "B-29: comma list wrong"
+fi
+$BIN -q -d "$TOR/sel23" --select-file=2-3 "$TOR/multi.torrent"
+expect_code "B-29: --select-file=2-3 downloads" 0 $?
+if [ -f "$TOR/sel23/m.bin/sub/part2.bin" ] && [ -f "$TOR/sel23/m.bin/part3.bin" ] && [ ! -e "$TOR/sel23/m.bin/part1.bin" ] \
+   && [ "$(sel_hash "$TOR/sel23/m.bin/sub/part2.bin")" = "$(sel_hash "$TOR/p2.expected")" ] \
+   && [ "$(sel_hash "$TOR/sel23/m.bin/part3.bin")" = "$(sel_hash "$TOR/p3.expected")" ]; then
+  ok "B-29: range selects exactly files 2 and 3"
+else
+  bad "B-29: range wrong"
+fi
+
+# Malformed and out-of-range indexes are usage errors, never a silent default.
+for sel_bad in 0 9 abc 3-1; do
+  $BIN -q -d "$TOR/selbad" --select-file="$sel_bad" "$TOR/multi.torrent" >/dev/null 2>&1
+  expect_code "B-29: --select-file=$sel_bad is a usage error" 2 $?
+done
+
+# A magnet resolves the same metainfo, so the selection must survive that path too.
+MULTI_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)
+$BIN -q -d "$TOR/selmag" --select-file=3 "magnet:?xt=urn:btih:${MULTI_HASH}&dn=m.bin&tr=http://127.0.0.1:49310/announce"
+expect_code "B-29: magnet + --select-file=3" 0 $?
+if [ -f "$TOR/selmag/m.bin/part3.bin" ] && [ ! -e "$TOR/selmag/m.bin/part1.bin" ] && [ ! -e "$TOR/selmag/m.bin/sub/part2.bin" ] \
+   && [ "$(sel_hash "$TOR/selmag/m.bin/part3.bin")" = "$(sel_hash "$TOR/p3.expected")" ]; then
+  ok "B-29: magnet honours the file selection"
+else
+  bad "B-29: magnet selection wrong"
 fi
 stop_seed
 

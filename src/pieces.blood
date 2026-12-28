@@ -4,9 +4,14 @@ namespace baria2.pieces
 pub const FREE: u8 = 0
 pub const CLAIMED: u8 = 1
 pub const DONE: u8 = 2
+/// No selected file touches this piece (`--select-file`): never requested, never served.
+pub const SKIP: u8 = 3
 
 pub struct State {
     pub pieces: Vec<u8>,
     pub done: u64,
     pub bytes: u64,
+    /// How many pieces this run actually wants; with a file selection that is fewer than
+    /// `pieces.len()`, and completion is measured against it.
+    pub need: u64,
 }
