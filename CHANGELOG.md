@@ -221,6 +221,14 @@ phase lands with tests that prove the behaviour end to end.
   lines in the fixture, a 2-connection pool over 8 articles, a positional NZB, rejected AUTHINFO,
   430 retried then exit 3, truncation exit 7 and a `-c` resume (752 total). MVP limits documented:
   one provider, implicit TLS only, local NZB only, one article per `BODY`, no PAR2/RAR.
+- B-37: parameterized URIs — `-Z` / `--parameterized-uri` (default false, config key) expands
+  `[START-END]` (zero-padded to START's width), `[a-z]`/`[A-Z]` and `{a,b,...}` groups as a
+  left-to-right cartesian product before the batch planner, for command-line URLs and every `-i`
+  entry (per-entry dir/out/limits preserved; duplicates keep order; unpatterned lines unchanged).
+  `src/param.blood` rejects unbalanced, nested, reversed or mixed patterns with exit 2 and names
+  the whole URI. `tests/server.py` gains `/seq/<name>.bin`; checks cover numeric, alphabetic, set
+  and two-group cartesian expansions, padded ranges, a plain+parameterized mix, `-i`, the config
+  key, literal behaviour without `-Z` (404, exit 3) and four invalid patterns (790 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

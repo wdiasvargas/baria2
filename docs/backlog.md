@@ -416,9 +416,18 @@ proxy is refused. Because `torrent_engine.run_meta` needs `std.sys.Env`, the dow
 `Outcome.follow` and `run_entry` (which owns Env) follows it; a JSON-RPC job refuses and keeps the
 file. `--follow-metalink=true` exits 2 with a clear message, `=false` is accepted. 24 suite checks.
 
-### B-37 — Parameterized URIs (P2, S)
-`--parameterized-uri`: expand `http://host/image[001-100].jpg` or `[a-z]` into many downloads. A
-batch convenience that sits beside `-i`.
+### B-37 — Parameterized URIs (P2, S) — DONE
+
+`-Z` / `--parameterized-uri` (default false, config key `parameterized-uri`) expands `[START-END]`
+(zero-padded to START's width: `[001-003]`, `[1-10]`), `[a-z]`/`[A-Z]` (inclusive single chars of
+one case) and `{a,b,...}` groups (multiple groups fold left-to-right as a cartesian product) before
+the batch planner. It applies to command-line URL arguments and to every `-i` entry, preserving
+per-entry `dir`/`out`/limits and order; URIs without a pattern pass through unchanged. Unbalanced,
+nested, reversed or mixed patterns are a usage error (exit 2) naming the whole URI, raised at the
+top of `run()` so nothing is fetched first. `tests/server.py` gains `/seq/<name>.bin` (404 while a
+`[`/`{` delimiter remains, proving literal behaviour without `-Z`); the suite covers numeric,
+alphabetic, set-list and two-group cartesian expansions, padded ranges, a plain+parameterized mix,
+an `-i` pattern, the config key and four invalid patterns.
 
 ### B-38 — Usenet/NNTP downloads: NZB + yEnc (P2, L) — DONE (MVP)
 

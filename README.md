@@ -30,7 +30,7 @@ for by hand.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
 - Usenet (MVP): local `.nzb`, one NNTP provider over implicit TLS, AUTHINFO, `BODY` by
   Message-ID, streaming yEnc with per-part CRC32, positioned writes and resume.
-- 752 black-box tests that assert on bytes and exit codes, against local servers.
+- 790 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -74,7 +74,7 @@ Working on macOS (arm64) and Linux x86-64-v3 with Blood `0.0.25`. The suite is g
 
 ```
 $ make test
-passed: 752   failed: 0
+passed: 790   failed: 0
 ```
 
 ## Install
