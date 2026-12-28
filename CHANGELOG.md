@@ -129,6 +129,13 @@ phase lands with tests that prove the behaviour end to end.
   failure for replay-resume. Chunk hashing now reads each chunk from disk through one 1 MiB buffer
   and computes SHA-256 while appending (custom `X-Chunk-SHA256` and S3 parts use the same bytes);
   retries rebuild from disk, so an 8 MiB chunk is never held twice. 12 suite checks (507 total).
+- B-32 (HTTP/DNS IPv6; DHT6 pending): bracket-aware URL parsing validated with `Ipv6Addr`, the
+  `Host` header re-bracketed through redirects, dial strips brackets and tries every resolver
+  address (A and AAAA sequentially — no Happy Eyeballs), and an IP literal becomes
+  `ServerName.Ip4/Ip6` so it is never sent as SNI. `tests/server.py --host ::1/--ipv6`; 14 suite
+  checks (single/segmented `[::1]`, redirect, Host assertion, bad brackets → exit 3, localhost
+  AAAA/A fallback) + 5 unit tests (534 total). `--enable-dht6`/`--dht-entry-point6`/
+  `--disable-ipv6` and UDP-over-IPv6 remain.
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

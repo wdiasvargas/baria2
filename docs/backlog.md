@@ -290,9 +290,15 @@ invalid values exit 2.
 makes a file playable while it is still arriving, which matters here because the same machine serves
 media through Jellyfin. Follows naturally from the piece scheduler in B-03.
 
-### B-32 — IPv6 (P2, M)
-`--enable-dht6`, `--dht-entry-point6`, `--disable-ipv6`. Everything today is IPv4: the DHT binds v4,
-the tracker and HTTP paths resolve to the first v4 address, and a v6-only host is unreachable.
+### B-32 — IPv6 (P2, M) — PARTIAL (HTTP/DNS done; DHT6 flags pending)
+
+HTTP and DNS now speak IPv6: URLs like `http://[::1]:PORT/` parse with `Ipv6Addr` validation, the
+`Host` header keeps its brackets (including through redirects), `dial` strips brackets for a literal
+and tries every resolver address (A and AAAA sequentially, no Happy Eyeballs), and an IP literal is
+never sent as SNI. 14 suite checks (single/segmented `[::1]` downloads, redirect, Host assertion,
+bad brackets → exit 3, localhost AAAA/A fallback) plus 5 unit tests. Remaining for the full item:
+`--enable-dht6`/`--dht-entry-point6` (an IPv6 DHT table and UDP socket), `--disable-ipv6`, and the
+UDP tracker over IPv6.
 
 ### B-33 — Client certificates, and an explicit insecure switch (P1, M) — BLOCKED (std.tls client API)
 
