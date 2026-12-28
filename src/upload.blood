@@ -20,6 +20,9 @@ pub struct Plan {
     pub retries: u64,
     pub headers: Vec<(str, str)>,
     pub ua: str,
+    /// B-12: the body came from a pipe and `path` is the spool file this run wrote, not a file
+    /// the user named. Only then is the spool removed once the whole upload has landed.
+    pub from_stdin: bool,
 }
 
 pub struct Fail {
@@ -48,10 +51,55 @@ pub fn state_path(source: str) -> str {
     "${source}.baria2-upload"
 }
 
+/// Appends exactly `want` on-disk bytes from `path` at `at` onto `into`, reading through one
+/// 1 MiB buffer and hashing as it copies. Returns the SHA-256 of those bytes. One destination
+/// allocation: an 8 MiB chunk is never materialised as a second chunk-sized buffer.
+fn append_chunk(path: str, at: u64, want: u64, mut into: std.bytes.Bytes) -> Result<str, Fail> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)?) } catch { _ => .Err(()) }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(_) => return .Err(oops("cannot open ${path}", 2)),
+    }
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(1048576)
+    let got: u64 = 0
+    let failure = false
+    while got < want {
+        let take = std.num.min(1048576, want - got)
+        buf.clear()
+        let read: Result<u64, ()> = try { .Ok(std.sys.Fs.read_at(fd, at + got, take, mut buf)?) } catch { _ => .Err(()) }
+        match read {
+            .Ok(n) => {
+                if n == 0 {
+                    failure = true
+                } else {
+                    std.crypto.Sha256.update(mut h, buf.view_of())
+                    into.push_bytes(buf.view_of())
+                    got += n
+                }
+            }
+            .Err(_) => { failure = true }
+        }
+        if failure { break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failure { return .Err(oops("cannot read ${path} at ${at}", 9)) }
+    .Ok(baria2.checksum.hex_of(std.crypto.Sha256.finish(mut h)))
+}
+
+/// One chunk's multipart body plus the digest of the bytes it carries.
+pub struct ChunkBody {
+    pub body: Vec<u8>,
+    pub digest: str,
+}
+
 /// Multipart body for one chunk. The field names are the contract with the server:
 /// `session`, `chunk_index`, `chunk_offset`, `chunk_count`, `filename`, then the bytes.
-pub fn multipart(plan: Plan, index: u64, move bytes: Vec<u8>) -> Vec<u8> {
-    let body = std.bytes.Bytes.with_capacity(bytes.len() + 640)
+/// B-12: the bytes are read from the file as the body is built, so the digest returned always
+/// describes exactly what is on disk and what this request carries.
+pub fn multipart(plan: Plan, index: u64) -> Result<ChunkBody, Fail> needs { std.sys.Fs } {
+    let want = chunk_len(plan.size, plan.chunk, index)
+    let body = std.bytes.Bytes.with_capacity(want + 640)
     body.push_str("--")
     body.push_str(BOUNDARY)
     body.push_str("\r\nContent-Disposition: form-data; name=\"session\"\r\n\r\n")
@@ -77,29 +125,36 @@ pub fn multipart(plan: Plan, index: u64, move bytes: Vec<u8>) -> Vec<u8> {
     body.push_str("\r\nContent-Disposition: form-data; name=\"file\"; filename=\"")
     body.push_str(plan.name.clone())
     body.push_str("\"\r\nContent-Type: application/octet-stream\r\n\r\n")
-    body.push_bytes(bytes.view_of())
+    let digest = match append_chunk(plan.path.clone(), index * plan.chunk, want, mut body) {
+        .Ok(d) => d,
+        .Err(f) => return .Err(f),
+    }
     body.push_str("\r\n--")
     body.push_str(BOUNDARY)
     body.push_str("--\r\n")
-    body.into_vec()
+    .Ok(ChunkBody { body: body.into_vec(), digest })
 }
 
-/// True when the sidecar matches this exact upload (same target, size and chunk size); anything
-/// else means the layout changed and the recorded progress cannot be trusted.
+/// True when the sidecar matches this exact upload (same target, size, chunk size and session);
+/// anything else means the layout changed and the recorded progress cannot be trusted. The
+/// session check is what stops a rerun with different stdin bytes of the same size from
+/// resuming another body's chunks.
 pub fn same_layout(body: str, plan: Plan) -> bool {
     let lines = body.split("\n")
     let url_ok = false
     let size_ok = false
     let chunk_ok = false
+    let session_ok = false
     let i: u64 = 0
     while i < lines.len() {
         let line = lines[i].clone()
         if line.starts_with("url=") && line[4..].clone() == plan.url { url_ok = true }
         if line.starts_with("size=") && line[5..].clone() == "${plan.size}" { size_ok = true }
         if line.starts_with("chunk=") && line[6..].clone() == "${plan.chunk}" { chunk_ok = true }
+        if line.starts_with("session=") && line[8..].clone() == plan.session { session_ok = true }
         i += 1
     }
-    url_ok && size_ok && chunk_ok
+    url_ok && size_ok && chunk_ok && session_ok
 }
 
 /// One flag per chunk. A missing or mismatched sidecar means "nothing uploaded yet", never an
@@ -173,21 +228,6 @@ pub fn write_done(path: str, plan: Plan, done: Vec<bool>) -> bool needs { std.sy
     }
 }
 
-fn read_chunk(path: str, at: u64, want: u64) -> Result<Vec<u8>, Fail> needs { std.sys.Fs } {
-    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)?) } catch { _ => .Err(()) }
-    let fd = match opened {
-        .Ok(f) => f,
-        .Err(_) => return .Err(oops("cannot open ${path}", 2)),
-    }
-    let buf = std.bytes.Bytes.with_capacity(want)
-    let got: Result<u64, ()> = try { .Ok(std.sys.Fs.read_at(fd, at, want, mut buf)?) } catch { _ => .Err(()) }
-    std.sys.Fs.close_quiet(move fd)
-    match got {
-        .Ok(_) => .Ok(buf.into_vec()),
-        .Err(_) => .Err(oops("cannot read ${path} at ${at}", 9)),
-    }
-}
-
 /// One chunk attempt's outcome plus the keep-alive connection it may hand to the next chunk on
 /// this worker (B-01). `reuse` is `None` whenever the socket was closed: an error, a refusal, or
 /// a response whose body could not be read to a delimited end.
@@ -201,9 +241,11 @@ fn dead(why: str, code: u16) -> Sent {
 }
 
 /// POSTs one multipart chunk, reusing `hint` when the previous chunk left a live keep-alive
-/// connection. `Ok(Some(sha))` carries the server's whole-file digest when it reports one;
-/// `Err(code)` is 3 for a refusal (4xx, do not retry) and 7 otherwise.
-pub fn post_chunk(plan: Plan, index: u64, move body: Vec<u8>, policy: baria2.net.TlsPolicy, move hint: Option<http.Socket>) -> Sent needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+/// connection. B-12: the body is built here straight from the file (1 MiB reads) and its
+/// SHA-256 travels as `X-Chunk-SHA256`, so a retry re-reads the same on-disk bytes instead of
+/// remembering a chunk-sized buffer. `Ok(Some(sha))` carries the server's whole-file digest
+/// when it reports one; `Err(code)` is 3 for a refusal (4xx, do not retry) and 7 otherwise.
+pub fn post_chunk(plan: Plan, index: u64, policy: baria2.net.TlsPolicy, move hint: Option<http.Socket>) -> Sent needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(plan.url.clone())?) } catch { _ => .Err(()) }
     let u = match parsed {
         .Ok(v) => v,
@@ -212,13 +254,21 @@ pub fn post_chunk(plan: Plan, index: u64, move body: Vec<u8>, policy: baria2.net
             return dead("bad upload URL ${plan.url}", 2)
         }
     }
-    let extra: Vec<(str, str)> = Vec.with_capacity(2)
+    let chunk = match multipart(plan.clone(), index) {
+        .Ok(c) => c,
+        .Err(f) => {
+            baria2.net.close_optional(move hint)
+            return dead(f.why.clone(), f.code)
+        }
+    }
+    let extra: Vec<(str, str)> = Vec.with_capacity(3)
     for h in plan.headers.clone() { extra.push((h.0.clone(), h.1.clone())) }
+    if chunk.digest.len() > 0 { extra.push(("X-Chunk-SHA256".clone(), chunk.digest.clone())) }
     extra.push(("Content-Type".clone(), "multipart/form-data; boundary=----baria2Boundary7f3a".clone()))
     extra.push(("User-Agent".clone(), plan.ua.clone()))
     // B-23: the reply head and body reads honour --timeout like every other HTTP read.
     let read_ms = policy.read_ms
-    let head = baria2.http.request_head_length("POST", baria2.url.request_target(u.clone()), baria2.url.host_header(u.clone()), extra, body.len())
+    let head = baria2.http.request_head_length("POST", baria2.url.request_target(u.clone()), baria2.url.host_header(u.clone()), extra, chunk.body.len())
     let sock = match move hint {
         .Some(s) => s,
         .None => {
@@ -237,7 +287,7 @@ pub fn post_chunk(plan: Plan, index: u64, move body: Vec<u8>, policy: baria2.net
             return dead("cannot send the request head", 7)
         }
     }
-    let sent_body: Result<(), std.sys.IoError> = try { .Ok(baria2.net.write_all(mut sock, body.view_of())?) } catch { e => .Err(e) }
+    let sent_body: Result<(), std.sys.IoError> = try { .Ok(baria2.net.write_all(mut sock, chunk.body.view_of())?) } catch { e => .Err(e) }
     match sent_body {
         .Ok(_) => {}
         .Err(_) => {
@@ -335,22 +385,11 @@ fn worker(plan: Plan, policy: baria2.net.TlsPolicy, state: std.sync.Shared<std.s
         let already = std.sync.Shared.with_mutex(state, { s => s.done[idx] })
         if already { continue }
         let want = chunk_len(plan.size, plan.chunk, idx)
-        let bytes = match read_chunk(plan.path.clone(), idx * plan.chunk, want) {
-            .Ok(v) => v,
-            .Err(f) => {
-                std.sync.Shared.with_mutex(state, { mut s => {
-                    s.failed = f.code
-                } })
-                running = false
-                continue
-            }
-        }
         baria2.limit.consume_opt(gate, want)
-        let body = multipart(plan.clone(), idx, bytes)
         let attempt: u64 = 0
         let sent = false
         while !sent {
-            let out = post_chunk(plan.clone(), idx, body.clone(), policy.clone(), move conn)
+            let out = post_chunk(plan.clone(), idx, policy.clone(), move conn)
             let Sent { outcome, reuse } = out
             conn = reuse
             match outcome {
@@ -367,7 +406,7 @@ fn worker(plan: Plan, policy: baria2.net.TlsPolicy, state: std.sync.Shared<std.s
                     sent = true
                 }
                 .Err(f) => {
-                    if f.code == 3 || attempt >= plan.retries {
+                    if f.code == 2 || f.code == 3 || f.code == 9 || attempt >= plan.retries {
                         std.sync.Shared.with_mutex(state, { mut s => {
                             s.failed = f.code
                         } })
@@ -393,6 +432,23 @@ pub fn derive_session(url: str, size: u64, name: str) -> str {
     material.push_u64(size)
     material.push_str("|")
     material.push_str(name)
+    let h = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut h, material.view_of())
+    let hex = baria2.checksum.hex_of(std.crypto.Sha256.finish(mut h))
+    hex[0..16].clone()
+}
+
+/// Session id for a stdin body. The digest joins the usual material, so replaying a different
+/// pipe of the same size starts a new session instead of merging into the previous one's chunks.
+pub fn derive_session_stdin(url: str, size: u64, name: str, digest: str) -> str {
+    let material = std.bytes.Bytes.with_capacity(256)
+    material.push_str(url)
+    material.push_str("|")
+    material.push_u64(size)
+    material.push_str("|")
+    material.push_str(name)
+    material.push_str("|")
+    material.push_str(digest)
     let h = std.crypto.Sha256.new()
     std.crypto.Sha256.update(mut h, material.view_of())
     let hex = baria2.checksum.hex_of(std.crypto.Sha256.finish(mut h))
@@ -503,8 +559,9 @@ fn xml_escape(text: str) -> str {
 /// Sends one request with a body and reads the whole (bounded) reply, so the caller can look at
 /// the status, the ETag and the XML. Reuses `hint` when the previous request left a live
 /// keep-alive connection, and hands the socket back only when the body was fully consumed and
-/// the reply did not ask for a close.
-fn send_body(plan: Plan, method: str, query: Option<str>, ctype: Option<str>, move body: Vec<u8>, policy: baria2.net.TlsPolicy, move hint: Option<http.Socket>) -> S3Sent needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+/// the reply did not ask for a close. `chunk_sha` is the on-disk SHA-256 of a part body (B-12)
+/// and travels as `X-Chunk-SHA256`; control requests pass `None`.
+fn send_body(plan: Plan, method: str, query: Option<str>, ctype: Option<str>, move body: Vec<u8>, chunk_sha: Option<str>, policy: baria2.net.TlsPolicy, move hint: Option<http.Socket>) -> S3Sent needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(plan.url.clone())?) } catch { _ => .Err(()) }
     let u = match parsed {
         .Ok(v) => v,
@@ -520,10 +577,14 @@ fn send_body(plan: Plan, method: str, query: Option<str>, ctype: Option<str>, mo
         .Some(q) => with_query(path_target.clone(), q),
         .None => path_target.clone(),
     }
-    let extra: Vec<(str, str)> = Vec.with_capacity(3)
+    let extra: Vec<(str, str)> = Vec.with_capacity(4)
     for h in plan.headers.clone() { extra.push((h.0.clone(), h.1.clone())) }
     match ctype.clone() {
         .Some(v) => extra.push(("Content-Type".clone(), v)),
+        .None => {}
+    }
+    match chunk_sha.clone() {
+        .Some(v) => extra.push(("X-Chunk-SHA256".clone(), v)),
         .None => {}
     }
     extra.push(("User-Agent".clone(), plan.ua.clone()))
@@ -660,16 +721,6 @@ fn s3_worker(plan: Plan, upload_id: str, policy: baria2.net.TlsPolicy, state: st
             continue
         }
         let want = chunk_len(plan.size, plan.chunk, idx)
-        let bytes = match read_chunk(plan.path.clone(), idx * plan.chunk, want) {
-            .Ok(v) => v,
-            .Err(f) => {
-                std.sync.Shared.with_mutex(state, { mut s => {
-                    s.failed = f.code
-                } })
-                running = false
-                continue
-            }
-        }
         baria2.limit.consume_opt(gate, want)
         let part_no = idx + 1
         let target: Option<str> = Option.Some("partNumber=${part_no}&uploadId=${url_encode(upload_id.clone())}")
@@ -677,7 +728,21 @@ fn s3_worker(plan: Plan, upload_id: str, policy: baria2.net.TlsPolicy, state: st
         let attempt: u64 = 0
         let landed = false
         while !landed {
-            let out = send_body(plan.clone(), "PUT".clone(), target.clone(), ctype.clone(), bytes.clone(), policy.clone(), move conn)
+            // B-12: one allocation for the part body, filled from disk in 1 MiB reads while its
+            // SHA-256 is computed — the digest and the bytes sent are the same on-disk bytes.
+            let piece = std.bytes.Bytes.with_capacity(want)
+            let hashed = append_chunk(plan.path.clone(), idx * plan.chunk, want, mut piece)
+            let digest = match hashed {
+                .Ok(d) => d,
+                .Err(f) => {
+                    std.sync.Shared.with_mutex(state, { mut s => {
+                        s.failed = f.code
+                    } })
+                    running = false
+                    break
+                }
+            }
+            let out = send_body(plan.clone(), "PUT".clone(), target.clone(), ctype.clone(), piece.into_vec(), Option.Some(digest.clone()), policy.clone(), move conn)
             let S3Sent { outcome, reuse } = out
             conn = reuse
             let code: u16 = 0
@@ -727,7 +792,7 @@ fn s3_worker(plan: Plan, upload_id: str, policy: baria2.net.TlsPolicy, state: st
 /// behind. Returns false when the abort itself did not go through (the caller reports it).
 fn abort_upload(plan: Plan, upload_id: str, policy: baria2.net.TlsPolicy) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let empty: Vec<u8> = Vec.new()
-    let out = send_body(plan.clone(), "DELETE".clone(), Option.Some("uploadId=${url_encode(upload_id.clone())}"), Option.None, empty, policy, Option.None)
+    let out = send_body(plan.clone(), "DELETE".clone(), Option.Some("uploadId=${url_encode(upload_id.clone())}"), Option.None, empty, Option.None, policy, Option.None)
     let S3Sent { outcome, reuse } = out
     baria2.net.close_optional(move reuse)
     match outcome {
@@ -748,7 +813,7 @@ fn run_s3(cfg: baria2.cli.Config, plan: Plan, policy: baria2.net.TlsPolicy) -> u
 
     // CreateMultipartUpload
     let empty: Vec<u8> = Vec.new()
-    let start = send_body(plan.clone(), "POST".clone(), Option.Some("uploads".clone()), Option.Some("application/xml".clone()), empty, policy.clone(), Option.None)
+    let start = send_body(plan.clone(), "POST".clone(), Option.Some("uploads".clone()), Option.Some("application/xml".clone()), empty, Option.None, policy.clone(), Option.None)
     let S3Sent { outcome: start_out, reuse: start_reuse } = start
     baria2.net.close_optional(move start_reuse)
     let started = match start_out {
@@ -850,7 +915,7 @@ fn run_s3(cfg: baria2.cli.Config, plan: Plan, policy: baria2.net.TlsPolicy) -> u
 
     // CompleteMultipartUpload: the part list is the whole contract — numbers and their ETags.
     let xml = complete_xml(etags.clone())
-    let done = send_body(plan.clone(), "POST".clone(), Option.Some("uploadId=${url_encode(upload_id.clone())}"), Option.Some("application/xml".clone()), xml, policy.clone(), Option.None)
+    let done = send_body(plan.clone(), "POST".clone(), Option.Some("uploadId=${url_encode(upload_id.clone())}"), Option.Some("application/xml".clone()), xml, Option.None, policy.clone(), Option.None)
     let S3Sent { outcome: done_out, reuse: done_reuse } = done
     baria2.net.close_optional(move done_reuse)
     let answer = match done_out {
@@ -889,6 +954,81 @@ fn run_s3(cfg: baria2.cli.Config, plan: Plan, policy: baria2.net.TlsPolicy) -> u
     0u8
 }
 
+/// B-12: the spooled body of a `--file=-` upload. `path` is a real file, so the ordinary chunk
+/// planner (size up front, random access per worker, sidecar resume) applies unchanged.
+pub struct Spooled {
+    pub path: str,
+    pub size: u64,
+    pub digest: str,
+}
+
+const SPOOL_NAME: str = "baria2-stdin.bin"
+
+/// Copies standard input into `<dir>/baria2-stdin.bin`, reading and writing 1 MiB at a time and
+/// hashing the same bytes, so a pipe of any length costs a flat ~1 MiB of buffer plus the file.
+/// The digest names the body: two different pipes of equal size never share a session.
+fn spool_stdin(dir: str) -> Result<Spooled, Fail> needs { std.sys.Fs, std.sys.Stdio } {
+    let base = if dir.len() == 0 { ".".clone() } else { dir.clone() }
+    let made: Result<(), ()> = try { .Ok(std.sys.Fs.make_dir_all(base.clone())?) } catch { _ => .Err(()) }
+    match made {
+        .Ok(_) => {}
+        .Err(_) => return .Err(oops("cannot create ${base}", 9)),
+    }
+    let path = "${base}/${SPOOL_NAME}"
+    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWriteCreateTrunc)?) } catch { _ => .Err(()) }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(_) => return .Err(oops("cannot write ${path}", 9)),
+    }
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(1048576)
+    let total: u64 = 0
+    let failure = false
+    let eof = false
+    while !eof {
+        buf.clear()
+        let got: Result<u64, ()> = try { .Ok(std.sys.Stdio.read_in_max(mut buf, 1048576)?) } catch { _ => .Err(()) }
+        match got {
+            .Ok(n) => {
+                if n == 0 {
+                    eof = true
+                } else {
+                    let landed: Result<u64, ()> = try { .Ok(std.sys.Fs.write_at(fd, total, buf.view_of())?) } catch { _ => .Err(()) }
+                    match landed {
+                        .Ok(_) => {
+                            std.crypto.Sha256.update(mut h, buf.view_of())
+                            total += n
+                        }
+                        .Err(_) => {
+                            failure = true
+                            eof = true
+                        }
+                    }
+                }
+            }
+            .Err(_) => {
+                failure = true
+                eof = true
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failure { return .Err(oops("cannot spool stdin to ${path}", 9)) }
+    let digest = baria2.checksum.hex_of(std.crypto.Sha256.finish(mut h))
+    .Ok(Spooled { path, size: total, digest })
+}
+
+/// The spool is a temporary copy of a pipe: once the upload has landed it is removed together
+/// with its sidecar. A failed run keeps both, so the same command can resume after the pipe is
+/// replayed. A user-named `--file` is never touched.
+fn drop_spool(plan: Plan) needs { std.sys.Fs } {
+    if plan.from_stdin {
+        let sidecar = state_path(plan.path.clone())
+        let _: Result<(), ()> = try { .Ok(std.sys.Fs.remove(plan.path.clone())?) } catch { _ => .Err(()) }
+        let _: Result<(), ()> = try { .Ok(std.sys.Fs.remove(sidecar)?) } catch { _ => .Err(()) }
+    }
+}
+
 fn base_name(path: str) -> str {
     let slash: Result<u64, ()> = try { .Ok(path.rfind("/")?) } catch { _ => .Err(()) }
     match slash {
@@ -905,42 +1045,88 @@ pub fn run(cfg: baria2.cli.Config) -> u8 needs { std.sys.Net, std.sys.Dns, std.s
             return 2
         }
     }
-    let path = match cfg.upload_file.clone() {
+    let source = match cfg.upload_file.clone() {
         .Some(v) => v,
         .None => {
-            std.sys.Stdio.eprintln("baria2: --file=<PATH> is required with --upload")
+            std.sys.Stdio.eprintln("baria2: --file=<PATH|-> is required with --upload")
             return 2
         }
     }
-    let statr: Result<std.sys.Stat, ()> = try { .Ok(std.sys.Fs.stat(path.clone())?) } catch { _ => .Err(()) }
-    let st = match statr {
-        .Ok(v) => v,
-        .Err(_) => {
-            std.sys.Stdio.eprintln("baria2: cannot read ${path}")
-            return 9
+    // B-12: `--file=-` reads the body from standard input. It is spooled to a real file first,
+    // so size, random access, the chunk planner, the workers and the resume sidecar all keep
+    // working unchanged; the spool is removed once the upload has landed.
+    let from_stdin = source.clone() == "-"
+    let spool: Option<Spooled> = if from_stdin {
+        let made = match spool_stdin(cfg.dir.clone()) {
+            .Ok(s) => s,
+            .Err(f) => {
+                std.sys.Stdio.eprintln("baria2: ${f.why}")
+                return f.code.to_u8()
+            }
+        }
+        if made.size == 0 {
+            std.sys.Stdio.eprintln("baria2: stdin is empty, nothing to upload")
+            let _: Result<(), ()> = try { .Ok(std.sys.Fs.remove(made.path.clone())?) } catch { _ => .Err(()) }
+            return 2
+        }
+        Option.Some(made)
+    } else {
+        Option.None
+    }
+    let path = match spool.clone() {
+        .Some(s) => s.path.clone(),
+        .None => source.clone(),
+    }
+    let size = match spool.clone() {
+        .Some(s) => s.size,
+        .None => {
+            let statr: Result<std.sys.Stat, ()> = try { .Ok(std.sys.Fs.stat(path.clone())?) } catch { _ => .Err(()) }
+            match statr {
+                .Ok(v) => v.len,
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("baria2: cannot read ${path}")
+                    return 9
+                }
+            }
         }
     }
-    if st.len == 0 {
+    if size == 0 {
         std.sys.Stdio.eprintln("baria2: ${path} is empty, nothing to upload")
         return 2
     }
-    let chunk = if cfg.chunk_size == 0 { st.len } else { std.num.min(cfg.chunk_size, st.len) }
-    let name = base_name(path.clone())
+    let chunk = if cfg.chunk_size == 0 { size } else { std.num.min(cfg.chunk_size, size) }
+    // A pipe has no basename: the server-side name is `--out` when given, else `stdin.bin`.
+    let name = if from_stdin {
+        match cfg.out.clone() {
+            .Some(v) => v,
+            .None => "stdin.bin".clone(),
+        }
+    } else {
+        base_name(path.clone())
+    }
+    let digest: Option<str> = match spool.clone() {
+        .Some(s) => Option.Some(s.digest.clone()),
+        .None => Option.None,
+    }
     let session = match cfg.upload_session.clone() {
         .Some(v) => v,
-        .None => derive_session(url.clone(), st.len, name.clone()),
+        .None => match digest.clone() {
+            .Some(d) => derive_session_stdin(url.clone(), size, name.clone(), d),
+            .None => derive_session(url.clone(), size, name.clone()),
+        },
     }
     let plan = Plan {
         url,
         path: path.clone(),
         name,
-        size: st.len,
+        size,
         chunk,
         session,
         concurrency: cfg.upload_concurrency,
         retries: cfg.upload_retries,
         headers: cfg.headers.clone(),
         ua: baria2.download.effective_ua(cfg.clone()),
+        from_stdin,
     }
     let total = chunk_count(plan.size, plan.chunk)
     let policy = match baria2.download.policy_from(cfg.clone()) {
@@ -950,7 +1136,9 @@ pub fn run(cfg: baria2.cli.Config) -> u8 needs { std.sys.Net, std.sys.Dns, std.s
     // `--upload-style=s3` swaps the wire protocol, not the planner: same file, same part size,
     // same worker pool and rate limit. The custom contract (and its sidecar resume) stays default.
     if cfg.upload_style.clone() == "s3" {
-        return run_s3(cfg.clone(), plan.clone(), policy)
+        let code = run_s3(cfg.clone(), plan.clone(), policy)
+        if code == 0 { drop_spool(plan.clone()) }
+        return code
     }
     let sidecar = state_path(path.clone())
     let flags = read_done(sidecar.clone(), plan.clone())
@@ -968,6 +1156,7 @@ pub fn run(cfg: baria2.cli.Config) -> u8 needs { std.sys.Net, std.sys.Dns, std.s
         if !cfg.quiet {
             std.sys.Stdio.eprintln("baria2: nothing to do, every chunk is already uploaded")
         }
+        drop_spool(plan.clone())
         return 0
     }
 
@@ -1074,5 +1263,6 @@ pub fn run(cfg: baria2.cli.Config) -> u8 needs { std.sys.Net, std.sys.Dns, std.s
             if !cfg.quiet { std.sys.Stdio.eprintln("baria2: uploaded ${plan.name}") }
         }
     }
+    drop_spool(plan.clone())
     0u8
 }

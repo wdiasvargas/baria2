@@ -31,6 +31,7 @@ cleanup() {
   [ -n "$SEED_PID" ] && kill "$SEED_PID" 2>/dev/null
   [ -n "${SEEDJOB:-}" ] && kill "$SEEDJOB" 2>/dev/null
   [ -n "${CHAINJOB:-}" ] && kill "$CHAINJOB" 2>/dev/null
+  [ -n "${SHJOB:-}" ] && kill "$SHJOB" 2>/dev/null
   [ -n "${VF_COUNTER:-}" ] && kill "$VF_COUNTER" 2>/dev/null
   [ -n "${TLSB34:-}" ] && kill "$TLSB34" 2>/dev/null
   [ -n "${RPC_PID:-}" ] && kill "$RPC_PID" 2>/dev/null
@@ -562,6 +563,101 @@ $BIN -q --upload="$UPURL" --file="$WORK/does-not-exist.bin" --chunk-size=1K >/de
 expect_code "a missing source file" 9 $?
 
 kill "$UPJOB" 2>/dev/null; wait "$UPJOB" 2>/dev/null
+
+say "== upload from stdin (B-12) =="
+# A dedicated receiver on a free port with its own --dir, so this section cannot collide with
+# the fixed-port upload server above or with a parallel suite.
+SHPORT=$(free_port)
+python3 tests/upload_server.py --port "$SHPORT" --header-log "$WORK/shd.log" > "$WORK/shup.log" 2>&1 &
+SHJOB=$!
+for _ in $(seq 1 30); do grep -q "upload server" "$WORK/shup.log" 2>/dev/null && break; sleep 0.2; done
+SHURL="http://127.0.0.1:$SHPORT/upload"
+sh_json() { curl -s "http://127.0.0.1:$SHPORT/status?session=$1"; }
+sh_field() { sh_json "$1" | python3 -c "import json,sys;print(json.load(sys.stdin)['$2'])"; }
+sh_s3_field() { curl -s "http://127.0.0.1:$SHPORT/status?key=$1" | python3 -c "import json,sys;print(json.load(sys.stdin)['$2'])"; }
+
+head -c 300 /dev/urandom > "$WORK/stdin.src"
+SH_SHA=$(shasum -a 256 "$WORK/stdin.src" | cut -d' ' -f1)
+mkdir -p "$WORK/stdin1"
+# One worker, so the X-Chunk-SHA256 headers arrive in chunk order for the digest assertion below.
+head -c 300 /dev/urandom | tee "$WORK/stdin.src" | \
+  $BIN -q --upload="$SHURL" --file=- --chunk-size=64 --upload-session=stdin1 \
+    --upload-concurrency=1 -d "$WORK/stdin1"
+expect_code "stdin upload in five chunks" 0 $?
+SH_SHA=$(shasum -a 256 "$WORK/stdin.src" | cut -d' ' -f1)
+if [ "$(sh_field stdin1 complete)" = "True" ] && [ "$(sh_field stdin1 sha256)" = "$SH_SHA" ]; then
+  ok "the server reassembled a pipe byte-exactly"
+else
+  bad "stdin reassembly differs: $(sh_json stdin1)"
+fi
+if [ ! -f "$WORK/stdin1/baria2-stdin.bin" ]; then
+  ok "the stdin spool is removed once uploaded"
+else
+  bad "the stdin spool survived a completed upload"
+fi
+# B-12: each chunk's digest must describe the on-disk bytes that request carried.
+python3 - "$WORK/stdin.src" "$WORK/shd.log" <<'PY'
+import hashlib, sys
+data = open(sys.argv[1], 'rb').read()
+want = [hashlib.sha256(data[i:i + 64]).hexdigest() for i in range(0, len(data), 64)]
+got = [line.split(':', 1)[1].strip() for line in open(sys.argv[2])
+       if line.lower().startswith('x-chunk-sha256')]
+sys.exit(0 if got == want else 1)
+PY
+if [ $? = 0 ]; then
+  ok "every chunk carried the SHA-256 of its on-disk bytes"
+else
+  bad "X-Chunk-SHA256 headers do not match the source chunks"
+fi
+
+# Two workers over a multi-chunk pipe: same bytes, same contract.
+mkdir -p "$WORK/stdin2"
+cat "$WORK/stdin.src" | \
+  $BIN -q --upload="$SHURL" --file=- --chunk-size=64 --upload-session=stdin2 \
+    --upload-concurrency=2 -d "$WORK/stdin2"
+expect_code "stdin upload over two workers" 0 $?
+if [ "$(sh_field stdin2 chunks)" = "5" ] && [ "$(sh_field stdin2 sha256)" = "$SH_SHA" ]; then
+  ok "the two-worker stdin upload reassembled byte-exactly"
+else
+  bad "two-worker stdin upload is wrong: $(sh_json stdin2)"
+fi
+
+# An empty pipe is a usage error, before any network I/O.
+mkdir -p "$WORK/stdin3"
+printf '' | \
+  $BIN -q --upload="$SHURL" --file=- --chunk-size=64 --upload-session=stdinempty -d "$WORK/stdin3"
+expect_code "empty stdin" 2 $?
+if [ -z "$(ls -A "$WORK/stdin3")" ]; then
+  ok "empty stdin left no spool behind"
+else
+  bad "empty stdin left: $(ls -A "$WORK/stdin3")"
+fi
+if [ "$(sh_field stdinempty requests)" = "0" ]; then
+  ok "empty stdin sent nothing"
+else
+  bad "empty stdin reached the server"
+fi
+
+# The S3 path reads the same spool, so a pipe works there too.
+mkdir -p "$WORK/stdin4"
+head -c 300 /dev/urandom | tee "$WORK/stdin4.src" | \
+  $BIN -q --upload="$SHURL/s3stdin" --file=- --chunk-size=64 --upload-style=s3 \
+    --upload-concurrency=2 -d "$WORK/stdin4"
+expect_code "stdin upload with --upload-style=s3" 0 $?
+SH4_SHA=$(shasum -a 256 "$WORK/stdin4.src" | cut -d' ' -f1)
+if [ "$(sh_s3_field /upload/s3stdin complete)" = "True" ] && \
+   [ "$(sh_s3_field /upload/s3stdin sha256)" = "$SH4_SHA" ] && \
+   [ "$(sh_s3_field /upload/s3stdin parts)" = "5" ]; then
+  ok "the S3 multipart upload from stdin reassembled byte-exactly"
+else
+  bad "stdin S3 upload is wrong: $(sh_s3_field /upload/s3stdin complete)/$(sh_s3_field /upload/s3stdin bytes)"
+fi
+if [ ! -f "$WORK/stdin4/baria2-stdin.bin" ]; then
+  ok "the S3 stdin spool is removed once completed"
+else
+  bad "the S3 stdin spool survived a completed upload"
+fi
+kill "$SHJOB" 2>/dev/null; wait "$SHJOB" 2>/dev/null
 
 say "== socks5 proxy =="
 # Free ports, so two suites on different PORTs do not fight over the proxy sockets.

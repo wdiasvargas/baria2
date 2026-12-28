@@ -180,7 +180,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
 | `--no-dht-announce` | off | do not publish a seeded torrent to the DHT |
 | `--dht-listen-port=<PORT>` | = `--listen-port` | UDP port that answers DHT queries |
 | `--upload=<URL>` | — | upload a file in chunks instead of downloading |
-| `--file=<PATH>` | — | source file for `--upload` |
+| `--file=<PATH\|->` | — | source file for `--upload`; `-` reads stdin |
 | `--chunk-size=<BYTES\|NM>` | whole file | upload chunk size |
 | `--upload-concurrency=<N>` | 2 | chunks in flight at once |
 | `--upload-retries=<N>` | 3 | retries per chunk on a transient failure |
@@ -378,6 +378,22 @@ field contract: every chunk is a `multipart/form-data` POST carrying `session`, 
 `chunk_offset`, `chunk_count`, `filename` and the bytes in `file`, and the finished chunks are
 recorded in `<file>.baria2-upload`, so a rerun resumes instead of re-sending. A server has to be
 written against those fields.
+
+`--file=-` uploads a pipe. Standard input is spooled to `<dir>/baria2-stdin.bin` in 1 MiB reads
+and writes — memory stays flat while spooling, the disk file costs the body's size — and then
+the ordinary planner runs, so `--chunk-size`, `--upload-concurrency`, rate limits and resume all
+mean the same thing. The spool is removed on success; a failed run keeps it and its sidecar, so
+replaying the same bytes resumes, and the session is derived from the body's SHA-256, so a
+different pipe of equal length starts a new session instead of merging chunks. The server-side
+name is `--out` when given, otherwise `stdin.bin`. Empty stdin exits 2 before any network I/O.
+Both protocols read chunk bodies from that spool, so `--upload-style=s3` works with `--file=-`
+too. As with a named file, no `--chunk-size` means one request body for the whole input: pass
+one (8M, say) when the pipe can be large.
+
+Every chunk body is read from disk through one 1 MiB buffer and its SHA-256 is computed from
+those same bytes; the digest travels as `X-Chunk-SHA256` on the custom POST and on each S3
+`UploadPart`. An 8 MiB chunk therefore occupies one body buffer, not a chunk copy plus the
+request body.
 
 `--upload-style=s3` speaks S3/OpenStack multipart instead, so the same file goes into bucket
 storage unchanged: `POST <object>?uploads` returns an `UploadId`, each part is a plain
