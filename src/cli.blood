@@ -30,6 +30,18 @@ pub struct Config {
     pub connect_timeout: u64,
     /// Abort a transfer whose measured rate stays below this many bytes/s (0 = off).
     pub lowest_speed_limit: u64,
+    /// B-24: an existing target is replaced instead of being kept (aria2's default is false:
+    /// a second download of the same URL must not silently destroy the first copy).
+    pub allow_overwrite: bool,
+    /// B-24: when the target exists and `--allow-overwrite` is off, write `name.1.ext`,
+    /// `name.2.ext`, ... instead. Off means the download is refused (exit 13).
+    pub auto_file_renaming: bool,
+    /// B-24: set the local file's mtime from the server's `Last-Modified`.
+    pub remote_time: bool,
+    /// B-24: send `If-Modified-Since` for an existing target and treat HTTP 304 as success.
+    pub conditional_get: bool,
+    /// B-24: read a `Content-Disposition` filename as UTF-8 instead of ISO-8859-1.
+    pub content_disposition_utf8: bool,
     /// PEM bundle used instead of the system anchors (private CA / self-signed test server).
     pub ca_certificate: Option<str>,
     /// Ceiling on simultaneous BitTorrent peers.
@@ -113,6 +125,18 @@ usage: baria2 [options] <url...>
                                        0 = let the OS decide)
       --lowest-speed-limit=<SPEED>     abort a transfer that stays below this rate, e.g. 5K
                                        or 2M (default: 0 = off)
+      --allow-overwrite[=true|false]   replace a target that is already there instead of
+                                       keeping it (default: false)
+      --auto-file-renaming[=true|false]
+                                       an existing target becomes name.1.ext, name.2.ext, ...
+                                       (default: true)
+      --remote-time[=true|false]       set the local file's mtime from Last-Modified
+                                       (default: false)
+      --conditional-get[=true|false]   ask with If-Modified-Since and stop on HTTP 304
+                                       (default: false)
+      --content-disposition-default-utf8[=true|false]
+                                       read a Content-Disposition filename as UTF-8 instead of
+                                       ISO-8859-1 (default: false)
       --ca-certificate=<FILE>          trust this PEM bundle instead of the system roots
       --max-peers=<N>                  simultaneous BitTorrent peers (default 20)
       --dht-bootstrap=<host:port,...>  DHT entry points (default: public routers)
@@ -154,8 +178,8 @@ usage: baria2 [options] <url...>
   -h, --help                           this text
   -V, --version                        print version
 
-exit codes: 0 ok, 2 bad CLI, 3 bad URL/404, 6 network/DNS, 7 incomplete,
-            9 write/disk, 18 file validation, 32 checksum mismatch
+exit codes: 0 ok, 2 bad CLI, 3 bad URL/404, 6 network/DNS, 7 incomplete, 9 write/disk,
+            13 file already exists, 18 file validation, 32 checksum mismatch
 """
 
 pub fn default_config() -> Config {
@@ -182,6 +206,15 @@ pub fn default_config() -> Config {
         timeout: 15,
         connect_timeout: 60,
         lowest_speed_limit: 0,
+        // B-24 defaults are aria2's: a second download never clobbers the first, it renames;
+        // nothing is sent conditionally and the server's Last-Modified is not adopted, and a
+        // Content-Disposition name is read as ISO-8859-1 unless --content-disposition-
+        // default-utf8 says otherwise.
+        allow_overwrite: false,
+        auto_file_renaming: true,
+        remote_time: false,
+        conditional_get: false,
+        content_disposition_utf8: false,
         ca_certificate: Option<str>.None,
         max_peers: 20,
         dht_bootstrap: Option<str>.None,
@@ -246,9 +279,18 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
         let inline_val = if eq == NOFIND { Option<str>.None } else { Option.Some(a[eq + 1..].clone()) }
         let short_attached = glued
         if name.starts_with("--") || name.starts_with("-") {
-            let (value, consumed) = match value_for(name, inline_val, short_attached, args, i) {
-                .Ok(v) => v,
-                .Err(e) => { return .Err(e) }
+            // B-24's file-policy flags are switches: `--flag` alone means true, so they get
+            // their value differently from the flags that always need one.
+            let (value, consumed) = if bool_flag(name.clone()) {
+                match bool_value(name.clone(), inline_val, args, i) {
+                    .Ok(v) => v,
+                    .Err(e) => { return .Err(e) }
+                }
+            } else {
+                match value_for(name, inline_val, short_attached, args, i) {
+                    .Ok(v) => v,
+                    .Err(e) => { return .Err(e) }
+                }
             }
             match flag_target(name) {
                 .Some(.MaxConn) => {
@@ -417,6 +459,36 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                         .None => { return .Err(bad_value("--lowest-speed-limit", value)) }
                     }
                 }
+                .Some(.AllowOverwrite) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.allow_overwrite = v,
+                        .None => { return .Err(bad_bool("--allow-overwrite", value)) }
+                    }
+                }
+                .Some(.AutoRename) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.auto_file_renaming = v,
+                        .None => { return .Err(bad_bool("--auto-file-renaming", value)) }
+                    }
+                }
+                .Some(.RemoteTime) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.remote_time = v,
+                        .None => { return .Err(bad_bool("--remote-time", value)) }
+                    }
+                }
+                .Some(.ConditionalGet) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.conditional_get = v,
+                        .None => { return .Err(bad_bool("--conditional-get", value)) }
+                    }
+                }
+                .Some(.CdUtf8) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.content_disposition_utf8 = v,
+                        .None => { return .Err(bad_bool("--content-disposition-default-utf8", value)) }
+                    }
+                }
                 .Some(.Dir) => cfg.dir = value,
                 .Some(.Out) => cfg.out = Option.Some(value),
                 .Some(.CaCert) => cfg.ca_certificate = Option.Some(value),
@@ -507,6 +579,13 @@ fn config_rate(raw: str, key: str, line_no: u64, source: str) -> Result<u64, str
     }
 }
 
+fn config_bool(raw: str, key: str, line_no: u64, source: str) -> Result<bool, str> {
+    match parse_bool(raw.clone()) {
+        .Some(v) => .Ok(v),
+        .None => .Err("baria2: ${source}: line ${line_no}: '${key}' expects true or false"),
+    }
+}
+
 fn config_string(raw: str, key: str, line_no: u64, source: str) -> Result<str, str> {
     if raw.len() == 0 {
         return .Err("baria2: ${source}: line ${line_no}: '${key}' needs a value")
@@ -556,6 +635,16 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
             cfg.timeout = std.num.min(600, config_int(raw_value, key, line_no, source)?)
         } else if key == "connect-timeout" {
             cfg.connect_timeout = std.num.min(600, config_int(raw_value, key, line_no, source)?)
+        } else if key == "allow-overwrite" {
+            cfg.allow_overwrite = config_bool(raw_value, key, line_no, source)?
+        } else if key == "auto-file-renaming" {
+            cfg.auto_file_renaming = config_bool(raw_value, key, line_no, source)?
+        } else if key == "remote-time" {
+            cfg.remote_time = config_bool(raw_value, key, line_no, source)?
+        } else if key == "conditional-get" {
+            cfg.conditional_get = config_bool(raw_value, key, line_no, source)?
+        } else if key == "content-disposition-default-utf8" {
+            cfg.content_disposition_utf8 = config_bool(raw_value, key, line_no, source)?
         } else if key == "lowest-speed-limit" {
             cfg.lowest_speed_limit = config_rate(raw_value, key, line_no, source)?
         } else if key == "max-overall-download-limit" {
@@ -593,6 +682,11 @@ pub enum Target {
     Timeout,
     ConnectTimeout,
     LowestSpeed,
+    AllowOverwrite,
+    AutoRename,
+    RemoteTime,
+    ConditionalGet,
+    CdUtf8,
     Dir,
     Out,
     CaCert,
@@ -637,6 +731,11 @@ fn flag_target(name: str) -> Option<Target> {
         "--timeout" => .Some(.Timeout),
         "--connect-timeout" => .Some(.ConnectTimeout),
         "--lowest-speed-limit" => .Some(.LowestSpeed),
+        "--allow-overwrite" => .Some(.AllowOverwrite),
+        "--auto-file-renaming" => .Some(.AutoRename),
+        "--remote-time" => .Some(.RemoteTime),
+        "--conditional-get" => .Some(.ConditionalGet),
+        "--content-disposition-default-utf8" => .Some(.CdUtf8),
         "--dir" | "-d" => .Some(.Dir),
         "--out" | "-o" => .Some(.Out),
         "--ca-certificate" => .Some(.CaCert),
@@ -734,6 +833,41 @@ fn parse_positive(text: str) -> Option<u64> {
 
 fn bad_value(flag: str, value: str) -> str {
     "baria2: invalid value for ${flag}: '${value}' (expected a positive integer)"
+}
+
+fn bad_bool(flag: str, value: str) -> str {
+    "baria2: invalid value for ${flag}: '${value}' (expected true or false)"
+}
+
+/// B-24: the file-policy switches, which may be written without a value.
+fn bool_flag(name: str) -> bool {
+    match name {
+        "--allow-overwrite" | "--auto-file-renaming" | "--remote-time" | "--conditional-get" | "--content-disposition-default-utf8" => true,
+        _ => false,
+    }
+}
+
+/// `--flag` is true, `--flag=false` is false, and `--flag false` is accepted because aria2
+/// reads it that way too. Anything else is a bad value (exit 2).
+fn bool_value(name: str, inline_val: Option<str>, args: Vec<str>, i: u64) -> Result<(str, u64), str> {
+    match inline_val {
+        .Some(v) => .Ok((v.clone(), 1)),
+        .None => {
+            if i + 1 < args.len() {
+                let next = args[i + 1].clone()
+                if next == "true" || next == "false" { return .Ok((next, 2)) }
+            }
+            .Ok(("true".clone(), 1))
+        }
+    }
+}
+
+/// Config-file and command-line booleans: true/false, with 1/0 accepted as aliases.
+fn parse_bool(text: str) -> Option<bool> {
+    let t = text.trim()
+    if t == "true" || t == "1" { return .Some(true) }
+    if t == "false" || t == "0" { return .Some(false) }
+    .None
 }
 
 /// `--header "Name: value"` -> (name, value), trimmed, first colon only.

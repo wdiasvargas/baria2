@@ -34,6 +34,12 @@ exercise the fallback paths a downloader needs:
                   (B-23: --timeout)
   /trickle.bin    the body in 4 KiB pieces every 400 ms (~10 KiB/s), to trip
                   --lowest-speed-limit (B-23)
+  /cd/utf8, /cd/latin
+                 file.bin's body plus `Content-Disposition: attachment; filename="caf%C3%A9.bin"`
+                 (or `r%E9sum%E9.txt`), i.e. percent-encoded non-ASCII names to decode
+                 (B-24: --content-disposition-default-utf8 vs the ISO-8859-1 default)
+  /conditional.bin  file.bin, but a GET/HEAD whose If-Modified-Since is not older than
+                 Last-Modified is answered 304 with no body (B-24: --conditional-get, --remote-time)
   /stats          ?path=/file.bin -> {"path", "connections", "requests", "bytes", "slow_bytes"}
                   from the server's side; `&reset=1` zeroes that path first. Connections are
                   counted by (path, client port), so reuse shows up as fewer connections than
@@ -43,6 +49,7 @@ Usage: python3 server.py [--port 8080] [--size 1048576] [--chunk-delay 0.05]
 """
 import argparse
 import base64
+import email.utils
 import hashlib
 import hmac
 import json
@@ -53,6 +60,7 @@ import struct
 import sys
 import threading
 import time
+from datetime import timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ARGS = None
@@ -97,6 +105,26 @@ def stats_snapshot(path, reset=False):
 def stat_entry(path):
     """STATS entry for `path`; caller holds STATS_LOCK."""
     return STATS.setdefault(path, {"conns": set(), "reqs": 0, "bytes": 0, "slow_bytes": 0})
+
+
+def not_modified_since(value):
+    """True when the client's date is not older than LAST_MODIFIED (B-24).
+
+    HTTP dates have one-second resolution, so a timestamp inside the same second counts as
+    "not modified", which is what a server comparing them would do.
+    """
+    try:
+        seen = email.utils.parsedate_to_datetime(value)
+        remote = email.utils.parsedate_to_datetime(LAST_MODIFIED)
+    except (TypeError, ValueError):
+        return False
+    if seen is None or remote is None:
+        return False
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=timezone.utc)
+    if remote.tzinfo is None:
+        remote = remote.replace(tzinfo=timezone.utc)
+    return seen >= remote
 
 
 def stats_note(path, port):
@@ -474,6 +502,30 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_body(0, len(BODY) - 1, 200, extra)
             else:
                 self._send_body(rng[0], rng[1], 206, extra)
+            return
+        if path == "/cd/utf8" or path == "/cd/latin":
+            # B-24: the same name bytes, for the two interpretations of the flag.
+            encoded = "caf%C3%A9.bin" if path == "/cd/utf8" else "r%E9sum%E9.txt"
+            extra = {"Accept-Ranges": "bytes", "Content-Disposition": f'attachment; filename="{encoded}"'}
+            rng = self._parse_range()
+            if rng is None:
+                self._send_body(0, len(BODY) - 1, 200, extra)
+            else:
+                self._send_body(rng[0], rng[1], 206, extra)
+            return
+        if path == "/conditional.bin":
+            since = self.headers.get("If-Modified-Since")
+            if since and not_modified_since(since):
+                self.send_response(304)
+                self.send_header("ETag", ETAG)
+                self.send_header("Last-Modified", LAST_MODIFIED)
+                self.end_headers()
+                return
+            rng = self._parse_range()
+            if rng is None:
+                self._send_body(0, len(BODY) - 1, 200, {"Accept-Ranges": "bytes"})
+            else:
+                self._send_body(rng[0], rng[1], 206, {"Accept-Ranges": "bytes"})
             return
         if path == "/chunked.bin":
             # No length, no ranges: a correct client must stream and decode chunks.

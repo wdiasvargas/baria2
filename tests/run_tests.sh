@@ -1527,6 +1527,128 @@ if [ -f "$B10C/f.bin.baria2" ]; then
   fi
 fi
 
+say "== file policy (B-24) =="
+# The same URL mirrored twice into one directory must not destroy the first copy: aria2 keeps
+# it and writes name.1.ext, then name.2.ext.
+mtime_of() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1"; }
+mkdir -p "$WORK/fp1"
+$BIN -q -x 1 -s 1 -d "$WORK/fp1" -o f.bin "$BASE/file.bin"
+expect_code "B-24: first download" 0 $?
+cmp_hash "B-24: first copy is byte-exact" "$WORK/fp1/f.bin"
+$BIN -q -x 1 -s 1 -d "$WORK/fp1" -o f.bin "$BASE/file.bin"
+expect_code "B-24: second download does not clobber" 0 $?
+if [ -f "$WORK/fp1/f.1.bin" ]; then ok "B-24: an existing target becomes f.1.bin"; else bad "B-24: no f.1.bin after the second download"; fi
+cmp_hash "B-24: the first copy survived" "$WORK/fp1/f.bin"
+cmp_hash "B-24: the renamed copy has the same bytes" "$WORK/fp1/f.1.bin"
+$BIN -q -x 1 -s 1 -d "$WORK/fp1" -o f.bin "$BASE/file.bin"
+if [ -f "$WORK/fp1/f.2.bin" ]; then ok "B-24: the third download counts up to f.2.bin"; else bad "B-24: no f.2.bin after the third download"; fi
+
+# --allow-overwrite replaces in place, with no rename left behind.
+mkdir -p "$WORK/fp2"
+$BIN -q -x 1 -s 1 -d "$WORK/fp2" -o f.bin "$BASE/file.bin"
+printf 'a local edit that only --allow-overwrite may destroy\n' > "$WORK/fp2/f.bin"
+$BIN -q -x 1 -s 1 -d "$WORK/fp2" -o f.bin --allow-overwrite=true "$BASE/file.bin"
+expect_code "B-24: --allow-overwrite=true exits 0" 0 $?
+cmp_hash "B-24: --allow-overwrite replaced the file in place" "$WORK/fp2/f.bin"
+if [ -f "$WORK/fp2/f.1.bin" ]; then bad "B-24: --allow-overwrite still renamed"; else ok "B-24: --allow-overwrite left no renamed copy"; fi
+# Both knobs off: refuse (aria2's "file already existed"), never overwrite silently.
+$BIN -q -x 1 -s 1 -d "$WORK/fp2" -o f.bin --allow-overwrite=false --auto-file-renaming=false "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-24: overwrite off + renaming off refuses (exit 13)" 13 $?
+
+# --checksum must hash the file the rename produced, not the name the URL implies.
+mkdir -p "$WORK/fp3"
+$BIN -q -x 1 -s 1 -d "$WORK/fp3" -o f.bin "$BASE/file.bin"
+$BIN -q -x 1 -s 1 -d "$WORK/fp3" -o f.bin --checksum=sha-256="$REF256" "$BASE/file.bin"
+expect_code "B-24: a renamed copy is verified, not reported missing (exit 0)" 0 $?
+cmp_hash "B-24: the verified renamed copy is byte-exact" "$WORK/fp3/f.1.bin"
+
+# --conditional-get: the server answers 304 when the local file is not older, and nothing is
+# transferred or touched.
+mkdir -p "$WORK/fp4"
+$BIN -q -d "$WORK/fp4" -o c.bin "$BASE/conditional.bin"
+expect_code "B-24: conditional-get seed download" 0 $?
+CG_MTIME=$(mtime_of "$WORK/fp4/c.bin")
+CG_HASH=$(shasum -a 256 "$WORK/fp4/c.bin" | cut -d' ' -f1)
+stats_reset /conditional.bin
+CG_MARK=$(wc -l < "$WORK/hdr.log")
+$BIN -q -d "$WORK/fp4" -o c.bin --conditional-get "$BASE/conditional.bin"
+expect_code "B-24: a 304 is a success" 0 $?
+tail -n +$((CG_MARK + 1)) "$WORK/hdr.log" > "$WORK/fp-ims.log"
+if grep -q '^If-Modified-Since: .*GMT$' "$WORK/fp-ims.log"; then
+  ok "B-24: If-Modified-Since is sent from the local file"
+else
+  bad "B-24: no If-Modified-Since on the conditional request"
+fi
+if [ "$(stats_field /conditional.bin bytes)" = "0" ]; then ok "B-24: a 304 transfers no body"; else bad "B-24: a 304 still transferred $(stats_field /conditional.bin bytes) bytes"; fi
+if [ "$(mtime_of "$WORK/fp4/c.bin")" = "$CG_MTIME" ] && [ "$(shasum -a 256 "$WORK/fp4/c.bin" | cut -d' ' -f1)" = "$CG_HASH" ]; then
+  ok "B-24: a 304 leaves the file untouched"
+else
+  bad "B-24: a 304 rewrote the file"
+fi
+if [ -f "$WORK/fp4/c.1.bin" ]; then bad "B-24: a 304 produced a renamed copy"; else ok "B-24: a 304 produces no second file"; fi
+# A stale local copy (older than Last-Modified) is refreshed in place: --conditional-get is
+# about keeping the name, not about inventing c.1.bin.
+printf 'stale content\n' > "$WORK/fp4/c.bin"
+touch -t 202001010000 "$WORK/fp4/c.bin"
+$BIN -q -d "$WORK/fp4" -o c.bin --conditional-get "$BASE/conditional.bin"
+expect_code "B-24: a stale copy is re-fetched" 0 $?
+cmp_hash "B-24: the stale copy was replaced in place" "$WORK/fp4/c.bin"
+if [ -f "$WORK/fp4/c.1.bin" ]; then bad "B-24: refreshing a stale copy renamed it"; else ok "B-24: refreshing a stale copy kept the name"; fi
+
+# --remote-time takes the mtime from Last-Modified ("Wed, 01 Jan 2025 00:00:00 GMT").
+mkdir -p "$WORK/fp5" "$WORK/fp6"
+$BIN -q -d "$WORK/fp5" -o r.bin --remote-time "$BASE/file.bin"
+expect_code "B-24: --remote-time exits 0" 0 $?
+if [ "$(mtime_of "$WORK/fp5/r.bin")" = "1735689600" ]; then ok "B-24: --remote-time set the mtime to Last-Modified"; else bad "B-24: mtime is $(mtime_of "$WORK/fp5/r.bin"), wanted 1735689600"; fi
+$BIN -q -d "$WORK/fp6" -o r.bin "$BASE/file.bin"
+if [ "$(mtime_of "$WORK/fp6/r.bin")" != "1735689600" ]; then ok "B-24: without --remote-time the mtime stays local"; else bad "B-24: the mtime was set without --remote-time"; fi
+
+# A UTF-8 Content-Disposition name is written as UTF-8; the default stays ISO-8859-1, which is
+# the difference the flag is named after.
+mkdir -p "$WORK/fp7" "$WORK/fp8"
+$BIN -q -d "$WORK/fp7" --content-disposition-default-utf8 "$BASE/cd/utf8"
+expect_code "B-24: Content-Disposition download exits 0" 0 $?
+if [ -f "$WORK/fp7/café.bin" ]; then ok "B-24: a UTF-8 Content-Disposition name is written correctly"; else bad "B-24: expected $WORK/fp7/café.bin, found $(ls "$WORK/fp7")"; fi
+cmp_hash "B-24: the UTF-8-named file is byte-exact" "$WORK/fp7/café.bin"
+$BIN -q -d "$WORK/fp8" "$BASE/cd/utf8"
+if [ -f "$WORK/fp8/cafÃ©.bin" ]; then ok "B-24: without the flag the same bytes decode as ISO-8859-1"; else bad "B-24: ISO-8859-1 naming changed ($(ls "$WORK/fp8"))"; fi
+
+# A .part with its control file is resumed, never renamed: resuming into a different file
+# would throw the downloaded bytes away.
+mkdir -p "$WORK/fp9"
+$BIN -q -x 2 -s 2 -d "$WORK/fp9" -o f.bin "$BASE/file.bin?delay=0.2" &
+FPPID=$!
+sleep 1.2
+kill -9 "$FPPID" 2>/dev/null
+wait "$FPPID" 2>/dev/null
+if [ -f "$WORK/fp9/f.bin.part" ] && [ -f "$WORK/fp9/f.bin.baria2" ]; then
+  $BIN -q -c -x 2 -s 2 -d "$WORK/fp9" -o f.bin "$BASE/file.bin?delay=0.2"
+  expect_code "B-24: a .part/control pair still resumes" 0 $?
+  cmp_hash "B-24: the resumed file is byte-exact" "$WORK/fp9/f.bin"
+  if [ -f "$WORK/fp9/f.1.bin" ]; then bad "B-24: resume renamed the target"; else ok "B-24: resume kept the target name"; fi
+else
+  bad "B-24: no resume state produced by interruption"
+fi
+
+# The same policy is reachable from ~/.baria2.toml, and a bad boolean is a usage error.
+mkdir -p "$WORK/fpcfg/home" "$WORK/fpcfg/out" "$WORK/fpbad/home" "$WORK/fpbad2/home"
+printf 'dir = "%s"\nallow-overwrite = true\n' "$WORK/fpcfg/out" > "$WORK/fpcfg/home/.baria2.toml"
+$BIN -q -x 1 -s 1 -d "$WORK/fpcfg/out" -o f.bin "$BASE/file.bin"
+printf 'local edit\n' > "$WORK/fpcfg/out/f.bin"
+HOME="$WORK/fpcfg/home" $BIN -q -x 1 -s 1 -o f.bin "$BASE/file.bin"
+expect_code "B-24: config allow-overwrite = true exits 0" 0 $?
+cmp_hash "B-24: config allow-overwrite replaced the file" "$WORK/fpcfg/out/f.bin"
+if [ -f "$WORK/fpcfg/out/f.1.bin" ]; then bad "B-24: config allow-overwrite still renamed"; else ok "B-24: config allow-overwrite left no renamed copy"; fi
+printf 'conditional-get = maybe\n' > "$WORK/fpbad/home/.baria2.toml"
+HOME="$WORK/fpbad/home" $BIN -q "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-24: config conditional-get = maybe is rejected" 2 $?
+
+$BIN --allow-overwrite=yes "$BASE/file.bin" >/dev/null 2>&1; expect_code "B-24: --allow-overwrite=yes is a usage error" 2 $?
+$BIN --auto-file-renaming=nope "$BASE/file.bin" >/dev/null 2>&1; expect_code "B-24: --auto-file-renaming=nope is a usage error" 2 $?
+$BIN --remote-time=maybe "$BASE/file.bin" >/dev/null 2>&1; expect_code "B-24: --remote-time=maybe is a usage error" 2 $?
+$BIN --conditional-get=maybe "$BASE/file.bin" >/dev/null 2>&1; expect_code "B-24: --conditional-get=maybe is a usage error" 2 $?
+$BIN --content-disposition-default-utf8=maybe "$BASE/file.bin" >/dev/null 2>&1; expect_code "B-24: --content-disposition-default-utf8=maybe is a usage error" 2 $?
+
 say ""
 say "passed: $PASS   failed: $FAIL"
 [ "$FAIL" -eq 0 ]

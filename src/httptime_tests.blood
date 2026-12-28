@@ -1,0 +1,32 @@
+namespace baria2.httptime
+
+/// The format a server puts in Last-Modified and expects back in If-Modified-Since.
+test "format writes an IMF-fixdate" {
+    assert format(1735689600000000000) == "Wed, 01 Jan 2025 00:00:00 GMT"
+    // Single-digit day and time are zero-padded, never space-padded.
+    assert format(1704153661000000000) == "Tue, 02 Jan 2024 00:01:01 GMT"
+    // The epoch itself.
+    assert format(0) == "Thu, 01 Jan 1970 00:00:00 GMT"
+}
+
+/// Parsing is the inverse of formatting, which is what makes --remote-time and
+/// --conditional-get agree with each other.
+test "parse reads an IMF-fixdate" {
+    let got = parse("Wed, 01 Jan 2025 00:00:00 GMT") ?? { -1 }
+    assert got == 1735689600000000000
+    let again = parse(format(got)) ?? { -1 }
+    assert again == got
+    // A different weekday is redundant with the date and must not matter.
+    let wrong_day = parse("Fri, 01 Jan 2025 00:00:00 GMT") ?? { -1 }
+    assert wrong_day == got
+}
+
+/// Anything that is not a date answers None instead of a guess.
+test "parse refuses what it cannot read" {
+    assert parse("").is_none()
+    assert parse("not a date").is_none()
+    assert parse("Wed, 32 Jan 2025 00:00:00 GMT").is_none()
+    assert parse("Wed, 01 Foo 2025 00:00:00 GMT").is_none()
+    assert parse("Wed, 01 Jan 2025 25:00:00 GMT").is_none()
+    assert parse("Wed, 01 Jan 2025").is_none()
+}

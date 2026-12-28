@@ -15,24 +15,25 @@ struct WorkSet {
     errors: std.sync.Shared<std.sync.Mutex<Vec<(u16, str)>>>,
 }
 
-/// Runs one URL end to end and returns its aria2c-compatible exit code.
-pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+/// Runs one URL end to end and returns its aria2c-compatible exit code, plus the file it
+/// actually wrote: `--checksum` has to hash the renamed target, not the name the URL implies.
+pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits) -> (u16, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // SOCKS5 in this build tunnels TCP/HTTP only; DHT, udp trackers and peer
     // connections would bypass the proxy, so BitTorrent over --socks is refused
     // (B-15) instead of silently leaking traffic.
     if cfg.socks.is_some() && (text.starts_with("magnet:") || text.ends_with(".torrent")) {
         std.sys.Stdio.eprintln("baria2: --socks cannot carry BitTorrent (DHT/udp/peers bypass the proxy); refusing this torrent")
-        return 2
+        return (2, Option.None)
     }
-    let outcome: Result<(), baria2.worker.Failure> = try { .Ok(attempt(text, cfg, policy, limits)?) } catch {
+    let outcome: Result<str, baria2.worker.Failure> = try { .Ok(attempt(text, cfg, policy, limits)?) } catch {
         baria2.worker.Failure { code, message } => .Err(baria2.worker.failure_public(code, message)),
         std.Malformed { .. } => .Err(baria2.worker.failure_public(3, "malformed URL: ${text}")),
     }
     match outcome {
-        .Ok(_) => 0u16,
+        .Ok(path) => (0u16, Option.Some(path)),
         .Err(f) => {
             if !cfg.quiet { std.sys.Stdio.eprintln("baria2: ${f.message}") }
-            f.code
+            (f.code, Option.None)
         }
     }
 }
@@ -221,10 +222,10 @@ fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.n
         if i > 0 && !eff.quiet {
             std.sys.Stdio.eprintln("baria2: trying mirror ${i + 1}/${entry.urls.len()}")
         }
-        let c = run_one(entry.urls[i].clone(), eff, policy.clone(), limits)
+        let (c, placed) = run_one(entry.urls[i].clone(), eff, policy.clone(), limits)
         if c == 0 {
             baria2.limit.close(move limits)
-            return check_output(entry.urls[i].clone(), eff, entry.checksum.clone())
+            return check_output(placed, entry.urls[i].clone(), eff, entry.checksum.clone())
         }
         if code == 0 { code = c }
         i += 1
@@ -235,7 +236,7 @@ fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.n
 
 /// `--checksum`: hash the finished file and compare. A mismatch removes the file (as aria2c
 /// does) so a bad payload never sits on disk pretending to be complete.
-fn check_output(url_text: str, cfg: baria2.cli.Config, raw: Option<str>) -> u16 needs { std.sys.Fs, std.sys.Stdio } {
+fn check_output(placed: Option<str>, url_text: str, cfg: baria2.cli.Config, raw: Option<str>) -> u16 needs { std.sys.Fs, std.sys.Stdio } {
     let spec: Option<baria2.checksum.Spec> = match raw {
         .Some(text) => {
             let parsed = baria2.checksum.parse(text)
@@ -254,13 +255,20 @@ fn check_output(url_text: str, cfg: baria2.cli.Config, raw: Option<str>) -> u16 
         .None => return 0u16,
     }
 
-    let parsed_url: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(url_text)?) } catch { _ => .Err(()) }
-    let u = match parsed_url {
-        .Ok(v) => v,
-        .Err(_) => return 0u16,
+    // The download reports the file it wrote (a rename or a Content-Disposition name would
+    // otherwise send the hash to a path that does not exist); fall back to the URL's name.
+    let path = match placed.clone() {
+        .Some(v) => v,
+        .None => {
+            let parsed_url: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(url_text)?) } catch { _ => .Err(()) }
+            let u = match parsed_url {
+                .Ok(v) => v,
+                .Err(_) => return 0u16,
+            }
+            let name = baria2.worker.output_name(u, cfg.out.clone(), Option.None, cfg.content_disposition_utf8)
+            std.path.join(cfg.dir, name)
+        }
     }
-    let name = baria2.worker.output_name(u, cfg.out.clone())
-    let path = std.path.join(cfg.dir, name)
 
     let verdict = baria2.checksum.verify(path.clone(), wanted.clone())
     match verdict {
@@ -295,15 +303,47 @@ pub fn effective_ua(cfg: baria2.cli.Config) -> str {
     }
 }
 
-fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {
+fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {
     let u = baria2.url.parse(text)?
     let creds = baria2.auth.for_url(cfg.clone(), u.host.clone())
     let headers = cfg.headers.clone()
     let ua = effective_ua(cfg.clone())
     let retry = retry_from(cfg)
-    let meta = baria2.worker.probe(u.clone(), headers.clone(), ua.clone(), policy.clone(), creds.clone(), retry.clone())?
-    let name = baria2.worker.output_name(u.clone(), cfg.out.clone())
+    // The local file has to be known before the probe: --conditional-get asks the server
+    // about exactly the file it would otherwise replace, so the name cannot wait for the
+    // response's Content-Disposition.
+    let local_name = baria2.worker.output_name(u.clone(), cfg.out.clone(), Option.None, cfg.content_disposition_utf8)
+    let local_target = std.path.join(cfg.dir, local_name.clone())
+    let checking = cfg.conditional_get && exists(local_target.clone())
+    let ims: Option<str> = if checking {
+        match mtime_ns(local_target.clone()) {
+            .Some(ns) => Option.Some(baria2.httptime.format(ns)),
+            .None => Option.None,
+        }
+    } else {
+        Option.None
+    }
+    let meta = baria2.worker.probe(u.clone(), headers.clone(), ua.clone(), policy.clone(), creds.clone(), retry.clone(), ims.clone())?
+    if meta.status == 304 {
+        // Not modified: the file already on disk is the answer, and it is left untouched.
+        if !cfg.quiet {
+            std.sys.Stdio.eprintln("baria2: ${u.text} -> ${local_target} (not modified, HTTP 304)")
+        }
+        return local_target.clone()
+    }
+    // A name from Content-Disposition only matters once the headers are in. On the
+    // --conditional-get path the local file is the point, so the header is ignored there,
+    // as aria2 does.
+    let name = if checking {
+        local_name
+    } else {
+        baria2.worker.output_name(u.clone(), cfg.out.clone(), meta.disposition.clone(), cfg.content_disposition_utf8)
+    }
     let target = std.path.join(cfg.dir, name)
+    // A finished file is never resumed into: only a .part with its control file is (B-10).
+    let resumable = cfg.resume && exists("${target}.part".clone()) && exists("${target}.baria2".clone())
+    let kept = cfg.allow_overwrite || checking
+    let target = place_target(target.clone(), cfg, kept, resumable)?
     let p = Paths { target: target.clone(), part: "${target}.part".clone(), state: "${target}.baria2".clone() }
     let have_length = meta.total.is_some()
     let total = meta.total ?? { 0 }
@@ -311,11 +351,58 @@ fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limi
         std.sys.Stdio.eprintln("baria2: ${u.text} -> ${p.target} (${describe(meta)})")
     }
     let saved = resume_state(p, cfg.resume, meta.total, meta.etag.clone(), meta.last_modified.clone())
+    let placed = p.target.clone()
     if meta.ranges && have_length && total > 0 {
         segmented(u, p, meta, total, saved, cfg, policy, limits, creds.clone(), retry)?
-        return ()
+        return placed
     }
     streamed(u, p, meta, total, have_length, saved, cfg, policy, limits, creds, retry)?
+    placed
+}
+
+/// B-24: what to do about a target that is already there. `--allow-overwrite` keeps the name
+/// (the rename at the end replaces the file), a resumable `.part` keeps it too, and otherwise
+/// `--auto-file-renaming` takes the next free `name.N.ext`. With both knobs off the download is
+/// refused with aria2's "file already existed" code rather than destroying the first copy.
+fn place_target(target: str, cfg: baria2.cli.Config, kept: bool, resumable: bool) -> Result<str, baria2.worker.Failure> needs { std.sys.Fs } {
+    if !exists(target.clone()) { return .Ok(target.clone()) }
+    if kept || resumable { return .Ok(target.clone()) }
+    if !cfg.auto_file_renaming {
+        return .Err(baria2.worker.failure_public(13, "file ${target} already exists (--allow-overwrite=false, --auto-file-renaming=false)"))
+    }
+    .Ok(first_free(target.clone()))
+}
+
+/// The first `name.N.ext` that is not on disk. aria2 starts at 1 and counts up; the bound only
+/// keeps a pathological directory from looping forever.
+fn first_free(target: str) -> str needs { std.sys.Fs } {
+    let (dir, leaf) = split_name(target.clone())
+    let n: u64 = 1
+    while n <= 10000 {
+        let candidate = "${dir}${baria2.filename.numbered(leaf.clone(), n)}"
+        if !exists(candidate.clone()) { return candidate }
+        n += 1
+    }
+    target.clone()
+}
+
+/// Splits `dir/leaf` so a renamed leaf is rejoined byte for byte, without normalising the path.
+fn split_name(target: str) -> (str, str) {
+    let i: u64 = target.len()
+    while i > 0 {
+        i -= 1
+        if target.byte(i) == 47 { return (target[0..i + 1].clone(), target[i + 1..].clone()) }
+    }
+    ("".clone(), target.clone())
+}
+
+/// A file's mtime in nanoseconds, or None when it cannot be read.
+fn mtime_ns(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let st: Result<std.sys.Stat, ()> = try { .Ok(std.sys.Fs.stat(path)?) } catch { _ => .Err(()) }
+    match st {
+        .Ok(s) => .Some(s.modified.ns),
+        .Err(_) => .None,
+    }
 }
 
 fn describe(meta: baria2.worker.Meta) -> str {
@@ -497,7 +584,7 @@ fn segmented(
     if !cfg.quiet {
         out("\r${baria2.progress.render(total, total, 0, 0)}\n")
     }
-    match finalize(p, total, cfg.quiet) {
+    match finalize(p, total, cfg, meta) {
         .Ok(_) => {}
         .Err(f) => fail f,
     }
@@ -634,7 +721,7 @@ fn streamed(
     if !cfg.quiet {
         out("\r${baria2.progress.render(real_total, real_total, 0, 0)}\n")
     }
-    match finalize(p, real_total, cfg.quiet) {
+    match finalize(p, real_total, cfg, meta) {
         .Ok(_) => {}
         .Err(f) => fail f,
     }
@@ -739,7 +826,7 @@ fn first_failure(failures: Vec<(u16, str)>, fallback: u16) -> baria2.worker.Fail
 }
 
 /// Size check, `.part` -> final rename, and control-file removal.
-fn finalize(p: Paths, total: u64, quiet: bool) -> Result<(), baria2.worker.Failure> needs { std.sys.Fs, std.sys.Stdio } {
+fn finalize(p: Paths, total: u64, cfg: baria2.cli.Config, meta: baria2.worker.Meta) -> Result<(), baria2.worker.Failure> needs { std.sys.Fs, std.sys.Stdio } {
     match size_of(p.part) {
         .Some(n) => {
             if n != total {
@@ -762,8 +849,28 @@ fn finalize(p: Paths, total: u64, quiet: bool) -> Result<(), baria2.worker.Failu
             .Err(_) => {}
         }
     }
-    if !quiet {
+    // B-24: --remote-time keeps the server's Last-Modified as the local mtime, so a mirrored
+    // file compares equal to its origin and --conditional-get can answer 304 next time.
+    if cfg.remote_time { apply_remote_time(p.target.clone(), meta.clone()) }
+    if !cfg.quiet {
         std.sys.Stdio.eprintln("baria2: saved ${p.target} (${baria2.progress.scale(total)})")
     }
     .Ok(())
+}
+
+/// Sets the mtime from `Last-Modified`; a missing or unparseable value leaves it alone, which
+/// is a cosmetic loss, never a failed download.
+fn apply_remote_time(path: str, meta: baria2.worker.Meta) needs { std.sys.Fs } {
+    let ns: Option<i64> = match meta.last_modified.clone() {
+        .Some(v) => baria2.httptime.parse(v),
+        .None => Option.None,
+    }
+    match ns {
+        .Some(v) => {
+            let when = std.sys.FileTime.At { value: std.time.Timestamp { ns: v } }
+            let set: Result<(), ()> = try { .Ok(std.sys.Fs.set_times(path, std.sys.FileTime.Omit, when)?) } catch { _ => .Err(()) }
+            let _ = set
+        }
+        .None => {}
+    }
 }
