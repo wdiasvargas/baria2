@@ -72,28 +72,12 @@ pub fn announce(base: str, info_hash: [u8; 20], peer_id: [u8; 20], port: u16, le
     }
     let body = std.bytes.Bytes.with_capacity(4096)
     let reader = reply.reader
-    let chunks = baria2.http.chunk_state()
-    let chunked = baria2.http.is_chunked(reply.head)
-    let mut_total: u64 = 0
-    while true {
-        let step: Result<u64, ()> = try { .Ok(baria2.http.read_body(mut reader, mut body, 65536, chunked, mut chunks)?) } catch {
-            _ => .Err(()),
-        }
-        let got = match step {
-            .Ok(n) => n,
-            .Err(_) => {
-                baria2.net.close_reader(move reader)
-                return .Err(bad("tracker response read failed"))
-            }
-        }
-        if got == 0 { break }
-        mut_total += got
-        if mut_total > 262144 {
-            baria2.net.close_reader(move reader)
-            return .Err(bad("tracker response over 256 KiB"))
-        }
-    }
+    let size = baria2.http.read_body_all(mut reader, mut body, reply.head.clone(), 262144)
     baria2.net.close_reader(move reader)
+    match size {
+        .Some(_) => {}
+        .None => return .Err(bad("tracker response read failed or is over 256 KiB")),
+    }
     let doc = match baria2.bencode.parse(body.into_vec()) {
         .Ok(d) => d,
         .Err(e) => return .Err(bad("tracker response is not bencode: ${e.why}")),

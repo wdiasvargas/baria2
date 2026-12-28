@@ -12,7 +12,7 @@ make test       # ./tests/run_tests.sh  -> "passed: N failed: 0"
 
 | File | Role |
 |---|---|
-| `tests/server.py` | HTTP/1.1 server with ranged, non-ranged, chunked, redirect and flaky paths; optional TLS 1.3 |
+| `tests/server.py` | HTTP/1.1 server with ranged, non-ranged, chunked, redirect and flaky paths, a per-path TCP connection counter (`/stats`) and a `Connection: close` path; optional TLS 1.3 |
 | `tests/torrent_seed.py` | Builds a synthetic payload, publishes a `.torrent`, answers announces, speaks the peer wire, `ut_metadata` and DHT `get_peers` |
 | `tests/torrent_leech.py` | Independent leecher: connects to a peer, requests every piece, verifies each SHA-1 — used to prove baria2 seeds |
 | `tests/run_tests.sh` | Orchestrates servers, runs the binary, asserts exit codes and SHA-256 equality |

@@ -129,6 +129,38 @@ fn do_fetch(move u: baria2.url.Url, method: str, full: Vec<(str, str)>, policy: 
     .Err(last)
 }
 
+/// One fetch that is willing to ride an existing keep-alive connection (B-02). A hint socket is
+/// a bet, never a requirement: if the server already dropped it the request fails and the retry
+/// below dials a fresh connection.
+fn fetch_reusing(
+    move u: baria2.url.Url,
+    method: str,
+    full: Vec<(str, str)>,
+    policy: baria2.net.TlsPolicy,
+    creds: Option<baria2.auth.Credentials>,
+    move hint: Option<http.Socket>,
+) -> Result<baria2.http.Reply, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    match move hint {
+        .None => do_fetch(u, method, full, policy, creds),
+        .Some(sock) => {
+            // 401 and redirects keep their own fresh-connection circuit (B-22): replaying them on
+            // a reused socket would leave a half-consumed body behind.
+            let got: Result<baria2.http.Reply, ()> = try { .Ok(baria2.http.exchange(move sock, method, u.clone(), full)?) } catch { _ => .Err(()) }
+            match got {
+                .Ok(r) => {
+                    if r.head.status == 401 || baria2.http.is_redirect(r.head.status) {
+                        baria2.http.close_reply(move r)
+                        do_fetch(u, method, full, policy, creds)
+                    } else {
+                        .Ok(r)
+                    }
+                }
+                .Err(_) => do_fetch(u, method, full, policy, creds),
+            }
+        }
+    }
+}
+
 /// Pre-flight: HEAD first (cheap), falling back to a one-byte GET when HEAD is refused.
 pub fn probe(
     u: baria2.url.Url,
@@ -218,7 +250,16 @@ fn next_index(queue: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
     } })
 }
 
-/// Downloads one segment straight into the pre-allocated `.part` file at its own offsets.
+/// Result of one segment's work, plus the keep-alive connection it hands on (B-02). A worker
+/// keeps one socket across the segments it pulls from the queue, so `reuse` is the norm and
+/// `None` means the connection died or could not be trusted any more.
+pub struct SegOut {
+    pub outcome: Result<u64, Failure>,
+    pub reuse: Option<http.Socket>,
+}
+
+/// Downloads one segment straight into the pre-allocated `.part` file at its own offsets,
+/// starting on `pool` when the worker already has a live connection.
 pub fn download_segment(
     part: str,
     u: baria2.url.Url,
@@ -231,12 +272,13 @@ pub fn download_segment(
     headers: Vec<(str, str)>,
     ua: str,
     creds: Option<baria2.auth.Credentials>,
-) -> Result<u64, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    move pool: Option<http.Socket>,
+) -> SegOut needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     defer baria2.limit.drop_opt(move dl1)
     defer baria2.limit.drop_opt(move dl2)
     let want = baria2.segment.len(s)
     let already = s.done
-    if already >= want { return .Ok(0) }
+    if already >= want { return SegOut { outcome: .Ok(0), reuse: pool } }
     let start_abs = s.start + already
     let remaining = want - already
 
@@ -245,13 +287,17 @@ pub fn download_segment(
     }
     let fd = match fd_open {
         .Ok(f) => f,
-        .Err(e) => return .Err(e),
+        .Err(e) => {
+            baria2.net.close_optional(move pool)
+            return SegOut { outcome: .Err(e), reuse: Option.None }
+        }
     }
     defer std.sys.Fs.close_quiet(move fd)
 
     baria2.progress.conn_open(counters)
     defer baria2.progress.conn_close(counters)
 
+    let conn: Option<http.Socket> = pool
     let base_done = already
     let pos: u64 = start_abs
     let left: u64 = remaining
@@ -259,15 +305,17 @@ pub fn download_segment(
     let attempt: u64 = 0
     while left > 0 {
         if attempt >= 4 {
-            return .Err(failure(7, "segment ${s.index} gave up after 4 attempts (${left} bytes missing)"))
+            baria2.net.close_optional(move conn)
+            return SegOut { outcome: .Err(failure(7, "segment ${s.index} gave up after 4 attempts (${left} bytes missing)")), reuse: Option.None }
         }
         if attempt > 0 {
             let backoff = 100 * attempt
             let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(backoff.to_i64()))?) } catch { _ => .Ok(()) }
         }
         attempt += 1
-        let step = transfer_range(fd, u, pos, s.end, s.index, base_done + transferred, counters, segments, policy.clone(), dl1, dl2, headers.clone(), ua.clone(), creds.clone())
-        match step {
+        let step = transfer_range(fd, u, pos, s.end, s.index, base_done + transferred, counters, segments, policy.clone(), dl1, dl2, headers.clone(), ua.clone(), creds.clone(), move conn)
+        conn = step.reuse
+        match step.outcome {
             .Ok(n) => {
                 pos += n
                 left -= n
@@ -276,16 +324,20 @@ pub fn download_segment(
             // A dropped connection resumes from `pos` on a fresh socket; only write and
             // validation failures are terminal.
             .Err(f) => {
-                if f.code == 9 || f.code == 18 { return .Err(f) }
+                if f.code == 9 || f.code == 18 {
+                    baria2.net.close_optional(move conn)
+                    return SegOut { outcome: .Err(f), reuse: Option.None }
+                }
             }
         }
     }
     baria2.progress.finish_segment(counters)
-    .Ok(transferred)
+    SegOut { outcome: .Ok(transferred), reuse: conn }
 }
 
-/// One attempt at `from..=end` on its own connection. Returns the bytes moved; a short or
-/// broken stream is an `Err` and the caller retries from wherever the file left off.
+/// One attempt at `from..=end`, on `hint` when the worker has one. Returns the bytes moved and
+/// the socket to keep only when the body was read to a delimited end; a short or broken stream
+/// is an `Err` and the caller retries from wherever the file left off.
 fn transfer_range(
     fd: std.os.Fd,
     u: baria2.url.Url,
@@ -301,20 +353,25 @@ fn transfer_range(
     headers: Vec<(str, str)>,
     ua: str,
     creds: Option<baria2.auth.Credentials>,
-) -> Result<u64, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    move hint: Option<http.Socket>,
+) -> SegOut needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let extra = Vec.new()
     extra.push(("Range".clone(), "bytes=${from}-${end}".clone()))
     let full = baria2.http.with_user_agent(headers.clone(), extra, ua.clone())
-    let reply = do_fetch(u.clone(), "GET", full, policy, creds)?
+    let fetched = fetch_reusing(u.clone(), "GET", full, policy, creds, move hint)
+    let reply = match fetched {
+        .Ok(r) => r,
+        .Err(f) => return SegOut { outcome: .Err(f), reuse: Option.None },
+    }
     let status = reply.head.status
     if status != 206 {
         baria2.net.close_reader(move reply.reader)
-        if status == 416 { return .Ok(0) }
-        return .Err(failure(7, "server ignored the range request (HTTP ${status})"))
+        if status == 416 { return SegOut { outcome: .Ok(0), reuse: Option.None } }
+        return SegOut { outcome: .Err(failure(7, "server ignored the range request (HTTP ${status})")), reuse: Option.None }
     }
     let chunked = baria2.http.is_chunked(reply.head)
+    let declared = baria2.http.content_length(reply.head)
     let reader = reply.reader
-    defer baria2.net.close_reader(move reader)
 
     let buf = std.bytes.Bytes.with_capacity(262144)
     let chunks = baria2.http.chunk_state()
@@ -329,19 +386,43 @@ fn transfer_range(
         }
         let got = match step {
             .Ok(n) => n,
-            .Err(e) => return .Err(e),
+            .Err(e) => {
+                baria2.net.close_reader(move reader)
+                return SegOut { outcome: .Err(e), reuse: Option.None }
+            }
         }
-        if got == 0 { return .Err(failure(7, "connection closed before the segment ended")) }
+        if got == 0 {
+            baria2.net.close_reader(move reader)
+            return SegOut { outcome: .Err(failure(7, "connection closed before the segment ended")), reuse: Option.None }
+        }
         baria2.limit.consume_opt(dl1, got)
         baria2.limit.consume_opt(dl2, got)
-        write_all_at(fd, pos, buf.view_of())?
+        let wrote = write_all_at(fd, pos, buf.view_of())
+        match wrote {
+            .Ok(_) => {}
+            .Err(f) => {
+                baria2.net.close_reader(move reader)
+                return SegOut { outcome: .Err(f), reuse: Option.None }
+            }
+        }
         pos += got
         left -= got
         moved += got
         baria2.progress.add_bytes(counters, got)
         set_segment_done(segments, index, done_before + moved)
     }
-    .Ok(moved)
+    // The range is complete: the socket only goes back to the worker when this response ended
+    // exactly where it said it would, so the next head cannot be mistaken for body bytes.
+    let complete = match declared {
+        .Some(n) => n == moved,
+        .None => chunked && chunks.done,
+    }
+    let reusable = complete && !baria2.http.wants_close(reply.head) && baria2.net.reader_pending(reader) == 0
+    if reusable {
+        return SegOut { outcome: .Ok(moved), reuse: Option.Some(baria2.net.detach_reader(move reader)) }
+    }
+    baria2.net.close_reader(move reader)
+    SegOut { outcome: .Ok(moved), reuse: Option.None }
 }
 
 /// Single-connection streaming path: used when ranges or the length are unavailable.
@@ -386,6 +467,7 @@ pub fn download_stream(part: str, u: baria2.url.Url, start_at: u64, total: Optio
         }
     }
     let chunked = baria2.http.is_chunked(reply.head)
+    let declared = baria2.http.content_length(reply.head)
     let reader = reply.reader
     defer baria2.net.close_reader(move reader)
 
@@ -409,6 +491,12 @@ pub fn download_stream(part: str, u: baria2.url.Url, start_at: u64, total: Optio
         offset += got
         transferred += got
         baria2.progress.add_bytes(counters, got)
+        // A keep-alive peer never signals EOF after a declared body (B-02).
+        let complete = match declared {
+            .Some(n) => transferred >= n,
+            .None => false,
+        }
+        if complete { break }
     }
     match total {
         .Some(want) => {

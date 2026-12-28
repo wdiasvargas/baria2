@@ -18,6 +18,12 @@ exercise the fallback paths a downloader needs:
   /flaky.bin      Range-capable but drops the first 2 responses mid-body, to exercise
                   the per-segment reconnect and retry path
   /echo           returns the request headers as text (header plumbing test)
+  /ka/file.bin    like /file.bin; its own counter, for the keep-alive reuse tests (B-02)
+  /close/file.bin like /file.bin but answers `Connection: close`, so every request is a
+                  fresh TCP connection (keep-alive must degrade, not break)
+  /stats          ?path=/file.bin -> {"path", "connections", "requests"} from the server's
+                  side; `&reset=1` zeroes that path first. Connections are counted by
+                  (path, client port), so reuse shows up as fewer connections than requests.
 
 Usage: python3 server.py [--port 8080] [--size 1048576] [--chunk-delay 0.05]
 """
@@ -25,6 +31,7 @@ import argparse
 import base64
 import hashlib
 import hmac
+import json
 import os
 import socket
 import ssl
@@ -38,6 +45,28 @@ BODY = b""
 ETAG = ""
 FLAKY = {"n": 0}
 LAST_MODIFIED = "Wed, 01 Jan 2025 00:00:00 GMT"
+STATS = {}                 # path -> {"conns": set(port), "reqs": int}
+STATS_LOCK = threading.Lock()
+
+
+def stats_snapshot(path, reset=False):
+    with STATS_LOCK:
+        entry = STATS.get(path)
+        if entry is None:
+            entry = {"conns": set(), "reqs": 0}
+            STATS[path] = entry
+        out = {"path": path, "connections": len(entry["conns"]), "requests": entry["reqs"]}
+        if reset:
+            entry["conns"] = set()
+            entry["reqs"] = 0
+    return out
+
+
+def stats_note(path, port):
+    with STATS_LOCK:
+        entry = STATS.setdefault(path, {"conns": set(), "reqs": 0})
+        entry["conns"].add(port)
+        entry["reqs"] += 1
 
 
 def build_body(size: int) -> bytes:
@@ -138,6 +167,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         self.send_header("ETag", ETAG)
         self.send_header("Last-Modified", LAST_MODIFIED)
+        if getattr(self, "force_close", False):
+            self.send_header("Connection", "close")
+            self.close_connection = True
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(BODY)}")
         for k, v in (extra_headers or {}).items():
@@ -222,6 +254,24 @@ class Handler(BaseHTTPRequestHandler):
         self.log_headers()
         query = self.path.split("?", 1)[1] if "?" in self.path else ""
         path = self.path.split("?")[0]
+        if path == "/stats":
+            wanted = "/file.bin"
+            reset = False
+            for part in query.split("&"):
+                if part.startswith("path="):
+                    wanted = part[5:]
+                if part == "reset=1":
+                    reset = True
+            body = json.dumps(stats_snapshot(wanted, reset)).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+            return
+        stats_note(path, self.client_address[1])
+        self.force_close = path.startswith("/close/")
         if path.startswith("/basic/") or path.startswith("/digest"):
             if not self._auth_ok(path):
                 return
@@ -239,7 +289,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.delay = float(query.split("delay=", 1)[1].split("&")[0])
             except ValueError:
                 self.delay = 0.0
-        if path in ("/file.bin", "/etag-mismatch", "/slow.bin"):
+        if path in ("/file.bin", "/etag-mismatch", "/slow.bin", "/ka/file.bin", "/close/file.bin"):
             rng = self._parse_range()
             if path == "/slow.bin" and rng is None:
                 self.send_response(200)

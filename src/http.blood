@@ -173,7 +173,7 @@ fn request_text(method: str, target: str, host: str, extra: Vec<(str, str)>) -> 
     if !has_name(extra.clone(), "user-agent") {
         b.push_str("User-Agent: baria2/0.1\r\n")
     }
-    b.push_str("Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+    b.push_str("Accept: */*\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n")
     let i: u64 = 0
     while i < extra.len() {
         let (k, v) = extra[i]
@@ -200,7 +200,7 @@ pub fn request_head_length(method: str, target: str, host: str, extra: Vec<(str,
     if !has_name(extra.clone(), "user-agent") {
         b.push_str("User-Agent: baria2/0.1\r\n")
     }
-    b.push_str("Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\nContent-Length: ")
+    b.push_str("Accept: */*\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\nContent-Length: ")
     b.push_u64(length)
     b.push_str("\r\n")
     let i: u64 = 0
@@ -418,4 +418,98 @@ pub fn expect_status(status: u16, want: [u16], what: str) -> () fails { HttpErro
         i += 1
     }
     fail HttpError { message: "baria2: ${what}: unexpected HTTP status ${status}" }
+}
+
+/// True when the response body ends at a known offset (`Content-Length` or chunked), which is
+/// the precondition for putting the socket back into an HTTP/1.1 keep-alive pool (B-01/B-02).
+pub fn body_delimited(h: Head) -> bool {
+    if is_chunked(h) { return true }
+    content_length(h).is_some()
+}
+
+/// True when the response itself asked for the connection to be closed, or came from an
+/// HTTP/1.0 peer that never promised to keep it open.
+pub fn wants_close(h: Head) -> bool {
+    if h.minor == 0 { return true }
+    match header(h, "connection") {
+        .Some(v) => contains_token(v, "close"),
+        .None => false,
+    }
+}
+
+/// Reads a whole response body into `out`: exactly `Content-Length` bytes when the server
+/// declared one, until the chunked terminator, or until EOF when the body is close-delimited.
+/// Returns the byte count, or `None` when the body exceeds `cap` or the stream broke.
+///
+/// A keep-alive peer never sends EOF after a delimited body, so this — not "read until 0" — is
+/// what a caller must use now that requests ask for keep-alive (B-01/B-02).
+pub fn read_body_all(mut r: baria2.net.Reader, mut out: std.bytes.Bytes, h: Head, cap: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let chunked = is_chunked(h)
+    let declared = content_length(h)
+    let st = chunk_state()
+    let read: u64 = 0
+    while true {
+        let done = if chunked {
+            st.done
+        } else {
+            match declared {
+                .Some(n) => read >= n,
+                .None => false,
+            }
+        }
+        if done { break }
+        if read >= cap { return .None }
+        let want = if chunked {
+            65536
+        } else {
+            match declared {
+                .Some(n) => std.num.min(65536, n - read),
+                .None => 65536,
+            }
+        }
+        let step: Result<u64, std.sys.IoError> = try { .Ok(read_body(mut r, mut out, want, chunked, mut st)?) } catch {
+            std.sys.IoError { .. } => .Err(truncated("response body read failed")),
+        }
+        let got = match step {
+            .Ok(n) => n,
+            .Err(_) => return .None,
+        }
+        if got == 0 { break }
+        read += got
+    }
+    .Some(read)
+}
+
+/// Reads and discards the rest of a response body so the socket can serve another request.
+/// Returns false when the body cannot be delimited (no `Content-Length`, not chunked) or the
+/// stream broke: the caller must close the socket instead of reusing it.
+pub fn drain_body(mut r: baria2.net.Reader, h: Head) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if wants_close(h) { return false }
+    let chunked = is_chunked(h)
+    let expected = content_length(h)
+    if !chunked && expected.is_none() { return false }
+    let buf = std.bytes.Bytes.with_capacity(16384)
+    let st = chunk_state()
+    let read: u64 = 0
+    let limit = expected ?? 0
+    while true {
+        if chunked {
+            if st.done { break }
+        } else if read >= limit {
+            break
+        }
+        buf.clear()
+        let want = if chunked { 16384 } else { std.num.min(16384, limit - read) }
+        let step: Result<u64, std.sys.IoError> = try { .Ok(read_body(mut r, mut buf, want, chunked, mut st)?) } catch {
+            std.sys.IoError { .. } => .Err(truncated("response body drain failed")),
+        }
+        let got = match step {
+            .Ok(n) => n,
+            .Err(_) => return false,
+        }
+        if got == 0 { return false }
+        read += got
+    }
+    if chunked { return st.done }
+    read == limit
 }

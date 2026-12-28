@@ -337,28 +337,14 @@ pub fn load_torrent(source: str, policy: baria2.net.TlsPolicy) -> Result<Vec<u8>
             baria2.http.close_reply(move reply)
             return .Err(bad(".torrent URL answered HTTP ${code}"))
         }
-        let chunked = baria2.http.is_chunked(reply.head)
         let reader = reply.reader
         let body = std.bytes.Bytes.with_capacity(65536)
-        let chunks = baria2.http.chunk_state()
-        let total: u64 = 0
-        while true {
-            let step: Result<u64, ()> = try { .Ok(baria2.http.read_body(mut reader, mut body, 65536, chunked, mut chunks)?) } catch { _ => .Err(()) }
-            let got = match step {
-                .Ok(n) => n,
-                .Err(_) => {
-                    baria2.net.close_reader(move reader)
-                    return .Err(bad("reading the .torrent response failed"))
-                }
-            }
-            if got == 0 { break }
-            total += got
-            if total > 10485760 {
-                baria2.net.close_reader(move reader)
-                return .Err(bad(".torrent is larger than 10 MiB"))
-            }
-        }
+        let size = baria2.http.read_body_all(mut reader, mut body, reply.head.clone(), 10485760)
         baria2.net.close_reader(move reader)
+        match size {
+            .Some(_) => {}
+            .None => return .Err(bad("reading the .torrent response failed (or it is over 10 MiB)")),
+        }
         return .Ok(body.into_vec())
     }
     let read: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(source)?) } catch { _ => .Err(()) }

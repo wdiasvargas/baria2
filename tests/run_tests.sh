@@ -123,6 +123,38 @@ $BIN -q -d "$WORK/i" -o f.bin "$BASE/chunked.bin"
 expect_code "chunked / unknown length" 0 $?
 cmp_hash "content matches curl" "$WORK/i/f.bin"
 
+say "== keep-alive connection reuse (B-01/B-02) =="
+stats_field() { # path field
+  curl -sS "$BASE/stats?path=$1" | python3 -c "import json,sys;print(json.load(sys.stdin)['$2'])"
+}
+stats_reset() { curl -sS "$BASE/stats?path=$1&reset=1" >/dev/null; }
+
+# 8 ranges over 2 workers: one TCP connection per worker, not one per request.
+stats_reset /ka/file.bin
+$BIN -q -x 2 -s 8 -d "$WORK/ka1" -o f.bin "$BASE/ka/file.bin"
+expect_code "B-02: 8 ranges over 2 workers" 0 $?
+cmp_hash "B-02: reused-connection content matches curl" "$WORK/ka1/f.bin"
+KA_CONNS=$(stats_field /ka/file.bin connections)
+KA_REQS=$(stats_field /ka/file.bin requests)
+if [ "$KA_REQS" -ge 8 ] && [ "$KA_CONNS" -le 4 ]; then
+  ok "B-02: $KA_REQS requests on $KA_CONNS connection(s)"
+else
+  bad "B-02: $KA_REQS requests opened $KA_CONNS connections (no reuse)"
+fi
+
+# A server that answers Connection: close must still work: every request reconnects.
+stats_reset /close/file.bin
+$BIN -q -x 2 -s 8 -d "$WORK/ka2" -o f.bin "$BASE/close/file.bin"
+expect_code "B-02: server closing every connection" 0 $?
+cmp_hash "B-02: close-on-response content matches curl" "$WORK/ka2/f.bin"
+CL_CONNS=$(stats_field /close/file.bin connections)
+CL_REQS=$(stats_field /close/file.bin requests)
+if [ "$CL_CONNS" -eq "$CL_REQS" ] && [ "$CL_REQS" -ge 8 ]; then
+  ok "B-02: Connection: close honored ($CL_REQS requests, $CL_CONNS connections)"
+else
+  bad "B-02: close-on-response reused a dead socket ($CL_REQS requests, $CL_CONNS connections)"
+fi
+
 say "== per-segment retry after a dropped connection =="
 $BIN -q -x 2 -s 2 -d "$WORK/l" -o f.bin "$BASE/flaky.bin"
 expect_code "two dropped bodies recovered" 0 $?
@@ -195,6 +227,18 @@ CNF
 
   $BIN -q -d "$WORK/p" -o f.bin "$SBASE/file.bin" >/dev/null 2>&1
   expect_code "untrusted certificate rejected" 6 $?
+
+  # B-02 also covers TLS: a keep-alive connection must survive the handshake it paid for.
+  curl -sS --cacert "$TLS/ca.pem" -o /dev/null "$SBASE/stats?path=/ka/file.bin&reset=1"
+  $BIN -q -x 2 -s 8 --ca-certificate="$TLS/ca.pem" -d "$WORK/ka3" -o f.bin "$SBASE/ka/file.bin"
+  expect_code "B-02: reused connection over TLS" 0 $?
+  cmp_hash "B-02: TLS reused-connection content matches curl" "$WORK/ka3/f.bin"
+  TLS_CONNS=$(curl -sS --cacert "$TLS/ca.pem" "$SBASE/stats?path=/ka/file.bin" | python3 -c "import json,sys;print(json.load(sys.stdin)['connections'])")
+  if [ "$TLS_CONNS" -le 4 ]; then
+    ok "B-02: 2 TLS workers opened $TLS_CONNS connection(s)"
+  else
+    bad "B-02: TLS connections were not reused ($TLS_CONNS)"
+  fi
 
   kill "$TLSSRV" 2>/dev/null
 fi
@@ -315,6 +359,33 @@ if [ "$(up_field hdrtest complete)" = "True" ]; then
   ok "the header upload completed"
 else
   bad "the header upload did not complete"
+fi
+
+# B-01: one worker, four chunks, one TCP connection.
+$BIN -q --upload="$UPURL" --file="$WORK/up.bin" --chunk-size=128K --upload-session=ka --upload-concurrency=1
+expect_code "B-01: four chunks over one worker" 0 $?
+UP_CONNS=$(up_field ka connections)
+UP_REQS=$(up_field ka requests)
+if [ "$UP_REQS" = "4" ] && [ "$UP_CONNS" = "1" ]; then
+  ok "B-01: 4 chunk POSTs reused 1 connection"
+else
+  bad "B-01: $UP_REQS POSTs used $UP_CONNS connection(s)"
+fi
+if [ "$(up_field ka complete)" = "True" ] && [ "$(up_field ka sha256)" = "$UP_SHA" ]; then
+  ok "B-01: the reused-connection upload reassembled byte-exactly"
+else
+  bad "B-01: the reused-connection upload is wrong"
+fi
+
+# Two workers must not share a socket, and must not open one per chunk either.
+$BIN -q --upload="$UPURL" --file="$WORK/up.bin" --chunk-size=128K --upload-session=ka2 --upload-concurrency=2
+expect_code "B-01: two upload workers" 0 $?
+UP2_CONNS=$(up_field ka2 connections)
+UP2_REQS=$(up_field ka2 requests)
+if [ "$UP2_REQS" = "4" ] && [ "$UP2_CONNS" -le 2 ]; then
+  ok "B-01: 4 chunk POSTs over 2 workers reused $UP2_CONNS connection(s)"
+else
+  bad "B-01: $UP2_REQS POSTs over 2 workers used $UP2_CONNS connection(s)"
 fi
 
 # a refused chunk stops immediately and records what did land
