@@ -31,7 +31,7 @@ for by hand.
 - Usenet: local or `http(s)` `.nzb`, up to 4 NNTP providers in failover order (implicit TLS or
   STARTTLS on 119), AUTHINFO, `BODY` pipelining, streaming yEnc with per-part CRC32, positioned
   writes and resume.
-- 837 black-box tests that assert on bytes and exit codes, against local servers.
+- 863 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -70,12 +70,13 @@ for by hand.
 | 16 | 0.16.0 | Chunked multipart upload with resume and server-side digest verification |
 | 17 | 0.17.0 | Custom request headers (`--header`, `--user-agent`), `~/.baria2.toml` defaults layered under the CLI, and `make bench-upload` |
 | 18 | 0.18.0 | Keep-alive and adaptive split, aria2 JSON-RPC subset, IPv6 + DHT6, ut_pex/endgame/rarest-first, streaming md5, friendly SIGINT, `--exec`, file allocation/disk cache, and the NNTP/NZB/yEnc MVP |
+| 19 | 0.19.0 | B-39: HTTP webseed (BEP 19 `url-list`) — a torrent with an empty swarm downloads from its mirrors, piece-verified, rate-limited, resumable |
 
 Working on macOS (arm64) and Linux x86-64-v3 with Blood `0.0.25`. The suite is green:
 
 ```
 $ make test
-passed: 790   failed: 0
+passed: 863   failed: 0
 ```
 
 ## Install
@@ -744,10 +745,10 @@ missing.
   reproducible case; other clients fetch from it.
 - BitTorrent is v1 only: no v2/hybrid torrents, no WebSocket trackers, no `ut_pex`, no
   endgame, no rarest-first picking, no encryption (MSE/PE).
-- **No webseed support (`url-list`, BEP 19).** A torrent whose swarm is thin but which carries
-  an HTTP webseed — Debian ISO torrents do — downloads zero bytes here while aria2c pulls the
-  same payload from the webseed at link speed. On the Debian 13.8 netinst torrent that is 0 B in
-  120 s against aria2c's 758 MiB at 13 MiB/s in the same window.
+- Webseed (BEP 19 `url-list`) is one HTTP connection per mirror: a piece the mirror fails three
+  times is left to the swarm, `url-list` entries that are not http(s) are ignored, and a relative
+  entry needs the `.torrent` to have been fetched from a URL (a local `.torrent` has no base). BEP
+  17 (`httpseeding`) is not implemented.
 - The DHT node answers queries but keeps no routing table of its own: it replies with the nodes
   it learned this run, and stores announcements in memory only (30-minute TTL). The saved node
   table is capped at 200 entries.

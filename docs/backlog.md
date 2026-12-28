@@ -483,7 +483,7 @@ provider will not connect; yEnc is byte-exact (escapes, CRLF, dot-stuffing, part
 and needs deterministic test vectors; no GC means streaming decode/assembly with bounded
 buffers.
 
-### B-39 — BitTorrent webseed (BEP 19 `url-list`) (P1, M) — OPEN
+### B-39 — BitTorrent webseed (BEP 19 `url-list`) (P1, M) — DONE
 
 A `.torrent` whose `url-list` carries HTTP mirror URLs is ignored today: a distro torrent that
 relies on its webseed sits at 0 bytes while aria2c fetches the same payload at link speed
@@ -491,6 +491,22 @@ relies on its webseed sits at 0 bytes while aria2c fetches the same payload at l
 `url-list` entries as extra HTTP ranges for pieces the swarm does not serve, with the range engine,
 piece verification and sidecar resume already in place — plus the `--follow-torrent` interaction
 and a fixture that serves a torrent over HTTP only.
+
+What shipped (0.19.0): `src/webseed.blood` (`entries` filters the list to http(s) and resolves a
+relative entry against the `.torrent` URL; `fetch` reads exactly one piece's byte range, requires
+206 and a matching `Content-Range`, and refuses a mirror that ignores ranges) plus
+`torrent_engine.webseed_worker` — one worker per mirror (max 4), claiming pieces through the same
+shared state a peer uses (`claim_webseed` skips SKIP pieces and anything the mirror already failed
+three times), writing only after the SHA-1 matches, paying both download buckets per chunk, obeying
+`--select-file`, `--max-tries`/`--timeout`/`--connect-timeout`, the proxy rules and the resume scan.
+`torrent_engine.run`/`run_with_base` resolve the base (`--follow-torrent` passes the URL the
+`.torrent` came from); a webseed-only torrent no longer exits 7 with "no peers". Measured: 4 MiB
+single-source torrent 2.3 s unthrottled vs 5.1 s at `--max-overall-download-limit=1M`; 16 pieces =
+16 Range requests; a payload cut mid-piece resumed with exactly 5 requests and a byte-exact result;
+`--select-file=1` on a 2-file torrent requested 4 of 8 pieces. 26 new checks (863 total) and a new
+`tests/webseed_server.py` fixture (range/relative/corrupt/no-range/throttle/multi/request log).
+Out of scope and unchanged: BEP 17 (`httpseeding`), multiple connections per mirror, UDP trackers
+over the webseed, MSE/PE.
 
 ## Not planned, and why
 

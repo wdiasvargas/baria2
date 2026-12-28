@@ -3,9 +3,22 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
-## [Unreleased]
+## [0.19.0] — 2026-12-28
 
 ### Added
+- B-39 (BitTorrent webseed, BEP 19): a `.torrent` whose `url-list` carries HTTP(S) mirrors now
+  downloads from them. The list is read as one string or a list of strings (non-string entries
+  ignored), and a relative entry resolves against the URL the `.torrent` came from — a local
+  `.torrent` has no base, so its relative entries are dropped instead of guessed. Each mirror is
+  one worker that claims pieces exactly like a peer and fetches that piece's byte range over HTTP;
+  the piece is written only after its SHA-1 matches, so a mirror can never corrupt the payload, and
+  a piece a mirror fails three times is left to the swarm. The mirror's bytes pay the shared
+  download buckets (`--max-overall-download-limit`), obey `--select-file`, `--max-tries`,
+  `--timeout`, `--connect-timeout`, the proxy rules and the resume scan. Measured on a 4 MiB
+  single-source torrent: 2.3 s unthrottled against 5.1 s at `--max-overall-download-limit=1M`;
+  16 pieces produced exactly 16 Range requests; a payload cut mid-piece resumed by fetching only
+  the 5 missing pieces. A webseed-only torrent no longer exits 7 with "no peers". 26 new suite
+  cases (863 total) and a new `tests/webseed_server.py` fixture.
 - B-38 later phases (Usenet): `--nzb` and a positional argument accept `http(s)://` URLs (fetched
   with the normal HTTP plumbing; 404/401 exit 3, non-NZB body exit 2, TLS/DNS failure exit 6);
   `--nntp-starttls` dials plain TCP, requires 382 and handshakes on the same socket (default port
