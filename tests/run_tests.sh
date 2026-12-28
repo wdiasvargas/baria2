@@ -552,6 +552,36 @@ expect_code "config: socks applied (dead proxy exit 6)" 6 "$CFG_RC"
 HOME="$WORK/bad2/home" timeout 20 "$BIN" --help >/dev/null 2>&1
 expect_code "config: --help works with a broken config" 0 $?
 
+say "== HTTP authentication (B-22) =="
+mkdir -p "$WORK/auth-basic" "$WORK/auth-digest" "$WORK/auth-digest256" "$WORK/auth-stale" "$WORK/netrc-home" "$WORK/auth-bad"
+printf 'machine 127.0.0.1\nlogin alice\npassword s3cr3t\n' > "$WORK/netrc-home/.netrc"
+
+"$BIN" -q -d "$WORK/auth-basic" --http-user alice --http-passwd s3cr3t "$BASE/basic/file.bin"
+expect_code "auth: Basic with credentials exits 0" 0 $?
+cmp_hash "auth: Basic content" "$WORK/auth-basic/file.bin"
+
+"$BIN" -q -d "$WORK/auth-digest" --http-user alice --http-passwd s3cr3t "$BASE/digest/file.bin"
+expect_code "auth: Digest MD5 with credentials exits 0" 0 $?
+cmp_hash "auth: Digest MD5 content" "$WORK/auth-digest/file.bin"
+
+"$BIN" -q -d "$WORK/auth-digest256" --http-user alice --http-passwd s3cr3t "$BASE/digest256/file.bin"
+expect_code "auth: Digest SHA-256 with credentials exits 0" 0 $?
+cmp_hash "auth: Digest SHA-256 content" "$WORK/auth-digest256/file.bin"
+
+"$BIN" -q -d "$WORK/auth-stale" --http-user alice --http-passwd s3cr3t "$BASE/digest-stale/file.bin"
+expect_code "auth: Digest stale nonce retries and exits 0" 0 $?
+cmp_hash "auth: Digest stale content" "$WORK/auth-stale/file.bin"
+
+HOME="$WORK/netrc-home" "$BIN" -q -d "$WORK/auth-digest" "$BASE/digest-netrc/file.bin"
+expect_code "auth: .netrc credentials exit 0" 0 $?
+cmp_hash "auth: .netrc content" "$WORK/auth-digest/file.bin"
+
+HOME="$WORK/netrc-home" "$BIN" -q -d "$WORK/auth-bad" --no-netrc "$BASE/digest-netrc/file.bin" >/dev/null 2>&1
+expect_code "auth: --no-netrc refuses .netrc" 3 $?
+
+"$BIN" -q -d "$WORK/auth-bad" --http-user alice --http-passwd wrong "$BASE/basic/file.bin" >/dev/null 2>&1
+expect_code "auth: wrong password exits 3" 3 $?
+
 say "== BitTorrent =="
 # Local seeder + HTTP tracker: deterministic swarm, no internet needed.
 TOR=$WORK/tor; mkdir -p "$TOR"

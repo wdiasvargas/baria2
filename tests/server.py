@@ -22,7 +22,9 @@ exercise the fallback paths a downloader needs:
 Usage: python3 server.py [--port 8080] [--size 1048576] [--chunk-delay 0.05]
 """
 import argparse
+import base64
 import hashlib
+import hmac
 import os
 import socket
 import ssl
@@ -48,6 +50,53 @@ def build_body(size: int) -> bytes:
         out += block * 8
     return bytes(out[:size])
 
+
+
+AUTH_USER = "alice"
+AUTH_PASS = "s3cr3t"
+_auth_state = {}
+_auth_lock = threading.Lock()
+_nonce_counter = [0]
+
+def _new_nonce():
+    _nonce_counter[0] += 1
+    return f"nonce{_nonce_counter[0]}"
+
+def _params(text):
+    out, start, quoted, i = [], 0, False, 0
+    while i < len(text):
+        c = text[i]
+        if c == '"': quoted = not quoted
+        if c == "," and not quoted:
+            part = text[start:i].strip()
+            if part: out.append(part)
+            start = i + 1
+        i += 1
+    part = text[start:].strip()
+    if part: out.append(part)
+    params = {}
+    for item in out:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            v = v.strip()
+            if len(v) >= 2 and v[0] == '"' and v[-1] == '"': v = v[1:-1]
+            params[k.strip().lower()] = v
+    return params
+
+def _digest_ok(auth, method, uri):
+    p = _params(auth.split(" ", 1)[1] if " " in auth else auth)
+    user, realm, nonce = p.get("username"), p.get("realm"), p.get("nonce")
+    if not (user and realm and nonce): return False
+    alg = p.get("algorithm", "MD5").upper()
+    h = hashlib.sha256 if alg == "SHA-256" else hashlib.md5
+    ha1 = h(f"{user}:{realm}:{AUTH_PASS}".encode()).hexdigest()
+    ha2 = h(f"{method}:{uri}".encode()).hexdigest()
+    qop = p.get("qop", "")
+    if qop:
+        sesame = f"{ha1}:{nonce}:{p.get('nc','')}:{p.get('cnonce','')}:{qop}:{ha2}"
+    else:
+        sesame = f"{ha1}:{nonce}:{ha2}"
+    return hmac.compare_digest(h(sesame.encode()).hexdigest(), p.get("response", ""))
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -126,10 +175,55 @@ class Handler(BaseHTTPRequestHandler):
                     f.write(f"{k}: {v}\n")
                 f.write("\n")
 
+
+    def _digest_challenge(self, nonce, stale, alg):
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", f'Digest realm="testrealm", nonce="{nonce}", qop="auth", algorithm={alg}, opaque="opaque123"' + (", stale=true" if stale else ""))
+        self.end_headers()
+
+    def _auth_ok(self, path):
+        auth = self.headers.get("Authorization", "")
+        if path.startswith("/basic/"):
+            ok = False
+            if auth.startswith("Basic "):
+                try:
+                    ok = base64.b64decode(auth[6:]).decode() == f"{AUTH_USER}:{AUTH_PASS}"
+                except Exception:
+                    ok = False
+            if ok: return True
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="test"')
+            self.end_headers()
+            return False
+        alg = "SHA-256" if "256" in path else "MD5"
+        forced_stale = path.startswith("/digest-stale/")
+        with _auth_lock:
+            st = _auth_state.setdefault(path, {"saw": False, "issued": False, "nonce": None})
+            if auth.startswith("Digest "):
+                if not st["saw"]:
+                    st["saw"] = True
+                    if forced_stale and not st["issued"]:
+                        st["issued"] = True
+                        st["nonce"] = _new_nonce()
+                        self._digest_challenge(st["nonce"], True, alg)
+                        return False
+            if auth.startswith("Digest "):
+                p = _params(auth.split(" ", 1)[1] if " " in auth else auth)
+                if p.get("nonce") == st["nonce"] and _digest_ok(auth, self.command, path):
+                    return True
+            if not st["issued"]:
+                st["issued"] = True
+                st["nonce"] = _new_nonce()
+            self._digest_challenge(st["nonce"], forced_stale and st["saw"], alg)
+            return False
+
     def _handle(self, head_only):
         self.log_headers()
         query = self.path.split("?", 1)[1] if "?" in self.path else ""
         path = self.path.split("?")[0]
+        if path.startswith("/basic/") or path.startswith("/digest"):
+            if not self._auth_ok(path):
+                return
         self.delay = 0.0
         if "delay=" in query:
             try:
@@ -252,6 +346,13 @@ class Handler(BaseHTTPRequestHandler):
                 q = dict(p.split("=", 1) for p in self.path.split("?", 1)[1].split("&") if "=" in p)
                 n = int(q.get("n", "3"))
             self._redirect(f"/hop?n={n - 1}" if n > 1 else "/file.bin")
+            return
+        if path.startswith("/basic/") or path.startswith("/digest"):
+            rng = self._parse_range()
+            if rng is None:
+                self._send_body(0, len(BODY) - 1, 200, {"Accept-Ranges": "bytes"})
+            else:
+                self._send_body(rng[0], rng[1], 206, {"Accept-Ranges": "bytes"})
             return
         self.send_response(404)
         self.send_header("Content-Length", "0")

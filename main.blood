@@ -1,35 +1,41 @@
 namespace baria2
 
 /// Entry point: parse the aria2c-style command line, run the queue, return the exit code.
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let args = std.os.args()
-        let base = match baria2.cli.load_home() {
-            .Ok(cfg) => cfg,
-            .Err(message) => {
-                if has_help_or_version(args) {
-                    baria2.cli.default_config()
-                } else {
-                    std.sys.Stdio.eprintln(message)
-                    return 2u8
-                }
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let base = match baria2.cli.load_home() {
+        .Ok(cfg) => cfg,
+        .Err(message) => {
+            if has_help_or_version(args) {
+                baria2.cli.default_config()
+            } else {
+                std.sys.Stdio.eprintln(message)
+                return 2u8
             }
         }
-        let parsed = baria2.cli.parse_with_base(args, move base)
-        match parsed {
-            .Err(message) => {
-                std.sys.Stdio.eprintln(message)
-                2u8
+    }
+    let parsed = baria2.cli.parse_with_base(args, move base)
+    match parsed {
+        .Err(message) => {
+            std.sys.Stdio.eprintln(message)
+            2u8
+        }
+        .Ok(cfg) => {
+            let cfg = cfg
+            // Resolve netrc once in the parent; workers get the parsed entries.
+            if !cfg.no_netrc {
+                let path = baria2.auth.netrc_default()
+                cfg.netrc_entries = baria2.auth.load_netrc(path)
             }
-            .Ok(cfg) => {
-                if cfg.help {
-                    write(baria2.cli.USAGE)
-                    return 0u8
-                }
-                if cfg.version {
-                    write("baria2 0.17.0 (Blood)\n")
-                    return 0u8
-                }
+            if cfg.help {
+                write(baria2.cli.USAGE)
+                return 0u8
+            }
+            if cfg.version {
+                write("baria2 0.17.0 (Blood)\n")
+                return 0u8
+            }
+            provide { std.sys.Host, std.tasks.PoolTasks } {
                 run(mut cfg)
             }
         }

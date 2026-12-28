@@ -264,9 +264,10 @@ pub fn effective_ua(cfg: baria2.cli.Config) -> str {
 
 fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {
     let u = baria2.url.parse(text)?
+    let creds = baria2.auth.for_url(cfg.clone(), u.host.clone())
     let headers = cfg.headers.clone()
     let ua = effective_ua(cfg.clone())
-    let meta = baria2.worker.probe(u.clone(), headers.clone(), ua.clone(), policy.clone())?
+    let meta = baria2.worker.probe(u.clone(), headers.clone(), ua.clone(), policy.clone(), creds.clone())?
     let name = baria2.worker.output_name(u.clone(), cfg.out.clone())
     let target = std.path.join(cfg.dir, name)
     let p = Paths { target: target.clone(), part: "${target}.part".clone(), state: "${target}.baria2".clone() }
@@ -277,10 +278,10 @@ fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limi
     }
     let saved = resume_state(p, cfg.resume, meta.total, meta.etag.clone(), meta.last_modified.clone())
     if meta.ranges && have_length && total > 0 {
-        segmented(u, p, meta, total, saved, cfg, policy, limits)?
+        segmented(u, p, meta, total, saved, cfg, policy, limits, creds.clone())?
         return ()
     }
-    streamed(u, p, meta, total, have_length, saved, cfg, policy, limits)?
+    streamed(u, p, meta, total, have_length, saved, cfg, policy, limits, creds)?
 }
 
 fn describe(meta: baria2.worker.Meta) -> str {
@@ -349,6 +350,7 @@ fn segmented(
     cfg: baria2.cli.Config,
     policy: baria2.net.TlsPolicy,
     limits: baria2.limit.Limits,
+    creds: Option<baria2.auth.Credentials>,
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { baria2.worker.Failure } {
     let plan = baria2.segment.plan(total, cfg.split, cfg.min_split_size, cfg.max_conn_per_server)
     let resumed = saved.is_some()
@@ -382,7 +384,8 @@ fn segmented(
                 let tls = policy.clone()
                 let h = headers.clone()
                 let uas = ua.clone()
-                bridge(part, url, counters, segs, q, nseg, errs, tls, limits, h, uas)
+                let creds_task = creds.clone()
+                bridge(part, url, counters, segs, q, nseg, errs, tls, limits, h, uas, creds_task)
             })
             k += 1
         }
@@ -477,6 +480,7 @@ fn streamed(
     cfg: baria2.cli.Config,
     policy: baria2.net.TlsPolicy,
     limits: baria2.limit.Limits,
+    creds: Option<baria2.auth.Credentials>,
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { baria2.worker.Failure } {
     let part_bytes = size_of(p.part) ?? { 0 }
     let start_at = if saved.is_some() { part_bytes } else { 0 }
@@ -496,7 +500,7 @@ fn streamed(
             let tls = policy.clone()
             let d1 = baria2.limit.take(limits.dl_overall)
             let d2 = baria2.limit.take(limits.dl_local)
-            let r = baria2.worker.download_stream(part, url, start_at, meta.total, counters, tls, d1, d2, headers.clone(), ua.clone())
+            let r = baria2.worker.download_stream(part, url, start_at, meta.total, counters, tls, d1, d2, headers.clone(), ua.clone(), creds.clone())
             match r {
                 .Ok(_) => baria2.progress.finish_segment(counters)
                 .Err(f) => {
@@ -592,6 +596,7 @@ fn bridge(
     limits: baria2.limit.Limits,
     headers: Vec<(str, str)>,
     ua: str,
+    creds: Option<baria2.auth.Credentials>,
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     while true {
         let idx = std.sync.Shared.with_mutex(queue, { mut c => {
@@ -603,7 +608,7 @@ fn bridge(
         let seg = segment_at(segs, idx) ?? { break }
         let d1 = baria2.limit.take(limits.dl_overall)
         let d2 = baria2.limit.take(limits.dl_local)
-        let outcome = baria2.worker.download_segment(part, u, seg, counters, segs, policy.clone(), d1, d2, headers.clone(), ua.clone())
+        let outcome = baria2.worker.download_segment(part, u, seg, counters, segs, policy.clone(), d1, d2, headers.clone(), ua.clone(), creds.clone())
         match outcome {
             .Ok(_) => {}
             .Err(f) => {

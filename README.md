@@ -158,6 +158,8 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 | `--upload-session=<ID>` | derived | resume a specific server-side session |
 | `--socks=<HOST:PORT>` | off | tunnel HTTP(S) through a SOCKS5 proxy |
 | `--socks-user=<USER>` / `--socks-password=<PASS>` | none | SOCKS5 username/password (RFC 1929) |
+|| `--http-user=<USER>` / `--http-passwd=<PASS>` | none | HTTP credentials (Basic/Digest); override `.netrc` |
+|| `--no-netrc` | off | do not read `$NETRC` / `~/.netrc` |
 | `-q, --quiet` | off | no progress output |
 
 Both `--flag=value` and `--flag value` are accepted, as are glued short forms (`-x8`, `-s4`).
@@ -194,6 +196,28 @@ user-agent = "baria2/0.17"
 ```
 
 An unknown key or an invalid value exits 2; the CLI wins over the file for anything it sets.
+
+## HTTP authentication
+
+`--http-user` / `--http-passwd` send credentials for servers that challenge with Basic or Digest
+(Digest `MD5`/`SHA-256`, `qop=auth`, optional `opaque`). The client waits for the 401, parses the
+challenge, and resends the request with `Authorization`; a `stale` nonce is retried with a fresh
+nonce. A wrong or missing credential exits 3.
+
+Credentials resolve in this order: CLI flags > `.netrc` (`$NETRC`, else `$HOME/.netrc`; `machine`
+entries first, then `default`) > none. `--no-netrc` disables the file. Credentials are only sent
+after a challenge, never on the first unauthenticated request.
+
+```sh
+baria2 --http-user alice --http-passwd s3cr3t https://example.com/private/file.iso
+# or, with ~/.netrc:
+machine example.com
+login alice
+password s3cr3t
+```
+
+Not implemented: NTLM/Negotiate, Digest `auth-int`, and per-URL credential files (B-33 covers
+client certificates; this stays scoped to the HTTP auth challenge).
 
 ## Exit codes
 

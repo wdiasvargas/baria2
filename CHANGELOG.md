@@ -3,6 +3,14 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [Unreleased]
+
+### Added
+- B-22: HTTP authentication — `--http-user` / `--http-passwd` for Basic and Digest (MD5/SHA-256,
+  `qop=auth`, `opaque`, stale-nonce retry), `.netrc` (`$NETRC`/`$HOME/.netrc`) with `--no-netrc`,
+  CLI-over-file precedence, and exit 3 on failure. 12 new suite cases, including range-request
+  downloads through the auth challenge.
+
 ## [0.17.0] - 2026-12-27
 
 ### Added

@@ -132,12 +132,14 @@ The audit found roughly thirty behaviours worth having that we do not have. They
 theme, with the aria2 option names that would be honoured, so a port keeps the contract instead of
 inventing a second vocabulary.
 
-### B-22 — HTTP authentication (P0, S)
+### B-22 — HTTP authentication (P0, S) — DONE
 `--http-user` / `--http-passwd` (Basic and Digest challenge), plus `.netrc` support with
 `--no-netrc` to opt out. Today the client can send neither credentials nor cookies, so every
 authenticated endpoint is closed to it. Pairs with B-07 (headers) and B-33 (client certificates);
 together they are the difference between a public-mirror downloader and a tool that works against
 private infrastructure.
+
+Implemented and tested: Basic and Digest (MD5/SHA-256, `qop=auth`, `opaque`), a 401 round-trip that rebuilds `Authorization`, `stale` nonce retry, CLI-over-netrc precedence, and exit 3 when authentication fails. 12 new suite cases (Basic, Digest MD5, Digest SHA-256, stale retry, `.netrc`, opt-out, wrong password) against `tests/server.py`, which serves the auth endpoints with `Accept-Ranges`.
 
 ### B-23 — Retry and timeout knobs (P1, S)
 `--max-tries`, `--retry-wait`, `--timeout`, `--connect-timeout` and `--lowest-speed-limit`. All five

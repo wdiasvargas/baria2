@@ -56,6 +56,13 @@ pub struct Config {
     /// Overrides the default `baria2/0.1` User-Agent (an explicit --user-agent wins; a
     /// User-Agent inside --header is honored when --user-agent is absent).
     pub user_agent: Option<str>,
+    /// HTTP Basic/Digest credentials from the command line (empty = none).
+    pub http_user: str,
+    pub http_passwd: str,
+    /// Ignore ~/.netrc for HTTP authentication.
+    pub no_netrc: bool,
+    /// Netrc entries parsed once by the parent (workers must not touch Env/Fs).
+    pub netrc_entries: Vec<(str, str, str, bool)>,
     pub quiet: bool,
     pub help: bool,
     pub version: bool,
@@ -101,6 +108,10 @@ usage: baria2 [options] <url...>
       --socks=<HOST:PORT>              tunnel HTTP(S) through a SOCKS5 proxy (DNS at the proxy)
       --socks-user=<USER>              username for SOCKS5 authentication
       --socks-password=<PASS>          password for SOCKS5 authentication
+      --http-user=<USER>            HTTP Basic/Digest user (credentials also come from
+                                    ~/.netrc unless --no-netrc)
+      --http-passwd=<PASS>          password for --http-user
+      --no-netrc                    ignore ~/.netrc for HTTP authentication
       --header=<NAME: VALUE>         add a request header (repeatable; use it for
                                     Cookie:, Authorization:, custom headers)
       --user-agent=<UA>             User-Agent sent with every HTTP request
@@ -154,6 +165,10 @@ pub fn default_config() -> Config {
         socks_pass: Option<str>.None,
         headers: Vec.new(),
         user_agent: Option<str>.None,
+        http_user: "".clone(),
+        http_passwd: "".clone(),
+        no_netrc: false,
+        netrc_entries: Vec.new(),
         quiet: false,
         help: false,
         version: false,
@@ -175,6 +190,7 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
         if a == "-q" || a == "--quiet" { cfg.quiet = true; i += 1; continue }
         if a == "--no-default-trackers" { cfg.default_trackers = false; i += 1; continue }
         if a == "--no-dht-announce" { cfg.dht_announce = false; i += 1; continue }
+        if a == "--no-netrc" { cfg.no_netrc = true; i += 1; continue }
         if a == "--" {
             // everything after -- is positional
             i += 1
@@ -282,6 +298,8 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                     cfg.headers.push((name, header_value))
                 }
                 .Some(.UserAgent) => { cfg.user_agent = Option.Some(value) }
+                .Some(.HttpUser) => { cfg.http_user = value }
+                .Some(.HttpPasswd) => { cfg.http_passwd = value }
                 .Some(.DhtPort) => {
                     match parse_positive(value) {
                         .Some(port) => {
@@ -493,6 +511,8 @@ pub enum Target {
     SocksPass,
     Header,
     UserAgent,
+    HttpUser,
+    HttpPasswd,
     SeedTime,
     MaxUploads,
 }
@@ -528,6 +548,8 @@ fn flag_target(name: str) -> Option<Target> {
         "--socks-password" => .Some(.SocksPass),
         "--header" => .Some(.Header),
         "--user-agent" => .Some(.UserAgent),
+        "--http-user" => .Some(.HttpUser),
+        "--http-passwd" => .Some(.HttpPasswd),
         "--seed-time" => .Some(.SeedTime),
         "--max-uploads" => .Some(.MaxUploads),
         _ => .None,

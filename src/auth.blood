@@ -1,0 +1,257 @@
+namespace baria2.auth
+
+const NOFIND: u64 = 18446744073709551615
+
+pub struct Credentials {
+    pub user: str,
+    pub pass: str,
+}
+
+pub enum Scheme {
+    Basic,
+    Digest(Challenge),
+}
+
+pub struct Challenge {
+    pub realm: str,
+    pub nonce: str,
+    pub qop: str,
+    pub algorithm: str,
+    pub opaque: Option<str>,
+}
+
+fn starts_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    std.text.lower(s[0..prefix.len()]) == prefix
+}
+
+fn parse_param(part: str) -> (str, str) {
+    let eq = part.find("=") ?? NOFIND
+    if eq == NOFIND { return (std.text.lower(part.trim()), "".clone()) }
+    let k = std.text.lower(part[0..eq].trim())
+    let v = part[eq + 1..].trim()
+    let val = if v.len() >= 2 && v.byte(0) == 34 && v.byte(v.len() - 1) == 34 {
+        v[1..v.len() - 1].clone()
+    } else {
+        v.clone()
+    }
+    (k, val)
+}
+
+fn parse_params(s: str) -> Vec<(str, str)> {
+    let out = Vec.new()
+    let start: u64 = 0
+    let quoted = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34 { quoted = !quoted }
+        if c == 44 && !quoted {
+            let part = s[start..i].trim()
+            if part.len() > 0 { out.push(parse_param(part)) }
+            start = i + 1
+        }
+        i += 1
+    }
+    let part = s[start..].trim()
+    if part.len() > 0 { out.push(parse_param(part)) }
+    out
+}
+
+/// Reads the first WWW-Authenticate challenge. A bare `Basic`/`Digest` token with no
+/// parameters is not a usable challenge, so it returns `.None`.
+pub fn challenge(head: baria2.http.Head) -> Option<Scheme> {
+    let raw = baria2.http.header(head, "www-authenticate")?
+    let text = raw.trim()
+    if starts_ci(text, "basic") {
+        return .Some(Scheme.Basic)
+    }
+    if !starts_ci(text, "digest") { return .None }
+    let params = parse_params(text[6..].trim())
+    let realm = "".clone()
+    let nonce = "".clone()
+    let qop = "".clone()
+    let algorithm = "MD5".clone()
+    let opaque: Option<str> = .None
+    let i: u64 = 0
+    while i < params.len() {
+        let k = params[i].0
+        let v = params[i].1.clone()
+        if k == "realm" { realm = v }
+        else if k == "nonce" { nonce = v }
+        else if k == "qop" { qop = v }
+        else if k == "algorithm" { algorithm = std.text.upper(v.trim()) }
+        else if k == "opaque" { opaque = .Some(v) }
+        i += 1
+    }
+    if nonce.len() == 0 { return .None }
+    .Some(Scheme.Digest(Challenge { realm: realm, nonce: nonce, qop: qop, algorithm: algorithm, opaque: opaque }))
+}
+
+fn hash_hex(use_sha: bool, s: str) -> str {
+    let bytes = std.text.into_bytes(s.clone())
+    if use_sha {
+        baria2.checksum.hex_of(std.crypto.sha256(bytes.view_of()))
+    } else {
+        baria2.checksum.hex_of(std.crypto.md5(bytes.view_of()))
+    }
+}
+
+fn offers_auth(qop: str) -> bool {
+    if qop.len() == 0 { return true }
+    let parts = std.text.split(std.text.lower(qop), ",")
+    let i: u64 = 0
+    while i < parts.len() {
+        if parts[i].trim() == "auth" { return true }
+        i += 1
+    }
+    false
+}
+
+fn base64(data: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((data.len() + 2) / 3) * 4 + 4)
+    let i: u64 = 0
+    while i + 2 < data.len() {
+        let n = (data[i].to_u64() << 16) | (data[i + 1].to_u64() << 8) | data[i + 2].to_u64()
+        out.push_byte(alphabet.byte((n >> 18) & 63))
+        out.push_byte(alphabet.byte((n >> 12) & 63))
+        out.push_byte(alphabet.byte((n >> 6) & 63))
+        out.push_byte(alphabet.byte(n & 63))
+        i += 3
+    }
+    let rem = data.len() - i
+    if rem == 1 {
+        let n = data[i].to_u64() << 16
+        out.push_byte(alphabet.byte((n >> 18) & 63))
+        out.push_byte(alphabet.byte((n >> 12) & 63))
+        out.push_byte(61)
+        out.push_byte(61)
+    } else if rem == 2 {
+        let n = (data[i].to_u64() << 16) | (data[i + 1].to_u64() << 8)
+        out.push_byte(alphabet.byte((n >> 18) & 63))
+        out.push_byte(alphabet.byte((n >> 12) & 63))
+        out.push_byte(alphabet.byte((n >> 6) & 63))
+        out.push_byte(61)
+    }
+    out.to_str() ?? ""
+}
+
+/// Builds the Authorization header for one challenge, or `.None` when the scheme/params
+/// are not supported (e.g. qop=auth-int, which needs the body before it can be hashed).
+pub fn header(creds: Credentials, method: str, uri: str, scheme: Scheme) -> Option<str> {
+    match scheme {
+        .Basic => {
+            let raw = "${creds.user}:${creds.pass}"
+            let bytes = std.text.into_bytes(raw)
+            let encoded = base64(bytes.view_of())
+            .Some("Basic ${encoded}".clone())
+        }
+        .Digest(ch) => {
+            let use_sha = ch.algorithm == "SHA-256"
+            if !use_sha && ch.algorithm != "MD5" { return .None }
+            if !offers_auth(ch.qop) { return .None }
+            let qop = if ch.qop.len() == 0 { "".clone() } else { "auth".clone() }
+            let ha1 = hash_hex(use_sha, "${creds.user}:${ch.realm}:${creds.pass}")
+            let ha2 = hash_hex(use_sha, "${method}:${uri}")
+            let nc = "00000001"
+            let cnonce = "baria20001"
+            let algo = if use_sha { "SHA-256" } else { "MD5" }
+            let out = "Digest username=\"${creds.user}\", realm=\"${ch.realm}\", nonce=\"${ch.nonce}\", uri=\"${uri}\", algorithm=${algo}"
+            let sesame = if qop.len() > 0 {
+                "${ha1}:${ch.nonce}:${nc}:${cnonce}:${qop}"
+            } else {
+                "${ha1}:${ch.nonce}"
+            }
+            if qop.len() > 0 {
+                out = "${out}, qop=${qop}, nc=${nc}, cnonce=\"${cnonce}\""
+            }
+            sesame = "${sesame}:${ha2}"
+            let response = hash_hex(use_sha, sesame)
+            out = "${out}, response=\"${response}\""
+            match ch.opaque {
+                .Some(op) => out = "${out}, opaque=\"${op}\"",
+                .None => {}
+            }
+            .Some(out)
+        }
+    }
+}
+
+pub fn netrc_default() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("NETRC") {
+        .Some(p) => p,
+        .None => match std.sys.Env.var_non_empty("HOME") {
+            .Some(h) => std.path.join(h, ".netrc"),
+            .None => "".clone(),
+        },
+    }
+}
+
+/// Parses `machine <host> login <user> password <pass>` (and `default`) entries.
+pub fn parse_netrc(text: str) -> Vec<(str, str, str, bool)> {
+    let toks = std.text.split_whitespace(text)
+    let entries: Vec<(str, str, str, bool)> = Vec.new()
+    let i: u64 = 0
+    let cur_host = "".clone()
+    let cur_user = "".clone()
+    let cur_pass = "".clone()
+    let is_default = false
+    let have = false
+    while i < toks.len() {
+        let kw = std.text.lower(toks[i])
+        if kw == "machine" || kw == "default" {
+            if have { entries.push((cur_host.clone(), cur_user.clone(), cur_pass.clone(), is_default)) }
+            is_default = kw == "default"
+            if i + 1 < toks.len() { cur_host = toks[i + 1].clone() } else { cur_host = "".clone() }
+            cur_user = "".clone()
+            cur_pass = "".clone()
+            have = true
+            i += 2
+        } else if have && (kw == "login" || kw == "password" || kw == "account") {
+            if i + 1 < toks.len() {
+                if kw == "login" { cur_user = toks[i + 1].clone() }
+                else if kw == "password" { cur_pass = toks[i + 1].clone() }
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if have { entries.push((cur_host.clone(), cur_user.clone(), cur_pass.clone(), is_default)) }
+    entries
+}
+
+pub fn lookup_netrc(entries: Vec<(str, str, str, bool)>, host: str) -> Option<Credentials> {
+    let want = std.text.lower(host)
+    let k: u64 = 0
+    while k < entries.len() {
+        let e = entries[k].clone()
+        if std.text.lower(e.0) == want && e.1.len() > 0 {
+            return .Some(Credentials { user: e.1, pass: e.2 })
+        }
+        k += 1
+    }
+    k = 0
+    while k < entries.len() {
+        let e = entries[k].clone()
+        if e.3 && e.1.len() > 0 { return .Some(Credentials { user: e.1, pass: e.2 }) }
+        k += 1
+    }
+    .None
+}
+
+pub fn load_netrc(path: str) -> Vec<(str, str, str, bool)> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? { return Vec.new() }
+    parse_netrc(text)
+}
+
+/// CLI credentials win; otherwise the parent-parsed netrc entries unless --no-netrc.
+/// No file/env access happens in the download worker.
+pub fn for_url(cfg: baria2.cli.Config, host: str) -> Option<Credentials> {
+    if cfg.http_user.len() > 0 || cfg.http_passwd.len() > 0 {
+        return .Some(Credentials { user: cfg.http_user.clone(), pass: cfg.http_passwd.clone() })
+    }
+    if cfg.no_netrc { return .None }
+    lookup_netrc(cfg.netrc_entries.clone(), host)
+}

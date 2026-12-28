@@ -144,6 +144,23 @@ pub fn with_user_agent(base: Vec<(str, str)>, extra: Vec<(str, str)>, ua: str) -
     out
 }
 
+pub fn set_header(extra: Vec<(str, str)>, name: str, value: str) -> Vec<(str, str)> {
+    let out = Vec.new()
+    let i: u64 = 0
+    let done = false
+    while i < extra.len() {
+        if ieq(extra[i].0, name) && !done {
+            out.push((name.clone(), value.clone()))
+            done = true
+        } else {
+            out.push((extra[i].0.clone(), extra[i].1.clone()))
+        }
+        i += 1
+    }
+    if !done { out.push((name.clone(), value.clone())) }
+    out
+}
+
 /// Builds the request head. `extra` holds additional header lines (Range, If-Range...).
 fn request_text(method: str, target: str, host: str, extra: Vec<(str, str)>) -> str {
     let b = std.bytes.Bytes.with_capacity(256)
