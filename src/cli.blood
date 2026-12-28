@@ -13,6 +13,12 @@ pub struct Config {
     pub input_file: Option<str>,
     /// Expected digest of the finished file (`--checksum=type=hex`).
     pub checksum: Option<baria2.checksum.Spec>,
+    /// B-27: hash what is already on disk and exit without transferring anything
+    /// (`--check-integrity`); for a torrent it reports the pieces that are bad.
+    pub check_integrity: bool,
+    /// B-27: the same verify-only pass, with the promise that nothing found missing is
+    /// fetched (`--hash-check-only`). In verify-only mode both flags stop after the check.
+    pub hash_check_only: bool,
     /// Bytes per second, 0 = unlimited. Overall caps the whole process, the other two cap
     /// one download at a time (aria2's four limit flags).
     pub max_overall_download: u64,
@@ -184,6 +190,13 @@ usage: baria2 [options] <url...>
                                     Cookie:, Authorization:, custom headers)
       --user-agent=<UA>             User-Agent sent with every HTTP request
       --checksum=<TYPE=HEX>            verify the finished file (sha-1, sha-256, md5)
+      --check-integrity[=true|false]   hash what is already on disk, report, and exit without
+                                       transferring anything. A URL/file target is checked
+                                       against --checksum (plus the known size); a .torrent is
+                                       checked piece by piece and the bad pieces are listed
+                                       (default: false)
+      --hash-check-only[=true|false]   the same verify-only pass: nothing is downloaded and
+                                       nothing is seeded after the check (default: false)
       --max-overall-download-limit=<SPEED>  total download cap, e.g. 5M, 800K (0 = off)
       --max-download-limit=<SPEED>     cap for one download (0 = off)
       --max-overall-upload-limit=<SPEED>    total upload limit (seeding)
@@ -217,6 +230,9 @@ pub fn default_config() -> Config {
         max_concurrent: 4,
         input_file: Option<str>.None,
         checksum: Option<baria2.checksum.Spec>.None,
+        // B-27: nothing is checked that was not asked for.
+        check_integrity: false,
+        hash_check_only: false,
         max_overall_download: 0,
         max_download: 0,
         max_overall_upload: 0,
@@ -365,6 +381,18 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                     match parsed {
                         .Ok(spec) => cfg.checksum = Option.Some(spec),
                         .Err(e) => { return .Err("baria2: ${e.why}") }
+                    }
+                }
+                .Some(.CheckIntegrity) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.check_integrity = v,
+                        .None => { return .Err(bad_bool("--check-integrity", value)) }
+                    }
+                }
+                .Some(.HashCheckOnly) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.hash_check_only = v,
+                        .None => { return .Err(bad_bool("--hash-check-only", value)) }
                     }
                 }
                 .Some(.MaxConcurrent) => {
@@ -701,6 +729,10 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
             cfg.content_disposition_utf8 = config_bool(raw_value, key, line_no, source)?
         } else if key == "log" {
             cfg.log = Option.Some(config_string(raw_value, key, line_no, source)?)
+        } else if key == "check-integrity" {
+            cfg.check_integrity = config_bool(raw_value, key, line_no, source)?
+        } else if key == "hash-check-only" {
+            cfg.hash_check_only = config_bool(raw_value, key, line_no, source)?
         } else if key == "summary-interval" {
             cfg.summary_interval = std.num.min(86400, config_int(raw_value, key, line_no, source)?)
         } else if key == "lowest-speed-limit" {
@@ -730,6 +762,8 @@ pub enum Target {
     MaxConcurrent,
     InputFile,
     Checksum,
+    CheckIntegrity,
+    HashCheckOnly,
     OverallDown,
     PerDown,
     OverallUp,
@@ -783,6 +817,8 @@ fn flag_target(name: str) -> Option<Target> {
         "--max-concurrent-downloads" | "-j" => .Some(.MaxConcurrent),
         "--input-file" | "-i" => .Some(.InputFile),
         "--checksum" => .Some(.Checksum),
+        "--check-integrity" => .Some(.CheckIntegrity),
+        "--hash-check-only" => .Some(.HashCheckOnly),
         "--max-overall-download-limit" => .Some(.OverallDown),
         "--max-download-limit" => .Some(.PerDown),
         "--max-overall-upload-limit" => .Some(.OverallUp),
@@ -914,10 +950,12 @@ fn bad_value(flag: str, value: str) -> str {
     "baria2: invalid value for ${flag}: '${value}' (expected a positive integer)"
 }
 
-/// B-24: the file-policy switches, which may be written without a value.
+/// B-24: the file-policy switches, which may be written without a value. B-27 adds aria2's
+/// integrity switches, which spell `--check-integrity` and mean true.
 fn bool_flag(name: str) -> bool {
     match name {
         "--allow-overwrite" | "--auto-file-renaming" | "--remote-time" | "--conditional-get" | "--content-disposition-default-utf8" => true,
+        "--check-integrity" | "--hash-check-only" => true,
         _ => false,
     }
 }

@@ -148,6 +148,8 @@ baria2 --upload=http://10.0.0.5:9000/bucket/big.iso --file=big.iso \
 | `-j, --max-concurrent-downloads=<N>` | 4 | URLs downloaded at the same time |
 | `-i, --input-file=<FILE\|->` | — | read URIs from a file (`-` = stdin) |
 | `--checksum=<TYPE=HEX>` | — | verify the finished file: `sha-1`, `sha-256` or `md5` |
+| `--check-integrity=<true\|false>` | false | hash what is already on disk and exit; a torrent's bad pieces are listed |
+| `--hash-check-only=<true\|false>` | false | the same verify-only pass: nothing is downloaded or seeded after the check |
 | `--max-overall-download-limit=<SPEED>` | 0 (off) | cap on total download throughput |
 | `--max-download-limit=<SPEED>` | 0 (off) | cap on one download |
 | `--max-overall-upload-limit=<SPEED>` | 0 (off) | cap on total upload throughput |
@@ -262,8 +264,8 @@ Compatible with aria2c, so wrappers and cron jobs keep working:
 | 6 | network problem, DNS failure, TLS rejection |
 | 7 | download incomplete, peer failure |
 | 9 | disk or write error |
-| 18 | file size does not match `Content-Length` |
-| 32 | checksum mismatch (the file is removed) |
+| 18 | file size does not match `Content-Length`, the known size, or there is nothing to validate against |
+| 32 | checksum mismatch (the file is removed after a download; `--check-integrity` leaves it in place) |
 
 ## Machine-readable log
 
@@ -318,6 +320,16 @@ Checksums follow aria2's syntax (`--checksum=sha-256=…`) and apply per downloa
 file each entry can carry its own `checksum=` line. The digest is computed over the finished
 file in 1 MiB chunks (constant memory), and a mismatch deletes the payload — a wrong file left
 on disk is worse than no file.
+
+`--check-integrity` makes the check the whole job: it hashes what is already on disk and exits
+without a byte of transfer. For a URL or a plain path the target is the output file (or its
+`.part`) under `--dir`, checked against `--checksum` and — when a resume sidecar exists —
+against the size recorded there: `0` match, `32` mismatch, `18` size/validation, `9`
+unreadable. For a `.torrent`, every piece is re-SHA-1'd against the metainfo and the bad and
+missing indexes are listed, with exit `7` while anything is incomplete. No tracker is
+announced, no peer is dialled and nothing is seeded, which is what makes `--hash-check-only`
+safe to run over a live payload directory; a magnet needs B-28's saved `<infohash>.torrent`,
+because fetching the metadata would itself be a transfer.
 
 ### Upload protocols
 

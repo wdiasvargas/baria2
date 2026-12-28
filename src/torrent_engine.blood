@@ -863,10 +863,23 @@ fn discover_peers(meta: baria2.torrent.Meta, peer_id: [u8; 20], cfg: baria2.cli.
     peers
 }
 
-/// Marks every wanted piece already present and matching its hash as done (2), returning how many.
-fn verify_existing(meta: baria2.torrent.Meta, dir: str, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, quiet: bool, pick: baria2.selection.Pick) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
-    let share = baria2.seeder.Share { meta: meta.clone(), dir: dir.clone() }
-    // Nothing to check when none of the selected payload was ever written: skip the scan.
+/// The result of one pass over the payload already on disk. `--check-integrity` reports it and
+/// the normal run marks the good pieces from it, so both use the same piece hashing.
+pub struct Scan {
+    /// At least one selected file exists: without it there is nothing to hash.
+    pub any: bool,
+    /// Wanted pieces (a `--select-file` piece with no selected bytes is not wanted).
+    pub wanted: u64,
+    /// Pieces whose bytes hash to the metainfo.
+    pub good: Vec<u64>,
+    /// Bytes are there but the SHA-1 disagrees: the piece is corrupt.
+    pub bad: Vec<u64>,
+    /// No bytes on disk at all for a wanted piece.
+    pub missing: Vec<u64>,
+}
+
+/// True when at least one selected payload file exists, so the scan is worth starting.
+fn payload_present(meta: baria2.torrent.Meta, dir: str, pick: baria2.selection.Pick) -> bool needs { std.sys.Fs } {
     let any = false
     let f: u64 = 0
     while f < meta.info.files.len() && !any {
@@ -883,35 +896,122 @@ fn verify_existing(meta: baria2.torrent.Meta, dir: str, shared: std.sync.Shared<
         }
         f += 1
     }
-    if !any { return 0 }
+    any
+}
+
+/// SHA-1s every wanted piece on disk against the metainfo. Never touches the network, never
+/// writes: a corrupt piece is reported, not repaired, because repairing is the download path.
+fn scan_pieces(meta: baria2.torrent.Meta, dir: str, pick: baria2.selection.Pick) -> Scan needs { std.sys.Fs } {
+    let share = baria2.seeder.Share { meta: meta.clone(), dir: dir.clone() }
+    let any = payload_present(meta.clone(), dir, pick.clone())
     let sizes = baria2.selection.piece_bytes(meta.clone(), pick.clone())
-    let found: u64 = 0
+    let good = Vec.with_capacity(meta.info.pieces.len())
+    let bad = Vec.with_capacity(4)
+    let missing = Vec.with_capacity(4)
+    let wanted: u64 = 0
     let p: u64 = 0
     while p < meta.info.pieces.len() {
         if sizes[p] > 0 {
-            let data = baria2.seeder.read_piece(share.clone(), p)
-            match data {
-                .Some(bytes) => {
-                    let hash = std.crypto.sha1(bytes.view_of())
-                    if hash == meta.info.pieces[p] {
-                        let n = sizes[p]
-                        std.sync.Shared.with_mutex(shared, { mut st => {
-                            if st.pieces[p] != 2 {
-                                st.pieces[p] = 2
-                                st.done += 1
-                                st.bytes += n
-                            }
-                        } })
-                        found += 1
+            wanted += 1
+            if any {
+                match baria2.seeder.read_piece(share.clone(), p) {
+                    .Some(bytes) => {
+                        if std.crypto.sha1(bytes.view_of()) == meta.info.pieces[p] {
+                            good.push(p)
+                        } else {
+                            bad.push(p)
+                        }
                     }
+                    // A piece that spans a file that is not there yet has no bytes to hash.
+                    .None => missing.push(p),
                 }
-                .None => {}
+            } else {
+                missing.push(p)
             }
         }
         p += 1
+    }
+    Scan { any, wanted, good, bad, missing }
+}
+
+/// Marks every wanted piece already present and matching its hash as done (2), returning how many.
+fn verify_existing(meta: baria2.torrent.Meta, dir: str, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, quiet: bool, pick: baria2.selection.Pick) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let scan = scan_pieces(meta.clone(), dir, pick.clone())
+    // Nothing to check when none of the selected payload was ever written: skip the marking.
+    if !scan.any { return 0 }
+    let sizes = baria2.selection.piece_bytes(meta.clone(), pick.clone())
+    let found: u64 = 0
+    let i: u64 = 0
+    while i < scan.good.len() {
+        let p = scan.good[i]
+        let n = sizes[p]
+        std.sync.Shared.with_mutex(shared, { mut st => {
+            if st.pieces[p] != 2 {
+                st.pieces[p] = 2
+                st.done += 1
+                st.bytes += n
+            }
+        } })
+        found += 1
+        i += 1
     }
     if !quiet && found > 0 {
         std.sys.Stdio.eprintln("baria2: verified ${found} piece(s) from disk")
     }
     found
+}
+
+/// B-27: `--check-integrity` / `--hash-check-only` for a torrent. Hashes the payload already
+/// under `cfg.dir` and reports the pieces that are bad or missing; the tracker is never
+/// announced, no peer is dialled and nothing is seeded, because this path has no uplink at all.
+pub fn verify_only(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Stdio } {
+    let pick = match baria2.selection.from_config(meta.clone(), cfg.select_file.clone()) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("baria2: ${e.why}")
+            return 2u16
+        }
+    }
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: checking ${meta.info.name} (${meta.info.pieces.len()} pieces, ${meta.info.files.len()} file(s)) under ${cfg.dir}")
+    }
+    let scan = scan_pieces(meta.clone(), cfg.dir.clone(), pick)
+    let wanted = scan.wanted
+    let good = scan.good.len()
+    let bad = scan.bad.len()
+    let missing = scan.missing.len()
+    if !scan.any {
+        std.sys.Stdio.eprintln("baria2: no payload for ${meta.info.name} under ${cfg.dir}: 0/${wanted} pieces on disk")
+        return 7u16
+    }
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: ${good}/${wanted} pieces verified from disk")
+    }
+    if bad > 0 {
+        std.sys.Stdio.eprintln("baria2: ${bad} corrupted piece(s): ${index_list(scan.bad.clone())}")
+    }
+    if missing > 0 {
+        std.sys.Stdio.eprintln("baria2: ${missing} missing piece(s): ${index_list(scan.missing.clone())}")
+    }
+    if bad > 0 || missing > 0 {
+        std.sys.Stdio.eprintln("baria2: incomplete: ${good}/${wanted} pieces (verify-only: nothing downloaded)")
+        return 7u16
+    }
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: all ${wanted} pieces verified; nothing to download")
+    }
+    0u16
+}
+
+/// Piece indexes as a line, bounded so a wrecked torrent cannot flood the terminal.
+pub fn index_list(pieces: Vec<u64>) -> str {
+    let b = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0
+    while i < pieces.len() && i < 20 {
+        if i > 0 { b.push_str(", ") }
+        b.push_u64(pieces[i])
+        i += 1
+    }
+    if pieces.len() > 20 { b.push_str(", ...") }
+    b.to_str() ?? ""
 }

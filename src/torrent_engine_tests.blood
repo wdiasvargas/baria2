@@ -1,0 +1,21 @@
+namespace baria2.torrent_engine
+
+/// B-27's report line has to stay readable and bounded: one line of indexes, comma separated,
+/// with a marker instead of thousands of them when a torrent is badly damaged.
+test "the bad piece list is comma separated and bounded" {
+    let none: Vec<u64> = Vec.new()
+    assert index_list(none) == ""
+
+    let few: Vec<u64> = Vec.new()
+    few.push(3)
+    few.push(7)
+    assert index_list(few) == "3, 7"
+
+    let many: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < 25 {
+        many.push(i)
+        i += 1
+    }
+    assert index_list(many) == "0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, ..."
+}
