@@ -534,6 +534,61 @@ What shipped (0.19.1): `blood pkg update` on 0.0.26 rewrote the lock (five deps 
 uses. Verified that `tls.ClientConfig` is unchanged (no client identity, no insecure switch, no
 session-ticket input), so B-06 and B-33 stay blocked on the toolchain rather than on this project.
 
+## Refatoração pós-revisão (2026-12-28)
+
+A revisão completa (6 shards, 90 findings consolidados: 6 P0, 21 P1, 39 P2, 36 P3) está em
+[`review-2026-12-28.md`](review-2026-12-28.md) e a proposta executável em
+[`refactor-proposal.md`](refactor-proposal.md). Seis dos P0/P1 foram provados com o binário
+0.19.1 (truncamento em chunked e no fallback de HEAD, escrita fora do `-d` por URL e por
+`.torrent`, trap em download de 0 byte e em `limit.refill`). As fases abaixo são os itens; cada
+uma é comportamento-preservante exceto pelo bug que ela conserta, com critério de aceite
+executável no documento.
+
+### B-41 — F1: comprimento, fim de corpo e escrita (P0, M) — OPEN
+Fecha R-02/R-03/R-01/R-28/R-09: `read_line` distingue EOF de linha vazia, `read_body` falha em
+truncamento de chunked, `http.range_of/check_range` viram regra única (probe, transfer_range,
+webseed) e o caminho streamed trata `total == 0` sem `total - 1`. Aceite: os quatro casos novos
+(0 byte, chunked cortado, HEAD 405, 206 com range errado) + suíte 863+N/0.
+
+### B-42 — F2: nomes que vêm de fora (P0, S) — OPEN
+Fecha R-06/R-11/R-55: `filename.valid_component/sanitize` únicos aplicados a URL,
+Content-Disposition e `path` do `.torrent`; `layout` recusa `.`/`..`/`/`/NUL. Aceite: URL com
+`%2F..%2F` e torrent com `["..","x"]` não escrevem fora do `-d`.
+
+### B-43 — F3: nada aborta o processo (P1, M) — OPEN
+Fecha R-04/R-05/R-15/R-16/R-24/R-41/R-49/R-56/R-59 com `src/safe.blood` (mul/add/last_byte/
+parse_port em `Option`) e um `limit.parse_size` único. Aceite: `tests/probes_traps.sh` sem
+nenhum 101 (CLI, RPC, peer e datagrama DHT hostis).
+
+### B-44 — F4: motor BitTorrent — prazo, posse e contabilidade (P1, M) — OPEN
+Fecha R-07/R-08/R-25/R-26/R-29/R-42/R-43/R-44/R-62: deadline por operação, `Failures` por peça,
+`claim_next -> (idx, owned)`, `mark_done -> bool`, `pieces.bit_at` único. Aceite: seeder lento
+(>60 s) completa; peça corrompida não trava; contagem não duplica no endgame.
+
+### B-45 — F5: transporte HTTP — prazos, head e proxies (P2, M) — OPEN
+Fecha R-30..R-36, R-71, R-72: `send_all` de verdade no SOCKS, EOF ≠ WouldBlock, `write_all` e
+handshakes com `--timeout`, `head_end` sobre o head concatenado, bypass `*`/`*.x`, `parse_spec`
+case-insensitive, 416 terminal.
+
+### B-46 — F6: identidade, credenciais e cache (P2, M) — OPEN
+Fecha R-10/R-14/R-21/R-22/R-23/R-38/R-39/R-40/R-37: sem `Authorization` em redirect cross-host,
+netrc `default`, BEP 10 com o id certo, cache de trackers em wall clock, `private=1` sem DHT/PEX,
+announce com `left`/`event` reais, `action=3`, profundidade do bencode.
+
+### B-47 — F7: NNTP e RPC — parar, retomar, não travar (P2, M) — OPEN
+Fecha R-45/R-46/R-47/R-48/R-54/R-58/R-86: `parse_tag` sem laço infinito, sidecar inválido
+reinicia com mensagem, dot-unstuffing na ordem certa, SIGINT no NNTP, accept/recv com deadline no
+RPC.
+
+### B-48 — F8: CLI, fila e limites agregados (P1, M) — OPEN
+Fecha R-17/R-18/R-50/R-51/R-52/R-74..R-79/R-81..R-85: `-j` paraleliza de verdade, um
+`limits_for` que respeita o agregado, `--listen-port=0`, `-Z` com mirrors, URL posicional com `-i`,
+mensagem real de proxy. Aceite medido: `-j 1` vs `-j 2` ≈ 4 s vs 2,2 s; 10×1 MiB a 1M ≥ 8 s.
+
+### B-49 — F9: higiene (DRY residual e código morto) (P3, S) — OPEN
+Apaga `cache.age/tick`, `has_any`, `contains_head_end`, `write_all_at` duplicado, unifica
+`progress.percent` e os nomes `put_u32`/`put_be32`. Sem mudança de comportamento; suíte verde.
+
 ## Not planned, and why
 
 - **Metalink** (9 options): the format is moribund and nobody in this workflow publishes `.meta4`.
