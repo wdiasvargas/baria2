@@ -13,19 +13,21 @@ its place is listed; the rest is in *Not planned* with the reason, so the questi
 
 ## Performance
 
-### B-01 — Keep the connection alive during upload (P0, M)
-Every chunk opens its own TCP connection (`Connection: close`), builds its multipart body in
-memory and waits for a separate response. Measured consequence: on loopback, `curl -F` moves 32 MiB
-at 905 MiB/s while the chunked uploader does 556–905 MiB/s depending on `--upload-concurrency`.
-Cutting the chunk size in half did not change the number, so the cost is per connection, not per
-chunk. Reuse one connection per worker (HTTP/1.1 keep-alive, read the response body length before
-the next request) and re-run `make bench-upload` to see how much of the 1.1–1.6x returns.
+### B-01 — Keep the connection alive during upload (P0, M) — DONE
 
-### B-02 — Reuse connections for downloads too (P0, M)
-The same `Connection: close` applies to every range request. In the download benchmark, plain
-`curl` (one connection, one stream) beats both downloaders on loopback: 0.148 s against 0.261 s at
-one connection and 0.378 s at eight. Part of that is the range machinery being overhead on a
-zero-latency link, but a per-connection reuse would show up on any keep-alive-capable server.
+Every upload worker now keeps one HTTP/1.1 connection across its chunks: the reply body is drained
+to its declared length before the next request, and `Connection: close`, errors and undelimited
+bodies drop the socket. `make bench-upload` (32 MiB, 4 MiB chunks) went from 571/572/568 MiB/s to
+561/801/798 MiB/s at concurrency 1/2/4; a suite case proves 4 chunks on 1 worker use 1 connection
+(and 4 chunks over 2 workers use 2).
+
+### B-02 — Reuse connections for downloads too (P0, M) — DONE
+
+Each `bridge` worker holds one connection across all the segments it pulls; the 206 body is read to
+its declared end (or chunked terminator) before the socket is reused, and anything ambiguous drops
+it. The suite measures 8 ranges over 2 workers as 9 requests on 3 connections, honours a server
+that answers `Connection: close` (9 requests / 9 connections), and proves TLS reuse. Tracker and
+torrent peer loops now use `read_body_all` so a keep-alive peer cannot hang waiting for EOF.
 
 ### B-03 — Adaptive splitting (P1, M)
 Segments are planned once, statically, and a connection owns its segment until the end. A server

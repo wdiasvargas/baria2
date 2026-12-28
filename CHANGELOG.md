@@ -19,6 +19,12 @@ phase lands with tests that prove the behaviour end to end.
 - B-18: `.github/workflows/bench.yml` now also runs weekly (`0 6 * * 1`), falls back to the
   documented defaults when the dispatch inputs are empty, and keeps the CSV/JSON artifacts for
   90 days. Verified locally with `./tests/bench.sh --size 8 --conns 1 --runs 1`.
+- B-01/B-02: HTTP/1.1 keep-alive. Upload workers keep one connection across chunks (drain the
+  reply body first); download workers keep one connection across the segments they pull.
+  `Connection: close` responses, 401 challenges, redirects, stalls and undelimited bodies drop the
+  socket and reconnect. Upload benchmark: 571/572/568 -> 561/801/798 MiB/s at concurrency 1/2/4;
+  downloads drop from 17 to 5 TCP connections for 8 ranges over 2 workers (plain and TLS).
+  14 new suite cases (192 total).
 
 ## [0.17.0] - 2026-12-27
 
