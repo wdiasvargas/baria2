@@ -69,6 +69,13 @@ phase lands with tests that prove the behaviour end to end.
   uploads, trackers and dials inherit them; `Retry` threads through probe/do_fetch/download_segment/
   download_stream; retry-wait is a floor under the B-05 jitter; lowest-speed aborts on one-second
   windows with exit 7. 33 suite checks + 2 unit tests (287 total).
+- B-24: file policy — `--allow-overwrite` (false), `--auto-file-renaming` (true), `--remote-time`,
+  `--conditional-get` and `--content-disposition-default-utf8`, plus the config keys. The target is
+  resolved before any write (replace in place, next `name.N.ext`, or refuse with exit 13 when both
+  are off); a `-c` `.part`+`.baria2` pair keeps its name; `If-Modified-Since`/304 is a successful
+  no-transfer; `Last-Modified` sets the local mtime; `filename*` decodes as ISO-8859-1 by default
+  and UTF-8 with the flag, refusing `..`/separators. New `src/filename.blood` and `src/httptime.blood`.
+  43 suite assertions + 7 unit tests (331 total).
 
 ## [0.17.0] - 2026-12-27
 

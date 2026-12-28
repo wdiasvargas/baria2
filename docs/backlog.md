@@ -190,11 +190,18 @@ and `--lowest-speed-limit` measures bytes over one-second windows, aborting with
 the flag. Invalid values exit 2. 33 suite checks (counted attempts on both the plain and range
 paths, measured retry-wait/timeout/connect-timeout, trickle abort) plus two unit tests.
 
-### B-24 — File policy (P1, S)
-`--allow-overwrite`, `--auto-file-renaming` and `--remote-time`, plus `--conditional-get` for
-`If-Modified-Since` and `--content-disposition-default-utf8` for non-ASCII names. aria2 refuses to
-clobber by default and renames; we overwrite. This is a correctness question before a convenience
-one: mirroring the same URL twice should not silently destroy the first copy.
+### B-24 — File policy (P1, S) — DONE
+
+`--allow-overwrite` (default false), `--auto-file-renaming` (default true), `--remote-time`,
+`--conditional-get` and `--content-disposition-default-utf8`, with the matching config keys. The
+target name is resolved before any write: replace in place with allow-overwrite, otherwise the next
+free `name.N.ext`, otherwise refuse with exit 13 when both knobs are off; a `-c` `.part`+`.baria2`
+pair keeps its name so a resume never renames away downloaded bytes. `If-Modified-Since` is derived
+from the local mtime and a 304 is a successful no-transfer; `Last-Modified` sets the mtime after the
+rename; `Content-Disposition` `filename*` is percent-decoded as ISO-8859-1 by default and UTF-8 with
+the flag, refusing `..`/separator names. New `src/filename.blood` and `src/httptime.blood` (IMF-
+fixdate parse/format). 43 suite assertions and 7 unit tests cover rename/replace/refuse, checksum
+of a renamed copy, 304, mtime, UTF-8 vs Latin-1 and the resume interaction.
 
 ### B-25 — Machine-readable output (P1, S)
 `--log=<FILE>`, `--summary-interval` and a JSON progress line. The current output is a single
