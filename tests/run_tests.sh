@@ -1726,6 +1726,107 @@ fi
 kill "$SEEDJOB" 2>/dev/null; wait "$SEEDJOB" 2>/dev/null
 stop_seed
 
+say "== seeding policy (B-30) =="
+# A small --seed-ratio must end the seeding window by itself, long before --seed-time. The
+# upload is paced so the leecher is still pulling when the ratio is reached; it reports how
+# many payload bytes actually arrived before baria2 hung up.
+B30_TP=$(free_port); B30_PP=$(free_port)
+start_seed "$TOR/rat.bin" "$TOR/rat.torrent" --size 393216 --piece 32768 --tracker-port "$B30_TP" --peer-port "$B30_PP"
+B30_SRC=$(shasum -a 256 "$TOR/rat.bin" | cut -d' ' -f1)
+mkdir -p "$TOR/ratseed" && cp "$TOR/rat.bin" "$TOR/ratseed/rat.bin"
+B30_LP=$(free_port)
+SECONDS=0
+timeout 25 $BIN -q -d "$TOR/ratseed" --listen-port "$B30_LP" --seed-time 30 --seed-ratio=0.1 \
+  --max-upload-limit=16K --no-dht-announce --no-default-trackers "$TOR/rat.torrent" &
+SEEDJOB=$!
+sleep 1
+B30_RECV=$(timeout 40 python3 tests/torrent_leech.py --torrent "$TOR/rat.torrent" --port "$B30_LP" \
+  --out "$TOR/ratleech.bin" --limit-bytes 524288 2>/dev/null)
+wait "$SEEDJOB"; B30_RC=$?
+SEEDJOB=""
+B30_SECS=$SECONDS
+expect_code "B-30: --seed-ratio ends the seeding window" 0 "$B30_RC"
+if [ "$B30_SECS" -lt 20 ]; then
+  ok "B-30: the ratio stopped seeding well before --seed-time (${B30_SECS}s, --seed-time 30 min)"
+else
+  bad "B-30: the ratio did not stop seeding (${B30_SECS}s)"
+fi
+# 393216 * 0.1 = 39321.6: the stop must come after that much went out, and before the whole
+# payload (a leecher that got everything cannot show the ratio was the cause).
+B30_GOT=$(printf '%s' "$B30_RECV" | sed -n 's/^received=\([0-9]*\)$/\1/p')
+if [ -n "$B30_GOT" ] && [ "$B30_GOT" -ge 39322 ] && [ "$B30_GOT" -lt 393216 ]; then
+  ok "B-30: the leecher got ${B30_GOT} of 393216 bytes before the ratio stopped the seeder"
+else
+  bad "B-30: leecher reported '${B30_RECV}' (wanted a partial count >= 39322)"
+fi
+
+# --seed-ratio=0 means "no ratio limit": the window lasts until --seed-time, even after the
+# payload has been given back in full.
+B30_LP2=$(free_port)
+timeout 30 $BIN -q -d "$TOR/ratseed" --listen-port "$B30_LP2" --seed-ratio=0 --seed-time 1 \
+  --no-dht-announce --no-default-trackers "$TOR/rat.torrent" &
+SEEDJOB=$!
+sleep 1
+B30_FULL=$(timeout 40 python3 tests/torrent_leech.py --torrent "$TOR/rat.torrent" --port "$B30_LP2" \
+  --out "$TOR/ratfull.bin" 2>/dev/null)
+sleep 2
+if kill -0 "$SEEDJOB" 2>/dev/null; then
+  ok "B-30: --seed-ratio=0 keeps seeding until --seed-time"
+else
+  bad "B-30: --seed-ratio=0 stopped at the ratio"
+fi
+if [ "$B30_FULL" = "$B30_SRC" ]; then
+  ok "B-30: the ratio=0 seeder served the whole payload"
+else
+  bad "B-30: the ratio=0 seeder returned wrong bytes"
+fi
+kill "$SEEDJOB" 2>/dev/null; wait "$SEEDJOB" 2>/dev/null
+SEEDJOB=""
+stop_seed
+
+# --bt-stop-timeout: a real download, then no leecher. Once complete, one second of silence
+# ends the run — no --seed-time involved.
+B30_TP2=$(free_port); B30_PP2=$(free_port)
+start_seed "$TOR/st.bin" "$TOR/st.torrent" --size 262144 --piece 32768 --tracker-port "$B30_TP2" --peer-port "$B30_PP2"
+B30_ST_SRC=$(shasum -a 256 "$TOR/st.bin" | cut -d' ' -f1)
+B30_LP3=$(free_port)
+read B30_RC3 B30_SECS3 <<< "$(timed "$BIN" -q -d "$TOR/stdl" --listen-port "$B30_LP3" --bt-stop-timeout=1 --no-dht-announce --no-default-trackers "$TOR/st.torrent")"
+expect_code "B-30: --bt-stop-timeout run completes" 0 "$B30_RC3"
+if awk -v s="$B30_SECS3" 'BEGIN{exit !(s >= 1.0 && s <= 3.5)}'; then
+  ok "B-30: --bt-stop-timeout=1 ended ${B30_SECS3}s after the start (download + 1s idle)"
+else
+  bad "B-30: --bt-stop-timeout=1 took ${B30_SECS3}s"
+fi
+if [ "$(shasum -a 256 "$TOR/stdl/st.bin" 2>/dev/null | cut -d' ' -f1)" = "$B30_ST_SRC" ]; then
+  ok "B-30: the stop-timeout run downloaded byte-exact"
+else
+  bad "B-30: the stop-timeout run's payload differs"
+fi
+
+# Both keys are accepted in ~/.baria2.toml and still apply.
+mkdir -p "$TOR/b30home" "$TOR/b30cfg" && cp "$TOR/st.bin" "$TOR/b30cfg/st.bin"
+printf 'seed-ratio = 0\nbt-stop-timeout = 1\n' > "$TOR/b30home/.baria2.toml"
+B30_LP4=$(free_port)
+read B30_RC4 B30_SECS4 <<< "$(HOME="$TOR/b30home" timed "$BIN" -q -d "$TOR/b30cfg" --listen-port "$B30_LP4" --no-dht-announce --no-default-trackers "$TOR/st.torrent")"
+expect_code "B-30: config keys seed-ratio/bt-stop-timeout are accepted" 0 "$B30_RC4"
+if awk -v s="$B30_SECS4" 'BEGIN{exit !(s <= 3.5)}'; then
+  ok "B-30: the config stall timeout ended the run (${B30_SECS4}s)"
+else
+  bad "B-30: the config stall timeout was ignored (${B30_SECS4}s)"
+fi
+stop_seed
+
+# Malformed values are usage errors, before any network I/O.
+for b30_bad in "--seed-ratio=abc" "--seed-ratio=-1" "--seed-ratio=1.2.3" "--seed-ratio=1,5" "--bt-stop-timeout=soon" "--bt-stop-timeout=-2"; do
+  $BIN -q "$b30_bad" "$TOR/st.torrent" >/dev/null 2>&1
+  expect_code "B-30: ${b30_bad} is a usage error" 2 $?
+done
+if $BIN --help 2>&1 | grep -q -- "--seed-ratio" && $BIN --help 2>&1 | grep -q -- "--bt-stop-timeout"; then
+  ok "B-30: both seeding policy flags are in --help"
+else
+  bad "B-30: --help does not document the seeding policy"
+fi
+
 say "== dht announce + node table =="
 start_seed "$TOR/ap.bin" "$TOR/ap.torrent" --size 262144 --piece 32768 --tracker-port 49390 --peer-port 49391 --dht-port 49392
 AP_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)
