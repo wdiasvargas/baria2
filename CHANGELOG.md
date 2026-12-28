@@ -211,6 +211,16 @@ phase lands with tests that prove the behaviour end to end.
   entry guard (`UseEntryGuards`/`EntryNodes`), `MaxCircuitDirtiness 1800`, a non-bottlenecked
   obfs4/snowflake bridge and `-x 1`; plus the B-16 note that torrent-over-SOCKS is TCP-only and
   one circuit per peer. No code change.
+- B-38 (MVP): Usenet/NNTP downloads — `--nzb=FILE` or a positional `.nzb`, `--nntp-server`
+  (implicit TLS, default 563), `--nntp-user`/`--nntp-pass` (AUTHINFO USER/PASS) and
+  `--nntp-connections` (default 4, capped). `src/nntp.blood`: minimal NZB parser (file, segment and
+  group tags, attributes, entities), RFC 3977 client with dot-unstuffing and persistent `BODY`,
+  streaming yEnc decoder with an in-project CRC32, positional `.part` writes and a segment-format
+  resume sidecar; raw TLS through `tls.io.Handshake.client` + `http.Socket.handshake` (no HTTP
+  ALPN), honouring `--disable-ipv6`. 15 checks: byte-exact assembly, 186 escapes and 105 dot-stuffed
+  lines in the fixture, a 2-connection pool over 8 articles, a positional NZB, rejected AUTHINFO,
+  430 retried then exit 3, truncation exit 7 and a `-c` resume (691 total). MVP limits documented:
+  one provider, implicit TLS only, local NZB only, one article per `BODY`, no PAR2/RAR.
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

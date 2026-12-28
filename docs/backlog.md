@@ -420,7 +420,7 @@ file. `--follow-metalink=true` exits 2 with a clear message, `=false` is accepte
 `--parameterized-uri`: expand `http://host/image[001-100].jpg` or `[a-z]` into many downloads. A
 batch convenience that sits beside `-i`.
 
-### B-38 — Usenet/NNTP downloads: NZB + yEnc (P2, L)
+### B-38 — Usenet/NNTP downloads: NZB + yEnc (P2, L) — DONE (MVP)
 
 Usenet is a new protocol family, not aria2 parity: aria2 has no NNTP client. The download model
 fits the existing engine — articles are fetched independently by Message-ID from a provider's
@@ -438,6 +438,19 @@ deterministic fixture in tests (TLS, auth, 430 missing article, dot-stuffing, co
 Later phases: NZB over HTTP URL, STARTTLS on port 119, command pipelining, backup/multi-provider
 failover on 430, credentials via `.baria2.toml`/env. Out of scope for now: PAR2 verify/repair,
 RAR/7z extraction, Newznab/indexer APIs, posting, XOVER browsing, COMPRESS DEFLATE.
+
+What shipped: `src/nntp.blood` with a minimal NZB parser (file/segment/group tags, attributes and
+entities), an RFC 3977 client over implicit TLS with AUTHINFO USER/PASS, persistent `BODY` with
+dot-unstuffing, a streaming yEnc decoder with an in-project CRC32, positional `.part` writes with a
+segment-format resume sidecar, and a `--nntp-connections` pool (default 4). CLI/config: `--nzb=FILE`
+or a positional `.nzb`, `--nntp-server` (host and optional :port, default 563), `--nntp-user`,
+`--nntp-pass`, `--nntp-connections`. Raw TLS is available in this toolchain through
+`tls.io.Handshake.client` + `http.Socket.handshake` (no HTTP ALPN), so there was no capability
+blocker; the dial honours `--disable-ipv6`. The deterministic fixture (`tests/nntp_server.py`, TLS,
+AUTHINFO, a 430 article, dot-stuffing, yEnc escapes, a connection counter) backs 15 checks:
+byte-exact assembly, a 2-connection pool over 8 articles, rejected AUTHINFO, 430 retried then exit 3,
+truncation exit 7 followed by a byte-exact `-c` resume. Later phases (NZB over HTTP, STARTTLS,
+pipelining, multi-provider failover, PAR2/RAR) remain as listed above.
 
 Risks: Blood's TLS is 1.3-only with RSA anchors (B-06/B-33) — a TLS 1.2-only or ECDSA-only
 provider will not connect; yEnc is byte-exact (escapes, CRLF, dot-stuffing, partial last part)
