@@ -60,6 +60,11 @@ fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Net, std
     if cfg.check_integrity || cfg.hash_check_only {
         return baria2.verify.run(cfg).to_u8()
     }
+    // B-35: the JSON-RPC surface takes over the process: it owns its own queue, and the URLs
+    // on the command line (if any) are queued before the first request is answered.
+    if cfg.enable_rpc {
+        return baria2.rpc.run(cfg)
+    }
     // A SOCKS proxy carries TCP only, so BitTorrent (DHT/udp/peers) would bypass it:
     // refuse a torrent over --socks instead of leaking (B-15).
     let first_url = if cfg.urls.len() > 0 { cfg.urls[0].clone() } else { "".clone() }

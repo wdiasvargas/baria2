@@ -134,6 +134,12 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 baria2 --upload=http://host/upload --file=big.iso --chunk-size=8M
 baria2 --upload=http://10.0.0.5:9000/bucket/big.iso --file=big.iso \
   --chunk-size=8M --upload-style=s3
+
+# drive it over aria2's JSON-RPC (AriaNg, rclone's aria2 backend, n8n nodes)
+baria2 --enable-rpc=true --rpc-listen-port=6800 --rpc-secret=s3cr3t &
+curl -s -X POST -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"aria2.addUri","params":["token:s3cr3t",["https://mirror/file.iso"]]}' \
+  http://127.0.0.1:6800/jsonrpc
 ```
 
 ## Flags
@@ -187,6 +193,10 @@ baria2 --upload=http://10.0.0.5:9000/bucket/big.iso --file=big.iso \
 | `-q, --quiet` | off | no progress output |
 | `--log=<FILE>` | — | append the run's messages and summary records to FILE as well (exit 9 if unwritable) |
 | `--summary-interval=<SEC>` | 0 (off) | write a summary record to the `--log` file every SEC seconds |
+| `--enable-rpc=<true\|false>` | false | serve the aria2 JSON-RPC subset over HTTP and stay running |
+| `--rpc-listen-port=<PORT>` | 6800 | port the JSON-RPC listener binds |
+| `--rpc-listen-all=<true\|false>` | false | bind `0.0.0.0` instead of `127.0.0.1` |
+| `--rpc-secret=<TOKEN>` | — | require `token:<TOKEN>` as the first positional RPC parameter |
 
 Both `--flag=value` and `--flag value` are accepted, as are glued short forms (`-x8`, `-s4`).
 
@@ -459,6 +469,9 @@ missing.
   it learned this run, and stores announcements in memory only (30-minute TTL). The saved node
   table is capped at 200 entries.
 - Choking is a fixed slot count (`--max-uploads`), not tit-for-tat.
+- The JSON-RPC surface (`--enable-rpc`) is a subset: `aria2.addUri`, `aria2.tellStatus`,
+  `aria2.getGlobalStat`, `aria2.remove`, `aria2.forceRemove`, `aria2.getVersion`, HTTP
+  downloads only. No XML-RPC, `system.*`, pause/seek, notifications or BitTorrent gids.
 - No HTTP proxy support and no credential handling.
 - `md5` verification reads the file whole in this build (sha-1 and sha-256 stream in 1 MiB
   chunks), so it is refused above 512 MiB.

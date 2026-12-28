@@ -18,6 +18,16 @@ struct WorkSet {
 /// Runs one URL end to end and returns its aria2c-compatible exit code, plus the file it
 /// actually wrote: `--checksum` has to hash the renamed target, not the name the URL implies.
 pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits) -> (u16, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    // The plain command line watches nothing, so it gets a board with no reader (B-35).
+    let board = baria2.progress.new_board()
+    let out = run_tracked(text, cfg, policy, limits, board, "".clone())
+    baria2.progress.release_board(move board)
+    out
+}
+
+/// B-35: the same transfer, with its progress published to a board under `gid` so a JSON-RPC
+/// client can watch it and cancel it. `board` is borrowed: the caller owns the handle.
+pub fn run_tracked(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> (u16, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // SOCKS5 in this build tunnels TCP/HTTP only; DHT, udp trackers and peer
     // connections would bypass the proxy, so BitTorrent over --socks is refused
     // (B-15) instead of silently leaking traffic.
@@ -25,7 +35,7 @@ pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, 
         std.sys.Stdio.eprintln("baria2: --socks cannot carry BitTorrent (DHT/udp/peers bypass the proxy); refusing this torrent")
         return (2, Option.None)
     }
-    let outcome: Result<str, baria2.worker.Failure> = try { .Ok(attempt(text, cfg, policy, limits)?) } catch {
+    let outcome: Result<str, baria2.worker.Failure> = try { .Ok(attempt(text, cfg, policy, limits, board, gid)?) } catch {
         baria2.worker.Failure { code, message } => .Err(baria2.worker.failure_public(code, message)),
         std.Malformed { .. } => .Err(baria2.worker.failure_public(3, "malformed URL: ${text}")),
     }
@@ -303,7 +313,7 @@ pub fn effective_ua(cfg: baria2.cli.Config) -> str {
     }
 }
 
-fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {
+fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {
     let u = baria2.url.parse(text)?
     let creds = baria2.auth.for_url(cfg.clone(), u.host.clone())
     let headers = cfg.headers.clone()
@@ -353,10 +363,10 @@ fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limi
     let saved = resume_state(p, cfg.resume, meta.total, meta.etag.clone(), meta.last_modified.clone())
     let placed = p.target.clone()
     if meta.ranges && have_length && total > 0 {
-        segmented(u, p, meta, total, saved, cfg, policy, limits, creds.clone(), retry)?
+        segmented(u, p, meta, total, saved, cfg, policy, limits, creds.clone(), retry, board, gid)?
         return placed
     }
-    streamed(u, p, meta, total, have_length, saved, cfg, policy, limits, creds, retry)?
+    streamed(u, p, meta, total, have_length, saved, cfg, policy, limits, creds, retry, board, gid)?
     placed
 }
 
@@ -473,6 +483,8 @@ fn segmented(
     limits: baria2.limit.Limits,
     creds: Option<baria2.auth.Credentials>,
     retry: baria2.worker.Retry,
+    board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>,
+    gid: str,
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { baria2.worker.Failure } {
     // Many small work units over a fixed pool (B-03): a connection that ends a unit takes
     // the next one from the queue, so a fast connection does more of the file and a
@@ -512,6 +524,7 @@ fn segmented(
     let err_base = std.sync.Shared.new_mutex(Vec.new())
     let started = std.perf.now_ns()
 
+    let stopped = false
     let summary = scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let k: u64 = 0
@@ -528,7 +541,10 @@ fn segmented(
                 let uas = ua.clone()
                 let creds_task = creds.clone()
                 let rt = retry.clone()
-                bridge(part, url, counters, segs, q, nseg, errs, tls, limits, h, uas, creds_task, rt)
+                let bd = board.share()
+                let g = gid.clone()
+                bridge(part, url, counters, segs, q, nseg, errs, tls, limits, h, uas, creds_task, rt, bd, g)
+                std.sync.Shared.release_mutex(move bd)
             })
             k += 1
         }
@@ -544,10 +560,12 @@ fn segmented(
         let sum_bytes = 0
         while true {
             let snap = baria2.progress.read(base)
-            if snap.failed != 0 || snap.segs >= nseg { break }
+            stopped = baria2.progress.board_cancelled(board, gid)
+            if snap.failed != 0 || snap.segs >= nseg || stopped { break }
             let now = std.perf.now_ns()
             let elapsed = if now > last_ns { now - last_ns } else { 1 }
             let speed = (snap.bytes - last_bytes) * 1000000000 / elapsed
+            baria2.progress.board_update(board, gid, snap.bytes, total, speed, snap.conns)
             // Poll fast so a short download does not pay for the render cadence; only the
             // progress line and the checkpoint are throttled to ~120 ms (8 ticks of 15 ms).
             let due = last_render == 0 || now - last_render >= 120000000
@@ -581,6 +599,18 @@ fn segmented(
     }
     let snap = summary.0
     let failures = summary.1
+
+    // B-35: a cancel from the RPC server ends the run where it is; nothing is finalized, and
+    // the `.part` plus its sidecar stay on disk exactly as an interrupted run leaves them.
+    if stopped && snap.failed == 0 {
+        std.sync.Shared.release_mutex(move base)
+        std.sync.Shared.release_mutex(move seg_base)
+        std.sync.Shared.release_mutex(move dig_base)
+        std.sync.Shared.release_mutex(move queue_base)
+        std.sync.Shared.release_mutex(move err_base)
+        if !cfg.quiet { out("\n") }
+        fail baria2.worker.failure_public(7, "download removed")
+    }
 
     if snap.failed != 0 {
         checkpoint(p, total, meta, seg_base, dig_base)
@@ -661,6 +691,8 @@ fn streamed(
     limits: baria2.limit.Limits,
     creds: Option<baria2.auth.Credentials>,
     retry: baria2.worker.Retry,
+    board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>,
+    gid: str,
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { baria2.worker.Failure } {
     let part_bytes = size_of(p.part) ?? { 0 }
     let start_at = if saved.is_some() { part_bytes } else { 0 }
@@ -670,6 +702,7 @@ fn streamed(
     let err_base = std.sync.Shared.new_mutex(Vec.new())
     let started = std.perf.now_ns()
 
+    let stopped = false
     let summary = scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         tasks.push_linear(fork {
@@ -701,10 +734,12 @@ fn streamed(
         let sum_bytes = 0
         while true {
             let snap = baria2.progress.read(base)
-            if snap.failed != 0 || snap.segs >= 1 { break }
+            stopped = baria2.progress.board_cancelled(board, gid)
+            if snap.failed != 0 || snap.segs >= 1 || stopped { break }
             let now = std.perf.now_ns()
             let elapsed = if now > last_ns { now - last_ns } else { 1 }
             let speed = (snap.bytes - last_bytes) * 1000000000 / elapsed
+            baria2.progress.board_update(board, gid, start_at + snap.bytes, if have_length { total } else { 0 }, speed, 1)
             if !cfg.quiet && have_length {
                 out("\r${baria2.progress.render(start_at + snap.bytes, total, speed, 1)}")
             }
@@ -738,6 +773,22 @@ fn streamed(
     }
     let snap = summary.0
     let failures = summary.1
+
+    // B-35: cancelled from the RPC server — the stream worker is already joined and the
+    // `.part` stays where it is, like any interrupted run.
+    if stopped && snap.failed == 0 {
+        if have_length {
+            let done = std.num.min(total, start_at + snap.bytes)
+            let segs = Vec.new()
+            segs.push(baria2.segment.Segment { index: 0, start: 0, end: total - 1, done })
+            let text = baria2.segment.encode(total, meta.etag.clone(), meta.last_modified.clone(), segs.view_of())
+            persist(p.state, text)
+        }
+        std.sync.Shared.release_mutex(move base)
+        std.sync.Shared.release_mutex(move err_base)
+        if !cfg.quiet { out("\n") }
+        fail baria2.worker.failure_public(7, "download removed")
+    }
 
     if snap.failed != 0 {
         std.sync.Shared.release_mutex(move base)
@@ -801,9 +852,14 @@ fn bridge(
     ua: str,
     creds: Option<baria2.auth.Credentials>,
     retry: baria2.worker.Retry,
+    board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>,
+    gid: str,
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let conn: Option<http.Socket> = Option.None
     while true {
+        // B-35: a removed download stops at the next work-unit boundary instead of pulling
+        // another unit the server is about to throw away.
+        if baria2.progress.board_cancelled(board, gid) { break }
         let idx = std.sync.Shared.with_mutex(queue, { mut c => {
             let v = c
             c += 1

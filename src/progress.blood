@@ -54,6 +54,127 @@ pub fn read(h: std.sync.Shared<std.sync.Mutex<Counters>>) -> Counters {
     std.sync.Shared.with_mutex(h, { c => Counters { bytes: c.bytes, segs: c.segs, conns: c.conns, failed: c.failed } })
 }
 
+// B-35: a download can run on behalf of the JSON-RPC server, which has to answer `tellStatus`
+// and `remove` while the transfer is in flight. The board is that shared view: plain rows (no
+// linear handles inside), keyed by gid, updated by the transfer and read by the server. A CLI
+// run passes a board nobody reads, so `remove` has nothing to cancel and nothing changes.
+pub const JOB_WAITING: u32 = 0
+pub const JOB_ACTIVE: u32 = 1
+pub const JOB_COMPLETE: u32 = 2
+pub const JOB_ERROR: u32 = 3
+pub const JOB_REMOVED: u32 = 4
+
+pub struct Job {
+    pub gid: str,
+    pub status: u32,
+    pub bytes: u64,
+    pub total: u64,
+    pub speed: u64,
+    pub conns: u64,
+    pub error: u16,
+    pub cancel: bool,
+}
+
+pub fn new_board() -> std.sync.Shared<std.sync.Mutex<Vec<Job>>> {
+    std.sync.Shared.new_mutex(Vec.new())
+}
+
+pub fn release_board(move board: std.sync.Shared<std.sync.Mutex<Vec<Job>>>) {
+    std.sync.Shared.release_mutex(move board)
+}
+
+pub fn board_add(board: std.sync.Shared<std.sync.Mutex<Vec<Job>>>, gid: str, total: u64) {
+    std.sync.Shared.with_mutex(board, { mut v => {
+        v.push(Job { gid: gid.clone(), status: JOB_WAITING, bytes: 0, total, speed: 0, conns: 0, error: 0, cancel: false })
+    } })
+}
+
+pub fn board_active(board: std.sync.Shared<std.sync.Mutex<Vec<Job>>>, gid: str) {
+    std.sync.Shared.with_mutex(board, { mut v => {
+        let i: u64 = 0
+        while i < v.len() {
+            if v[i].gid == gid && v[i].status == JOB_WAITING { v[i].status = JOB_ACTIVE }
+            i += 1
+        }
+    } })
+}
+
+/// Called from the transfer's poll loop: absolute bytes, the announced size (0 when the
+/// server never said), the current rate and the live connection count.
+pub fn board_update(board: std.sync.Shared<std.sync.Mutex<Vec<Job>>>, gid: str, bytes: u64, total: u64, speed: u64, conns: u64) {
+    std.sync.Shared.with_mutex(board, { mut v => {
+        let i: u64 = 0
+        while i < v.len() {
+            if v[i].gid == gid {
+                if v[i].status == JOB_WAITING { v[i].status = JOB_ACTIVE }
+                v[i].bytes = bytes
+                if total > 0 { v[i].total = total }
+                v[i].speed = speed
+                v[i].conns = conns
+            }
+            i += 1
+        }
+    } })
+}
+
+/// The transfer is over: `code` 0 means the file is on disk, anything else is the exit code.
+/// A row that was cancelled keeps `removed`, whatever the transfer happened to return.
+pub fn board_finish(board: std.sync.Shared<std.sync.Mutex<Vec<Job>>>, gid: str, code: u16) {
+    std.sync.Shared.with_mutex(board, { mut v => {
+        let i: u64 = 0
+        while i < v.len() {
+            if v[i].gid == gid && v[i].status != JOB_REMOVED {
+                v[i].speed = 0
+                v[i].conns = 0
+                v[i].error = code
+                if code == 0 {
+                    v[i].status = JOB_COMPLETE
+                    if v[i].total > 0 { v[i].bytes = v[i].total }
+                } else {
+                    v[i].status = JOB_ERROR
+                }
+            }
+            i += 1
+        }
+    } })
+}
+
+pub fn board_cancelled(board: std.sync.Shared<std.sync.Mutex<Vec<Job>>>, gid: str) -> bool {
+    std.sync.Shared.with_mutex(board, { v => {
+        let i: u64 = 0
+        while i < v.len() {
+            if v[i].gid == gid { return v[i].cancel }
+            i += 1
+        }
+        false
+    } })
+}
+
+/// Marks a row removed (aria2's `aria2.remove`): the transfer's poll loop stops at its next
+/// tick and the status stays `removed`. False when the gid is unknown.
+pub fn board_cancel(board: std.sync.Shared<std.sync.Mutex<Vec<Job>>>, gid: str) -> bool {
+    std.sync.Shared.with_mutex(board, { mut v => {
+        let i: u64 = 0
+        while i < v.len() {
+            if v[i].gid == gid {
+                if v[i].status == JOB_WAITING || v[i].status == JOB_ACTIVE {
+                    v[i].cancel = true
+                    v[i].status = JOB_REMOVED
+                    v[i].speed = 0
+                    v[i].conns = 0
+                }
+                return true
+            }
+            i += 1
+        }
+        false
+    } })
+}
+
+pub fn board_snapshot(board: std.sync.Shared<std.sync.Mutex<Vec<Job>>>) -> Vec<Job> {
+    std.sync.Shared.with_mutex(board, { v => v.clone() })
+}
+
 pub fn snapshot(p: Progress) -> Counters {
     std.sync.Shared.with_mutex(p.state, { c => Counters { bytes: c.bytes, segs: c.segs, conns: c.conns, failed: c.failed } })
 }

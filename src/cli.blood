@@ -108,6 +108,15 @@ pub struct Config {
     pub log: Option<str>,
     /// B-25: seconds between summary records in the log (0 = only the final record).
     pub summary_interval: u64,
+    /// B-35: serve the aria2 JSON-RPC subset over HTTP instead of exiting after the queue
+    /// (default off, like aria2c's `--enable-rpc`).
+    pub enable_rpc: bool,
+    /// Port the JSON-RPC listener binds (`--rpc-listen-port`, aria2's default 6800).
+    pub rpc_listen_port: u16,
+    /// Bind `0.0.0.0` instead of loopback (`--rpc-listen-all`).
+    pub rpc_listen_all: bool,
+    /// When set, every request's first positional param must be `token:<secret>`.
+    pub rpc_secret: Option<str>,
     pub help: bool,
     pub version: bool,
 }
@@ -213,6 +222,13 @@ usage: baria2 [options] <url...>
                                        final record to FILE as well as the terminal
       --summary-interval=<SEC>         also write a progress summary to the --log file every
                                        SEC seconds (0 = only the final record)
+      --enable-rpc[=true|false]        serve the aria2 JSON-RPC subset over HTTP and stay
+                                       running instead of exiting after the queue
+                                       (default: false)
+      --rpc-listen-port=<PORT>         port the JSON-RPC listener binds (default: 6800)
+      --rpc-listen-all[=true|false]    bind 0.0.0.0 instead of 127.0.0.1 (default: false)
+      --rpc-secret=<TOKEN>             every request's first positional parameter must be
+                                       token:TOKEN (aria2's convention)
   -h, --help                           this text
   -V, --version                        print version
 
@@ -297,6 +313,12 @@ pub fn default_config() -> Config {
         // that does not ask for them is exactly what it was before.
         log: Option<str>.None,
         summary_interval: 0,
+        // B-35: the RPC surface is opt-in, listens on aria2's 6800 on loopback, and has no
+        // token until --rpc-secret names one.
+        enable_rpc: false,
+        rpc_listen_port: 6800,
+        rpc_listen_all: false,
+        rpc_secret: Option<str>.None,
         help: false,
         version: false,
     }
@@ -585,6 +607,25 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                         .None => { return .Err("baria2: invalid value for --summary-interval: '${value}' (expected a number of seconds, 0 = off)") }
                     }
                 }
+                .Some(.RpcEnable) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.enable_rpc = v,
+                        .None => { return .Err(bad_bool("--enable-rpc", value)) }
+                    }
+                }
+                .Some(.RpcListenAll) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.rpc_listen_all = v,
+                        .None => { return .Err(bad_bool("--rpc-listen-all", value)) }
+                    }
+                }
+                .Some(.RpcPort) => {
+                    match parse_positive(value) {
+                        .Some(n) if n <= 65535 => cfg.rpc_listen_port = n.to_u16(),
+                        _ => { return .Err(bad_value("--rpc-listen-port", value)) }
+                    }
+                }
+                .Some(.RpcSecret) => cfg.rpc_secret = Option.Some(value),
                 .Some(.Dir) => cfg.dir = value,
                 .Some(.Out) => cfg.out = Option.Some(value),
                 .Some(.CaCert) => cfg.ca_certificate = Option.Some(value),
@@ -597,7 +638,7 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
         i += 1
     }
     if cfg.help || cfg.version { return .Ok(cfg) }
-    if cfg.urls.len() == 0 && cfg.input_file.is_none() && cfg.upload_url.is_none() {
+    if cfg.urls.len() == 0 && cfg.input_file.is_none() && cfg.upload_url.is_none() && !cfg.enable_rpc {
         return .Err("baria2: no URL given (try --help)")
     }
     .Ok(cfg)
@@ -797,6 +838,10 @@ pub enum Target {
     CdUtf8,
     Log,
     SummaryInterval,
+    RpcEnable,
+    RpcPort,
+    RpcListenAll,
+    RpcSecret,
     Dir,
     Out,
     CaCert,
@@ -853,6 +898,10 @@ fn flag_target(name: str) -> Option<Target> {
         "--content-disposition-default-utf8" => .Some(.CdUtf8),
         "--log" => .Some(.Log),
         "--summary-interval" => .Some(.SummaryInterval),
+        "--enable-rpc" => .Some(.RpcEnable),
+        "--rpc-listen-port" => .Some(.RpcPort),
+        "--rpc-listen-all" => .Some(.RpcListenAll),
+        "--rpc-secret" => .Some(.RpcSecret),
         "--dir" | "-d" => .Some(.Dir),
         "--out" | "-o" => .Some(.Out),
         "--ca-certificate" => .Some(.CaCert),
@@ -974,6 +1023,7 @@ fn bool_flag(name: str) -> bool {
     match name {
         "--allow-overwrite" | "--auto-file-renaming" | "--remote-time" | "--conditional-get" | "--content-disposition-default-utf8" => true,
         "--check-integrity" | "--hash-check-only" => true,
+        "--enable-rpc" | "--rpc-listen-all" => true,
         _ => false,
     }
 }
