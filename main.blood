@@ -43,6 +43,18 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
 }
 
 fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+    // B-37: parameterized URIs are expanded before anything plans a download, so each value is
+    // an ordinary URL argument (and a malformed pattern is a usage error, exit 2).
+    if cfg.parameterized_uri {
+        let expanded = match baria2.param.expand_many(cfg.urls.clone(), true) {
+            .Ok(urls) => urls,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("baria2: ${e.why}")
+                return 2u8
+            }
+        }
+        cfg.urls = expanded
+    }
     // B-25: --log is opened once before anything transfers, so a path that cannot be written
     // fails the run (exit 9, the write/disk code) instead of quietly losing every record.
     match cfg.log.clone() {
@@ -157,6 +169,18 @@ fn run_batch(source: str, cfg: baria2.cli.Config) -> u8 needs { std.sys.Fs, std.
     }
     if !cfg.quiet {
         std.sys.Stdio.eprintln("baria2: ${entries.len()} entrie(s) from ${source}")
+    }
+    // B-37: an -i line with a pattern becomes one entry per value, keeping its options; a
+    // malformed pattern refuses the whole file before the first request (exit 2).
+    let entries = match baria2.param.expand_entries(entries, cfg.parameterized_uri) {
+        .Ok(e) => e,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("baria2: ${e.why}")
+            return 2u8
+        }
+    }
+    if cfg.parameterized_uri && !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: ${entries.len()} entrie(s) after parameterized URIs")
     }
     baria2.download.run_batch(entries, cfg).to_u8()
 }

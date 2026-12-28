@@ -46,6 +46,8 @@ exercise the fallback paths a downloader needs:
                   from the server's side; `&reset=1` zeroes that path first. Connections are
                   counted by (path, client port), so reuse shows up as fewer connections than
                   requests.
+  /seq/<name>.bin the same body under any name, so a parameterized URI expanded to
+                  /seq/1.bin, /seq/2.bin, ... has three byte-identical targets (B-37)
 
 Usage: python3 server.py [--port 8080] [--host 127.0.0.1] [--size 1048576] [--chunk-delay 0.05]
 
@@ -613,6 +615,17 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if not head_only:
                 self.wfile.write(BODY)
+            return
+        if path.startswith("/seq/") and path.endswith(".bin") and "[" not in path and "{" not in path:
+            # B-37: the same body under any name, so an expanded `[1-3]` has three distinct
+            # targets that still compare byte-exact with /file.bin. A still-parameterized
+            # path is a 404, which is how the suite proves a literal URI was not expanded.
+            rng = self._parse_range()
+            extra = {"Accept-Ranges": "bytes"}
+            if rng is None:
+                self._send_body(0, len(BODY) - 1, 200, extra)
+            else:
+                self._send_body(rng[0], rng[1], 206, extra)
             return
         if path == "/redirect":
             self._redirect("/file.bin")

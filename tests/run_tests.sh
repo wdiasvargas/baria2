@@ -4197,6 +4197,100 @@ fi
 kill "$B26_SRV" 2>/dev/null
 B26_SRV=""
 
+say "== B-37: parameterized URIs =="
+B37="$WORK/b37"
+mkdir -p "$B37"
+
+# A numeric range is one download per value; the server serves the same body under /seq/.
+$BIN -q -Z -d "$B37/num" "$BASE/seq/[1-3].bin"
+expect_code "B-37: -Z expands [1-3] into three downloads" 0 $?
+cmp_hash "B-37: expanded 1.bin is byte-exact" "$B37/num/1.bin"
+cmp_hash "B-37: expanded 2.bin is byte-exact" "$B37/num/2.bin"
+cmp_hash "B-37: expanded 3.bin is byte-exact" "$B37/num/3.bin"
+if [ "$(ls "$B37/num" | wc -l | tr -d ' ')" = "3" ]; then
+  ok "B-37: [1-3] wrote exactly three files"
+else
+  bad "B-37: [1-3] wrote $(ls "$B37/num" | wc -l | tr -d ' ') files"
+fi
+
+# The long form is the same switch; alphabetic ranges are inclusive single letters.
+$BIN -q --parameterized-uri=true -d "$B37/alpha" "$BASE/seq/[a-c].bin"
+expect_code "B-37: --parameterized-uri=true expands [a-c]" 0 $?
+for b37c in a b c; do
+  cmp_hash "B-37: expanded ${b37c}.bin is byte-exact" "$B37/alpha/${b37c}.bin"
+done
+
+# A set list, then two groups as a cartesian product in left-to-right order.
+$BIN -q -Z -d "$B37/set" "$BASE/seq/{x,y}.bin"
+expect_code "B-37: {x,y} expands into two downloads" 0 $?
+cmp_hash "B-37: set value x.bin is byte-exact" "$B37/set/x.bin"
+cmp_hash "B-37: set value y.bin is byte-exact" "$B37/set/y.bin"
+$BIN -q -Z -d "$B37/cart" "$BASE/seq/{x,y}{1,2}.bin"
+expect_code "B-37: two groups become a cartesian product" 0 $?
+if [ "$(ls "$B37/cart" | wc -l | tr -d ' ')" = "4" ]; then
+  ok "B-37: the cartesian product wrote four files"
+else
+  bad "B-37: the cartesian product wrote $(ls "$B37/cart" | wc -l | tr -d ' ') files"
+fi
+cmp_hash "B-37: first product value x1.bin" "$B37/cart/x1.bin"
+cmp_hash "B-37: last product value y2.bin" "$B37/cart/y2.bin"
+
+# Leading zeros in START set the width of every value.
+$BIN -q -Z -d "$B37/pad" "$BASE/seq/[001-003].bin"
+expect_code "B-37: [001-003] keeps its padding" 0 $?
+cmp_hash "B-37: padded 001.bin is byte-exact" "$B37/pad/001.bin"
+cmp_hash "B-37: padded 002.bin is byte-exact" "$B37/pad/002.bin"
+cmp_hash "B-37: padded 003.bin is byte-exact" "$B37/pad/003.bin"
+
+# Plain and parameterized URLs on one command line keep their order.
+$BIN -q -Z -d "$B37/mix" "$BASE/file.bin" "$BASE/seq/[4-5].bin"
+expect_code "B-37: plain and parameterized URLs mix" 0 $?
+cmp_hash "B-37: the plain URL still downloads" "$B37/mix/file.bin"
+cmp_hash "B-37: mixed range wrote 4.bin" "$B37/mix/4.bin"
+cmp_hash "B-37: mixed range wrote 5.bin" "$B37/mix/5.bin"
+
+# An -i line is expanded too, and keeps its indented options.
+printf '%s\n  dir=%s\n' "$BASE/seq/[7-8].bin" "$B37/input" > "$B37/list.txt"
+$BIN -q -Z -i "$B37/list.txt"
+expect_code "B-37: -i expands a pattern line" 0 $?
+cmp_hash "B-37: -i expansion wrote 7.bin" "$B37/input/7.bin"
+cmp_hash "B-37: -i expansion wrote 8.bin" "$B37/input/8.bin"
+
+# Without the flag the brackets stay part of the URI; the fixture answers 404 for /seq/
+# names that still contain a pattern delimiter, so this proves no expansion happened.
+$BIN -q -d "$B37/lit" "$BASE/seq/[1-3].bin" >/dev/null 2>&1
+expect_code "B-37: without -Z the bracketed URI is literal (404)" 3 $?
+if [ -e "$B37/lit/[1-3].bin" ]; then
+  bad "B-37: the literal URI was expanded without -Z"
+else
+  ok "B-37: no expanded files were written without -Z"
+fi
+$BIN -q --parameterized-uri=false -d "$B37/lit2" "$BASE/seq/[1-3].bin" >/dev/null 2>&1
+expect_code "B-37: --parameterized-uri=false stays literal" 3 $?
+
+# Malformed patterns are usage errors before any request.
+$BIN -q -Z "$BASE/seq/[1-3.bin" >"$B37/bad1.log" 2>&1
+expect_code "B-37: an unclosed range is a usage error" 2 $?
+if grep -q "invalid parameterized URI" "$B37/bad1.log"; then
+  ok "B-37: the unclosed range is named in the error"
+else
+  bad "B-37: the unclosed range message is unclear ($(cat "$B37/bad1.log" | tr '\n' ' '))"
+fi
+$BIN -q -Z "$BASE/seq/{a,b.bin" >"$B37/bad2.log" 2>&1
+expect_code "B-37: an unclosed set list is a usage error" 2 $?
+$BIN -q -Z "$BASE/seq/[3-1].bin" >"$B37/bad3.log" 2>&1
+expect_code "B-37: a reversed numeric range is a usage error" 2 $?
+$BIN -q -Z "$BASE/seq/[a-1].bin" >/dev/null 2>&1
+expect_code "B-37: a mixed numeric/alphabetic range is a usage error" 2 $?
+
+# The config key is the same switch as -Z.
+mkdir -p "$B37/home"
+printf 'parameterized-uri = true\n' > "$B37/home/.baria2.toml"
+HOME="$B37/home" "$BIN" -q -d "$B37/cfg" "$BASE/seq/[8-9].bin"
+expect_code "B-37: config parameterized-uri=true expands" 0 $?
+cmp_hash "B-37: config expansion wrote 8.bin" "$B37/cfg/8.bin"
+cmp_hash "B-37: config expansion wrote 9.bin" "$B37/cfg/9.bin"
+
 say ""
 say "passed: $PASS   failed: $FAIL"
 [ "$FAIL" -eq 0 ]
