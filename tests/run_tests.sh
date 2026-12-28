@@ -28,6 +28,7 @@ cleanup() {
   [ -n "$SEED_PID" ] && kill "$SEED_PID" 2>/dev/null
   [ -n "${SEEDJOB:-}" ] && kill "$SEEDJOB" 2>/dev/null
   [ -n "${CHAINJOB:-}" ] && kill "$CHAINJOB" 2>/dev/null
+  [ -n "${VF_COUNTER:-}" ] && kill "$VF_COUNTER" 2>/dev/null
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -2084,6 +2085,201 @@ if [ -x "$BLOOD_BIN" ]; then
   done
 else
   say "  skip B-25 runlog unit tests: no blood toolchain at $BLOOD_BIN"
+fi
+
+say "== verify-only mode (B-27) =="
+# `--check-integrity` / `--hash-check-only` are the whole job: hash what is already on disk,
+# report, and exit. A scheduled sweep must cost no bandwidth, so no request may be made, no
+# tracker announced, no peer dialled and no seeder started.
+VF="$WORK/b27"; mkdir -p "$VF"
+cp "$WORK/a/f.bin" "$VF/file.bin"
+req_count() { grep -c '^GET ' "$WORK/hdr.log" 2>/dev/null || true; }
+
+VF_BEFORE=$(req_count)
+$BIN --check-integrity=true --checksum=sha-256="$REF" -d "$VF" "$BASE/file.bin" >"$VF/good.log" 2>&1
+expect_code "B-27: a good file verifies against --checksum (0)" 0 $?
+if grep -q "sha-256 matches ${VF}/file.bin" "$VF/good.log"; then
+  ok "B-27: the match names the algorithm and the file"
+else
+  bad "B-27: the match was not reported ($(cat "$VF/good.log" | tr '\n' ' '))"
+fi
+if [ "$(req_count)" = "$VF_BEFORE" ]; then
+  ok "B-27: verifying a URL target made no HTTP request"
+else
+  bad "B-27: verify-only fetched the URL ($(( $(req_count) - VF_BEFORE )) request(s))"
+fi
+
+# A local path is checked where it is, and a corrupted copy is a mismatch (32), not a removal:
+# the sweep runs over the only copy of the bytes.
+cp "$WORK/a/f.bin" "$VF/local.bin"
+$BIN -q --check-integrity=true --checksum=sha-256="$REF" "$VF/local.bin" >"$VF/local.log" 2>&1
+expect_code "B-27: a local path verifies (0)" 0 $?
+cp "$WORK/a/f.bin" "$VF/bad.bin"
+python3 - "$VF/bad.bin" <<'PY'
+import sys
+p = sys.argv[1]
+d = bytearray(open(p, "rb").read())
+d[len(d) // 2] ^= 0xFF
+open(p, "wb").write(d)
+PY
+$BIN -q --check-integrity=true --checksum=sha-256="$REF" "$VF/bad.bin" >"$VF/bad.log" 2>&1
+expect_code "B-27: a corrupted file is a checksum mismatch (32)" 32 $?
+if grep -q "checksum mismatch on ${VF}/bad.bin" "$VF/bad.log" && [ -f "$VF/bad.bin" ]; then
+  ok "B-27: the mismatch names the file and leaves it in place"
+else
+  bad "B-27: the corrupted file was not reported/kept ($(cat "$VF/bad.log" | tr '\n' ' '))"
+fi
+
+# The expected size comes from the resume sidecar when one is there: a truncated file is a
+# validation failure (18) before any hashing, and a matching size alone still counts.
+cp "$WORK/a/f.bin" "$VF/sized.bin"
+printf 'baria2 1\ntotal %s\netag -\nmtime -\nsegments 0\n' "$((BODY_SIZE + 1))" > "$VF/sized.bin.baria2"
+$BIN -q --check-integrity=true --checksum=sha-256="$REF" "$VF/sized.bin" >"$VF/size.log" 2>&1
+expect_code "B-27: a size that disagrees with the sidecar is exit 18" 18 $?
+if grep -q "size mismatch on ${VF}/sized.bin" "$VF/size.log"; then
+  ok "B-27: the size mismatch names the file and both sizes"
+else
+  bad "B-27: size mismatch not reported ($(cat "$VF/size.log" | tr '\n' ' '))"
+fi
+printf 'baria2 1\ntotal %s\netag -\nmtime -\nsegments 0\n' "$BODY_SIZE" > "$VF/sized.bin.baria2"
+$BIN -q --check-integrity=true -d "$VF" "$VF/sized.bin" >"$VF/sizeok.log" 2>&1
+expect_code "B-27: a matching sidecar size with no digest verifies (0)" 0 $?
+
+# An unreadable target is the write/disk code, and a path that is not there is not a mismatch.
+$BIN -q --check-integrity=true --checksum=sha-256="$REF" "$VF/not-there.bin" >"$VF/none.log" 2>&1
+expect_code "B-27: an unreadable path exits 9" 9 $?
+if grep -q "cannot read ${VF}/not-there.bin" "$VF/none.log"; then
+  ok "B-27: the unreadable path is named"
+else
+  bad "B-27: the unreadable path was not reported"
+fi
+
+# Values that cannot mean anything are usage errors, exactly like the other switches.
+$BIN --check-integrity=maybe "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-27: --check-integrity=maybe is a usage error" 2 $?
+$BIN --hash-check-only=yes "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-27: --hash-check-only=yes is a usage error" 2 $?
+$BIN --check-integrity= "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-27: an empty --check-integrity is a usage error" 2 $?
+
+# The flags off are the old behaviour: the download still happens.
+for off_flag in --check-integrity=false --hash-check-only=false; do
+  "$BIN" -q -x 1 -s 1 -d "$VF/off" -o f.bin "$off_flag" "$BASE/file.bin"
+  expect_code "B-27: ${off_flag} still downloads (0)" 0 $?
+  cmp_hash "B-27: ${off_flag} downloaded the right bytes" "$VF/off/f.bin"
+done
+
+# A torrent: verify the piece hashes in a completed payload directory, with the tracker port
+# watched by a counter so "transfers nothing" is measured rather than assumed.
+VF_TP=$(free_port); VF_PP=$(free_port)
+start_seed "$VF/pay.bin" "$VF/pay.torrent" --size 262144 --piece 32768 --tracker-port "$VF_TP" --peer-port "$VF_PP"
+VF_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)
+stop_seed
+
+net_counter_start() { # port count-file
+  python3 - "$1" "$2" <<'PY' &
+import socket, sys
+port, path = int(sys.argv[1]), sys.argv[2]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(16)
+open(path, "w").write("0\n")
+n = 0
+while True:
+    try:
+        c, _ = s.accept()
+    except OSError:
+        break
+    n += 1
+    open(path, "w").write("%d\n" % n)
+    c.close()
+PY
+}
+net_counter_start "$VF_TP" "$VF/accepted"
+VF_COUNTER=$!
+for _ in $(seq 1 50); do [ -s "$VF/accepted" ] && break; sleep 0.1; done
+# Prove the observer sees connections before trusting a zero.
+python3 -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1).close()' "$VF_TP"
+sleep 0.3
+VF_SELF=$(tr -d '\n' < "$VF/accepted")
+
+mkdir -p "$VF/tout"
+cp "$VF/pay.bin" "$VF/tout/pay.bin"
+$BIN --check-integrity -d "$VF/tout" "$VF/pay.torrent" >"$VF/tgood.log" 2>&1
+expect_code "B-27: a good torrent verifies (0)" 0 $?
+if grep -q "all 8 pieces verified" "$VF/tgood.log"; then
+  ok "B-27: every piece is counted in the report"
+else
+  bad "B-27: the piece count is missing ($(cat "$VF/tgood.log" | tr '\n' ' '))"
+fi
+
+python3 - "$VF/tout/pay.bin" <<'PY'
+import sys
+p = sys.argv[1]
+d = bytearray(open(p, "rb").read())
+d[3 * 32768 + 5] ^= 0xFF   # inside piece 3
+open(p, "wb").write(d)
+PY
+$BIN --hash-check-only=true -d "$VF/tout" "$VF/pay.torrent" >"$VF/tbad.log" 2>&1
+expect_code "B-27: a torrent with one bad piece is incomplete (7)" 7 $?
+if grep -q "1 corrupted piece(s): 3" "$VF/tbad.log"; then
+  ok "B-27: the bad piece index is reported"
+else
+  bad "B-27: the bad piece was not named ($(cat "$VF/tbad.log" | tr '\n' ' '))"
+fi
+if grep -q "nothing downloaded" "$VF/tbad.log"; then
+  ok "B-27: the report says the verify-only run downloaded nothing"
+else
+  bad "B-27: the report does not state that nothing was downloaded"
+fi
+if [ ! -e "$VF/tout/pay.bin.part" ] && [ ! -e "$VF/tout/pay.bin.baria2" ]; then
+  ok "B-27: torrent verification created no .part or sidecar"
+else
+  bad "B-27: torrent verification started a download"
+fi
+VNOW=$(tr -d '\n' < "$VF/accepted")
+if [ "$VNOW" = "$VF_SELF" ]; then
+  ok "B-27: the tracked port saw no connection during either verify run"
+else
+  bad "B-27: verify-only contacted the tracker ($VF_SELF -> $VNOW connections)"
+fi
+
+# A payload directory that is empty is incomplete (7), not a download.
+mkdir -p "$VF/nopay"
+$BIN -q --check-integrity=true -d "$VF/nopay" "$VF/pay.torrent" >"$VF/tnone.log" 2>&1
+expect_code "B-27: a torrent with no payload on disk is incomplete (7)" 7 $?
+if grep -q "no payload for pay.bin" "$VF/tnone.log"; then
+  ok "B-27: the empty payload directory is reported"
+else
+  bad "B-27: no payload was not reported"
+fi
+
+# A magnet has no piece hashes; B-28's saved <infohash>.torrent is the offline way in, and
+# without it the run refuses instead of fetching metadata.
+mkdir -p "$VF/mag"
+cp "$VF/pay.bin" "$VF/mag/pay.bin"
+cp "$VF/pay.torrent" "$VF/mag/${VF_HASH}.torrent"
+$BIN -q --check-integrity=true -d "$VF/mag" "magnet:?xt=urn:btih:${VF_HASH}&dn=pay.bin" >"$VF/tmag.log" 2>&1
+expect_code "B-27: a magnet verifies from saved metainfo (0)" 0 $?
+mkdir -p "$VF/mag2"
+cp "$VF/pay.bin" "$VF/mag2/pay.bin"
+$BIN -q --check-integrity=true -d "$VF/mag2" "magnet:?xt=urn:btih:${VF_HASH}&dn=pay.bin" >"$VF/tmag2.log" 2>&1
+expect_code "B-27: a magnet with no saved metainfo is refused (3)" 3 $?
+if grep -q "verify-only does not use the network" "$VF/tmag2.log"; then
+  ok "B-27: the refused magnet says why"
+else
+  bad "B-27: the refused magnet gave no reason"
+fi
+
+# The piece index list is a pure function: bounded, so a wrecked torrent cannot flood a log.
+if [ -x "$BLOOD_BIN" ]; then
+  if "$BLOOD_BIN" test "baria2.torrent_engine.the bad piece list is comma separated and bounded" --engine native > "$VF/unit.log" 2>&1; then
+    ok "B-27: the bad piece list is comma separated and bounded"
+  else
+    bad "B-27: the bad piece list formats wrongly"
+    tail -n 4 "$VF/unit.log" | sed 's/^/       /'
+  fi
 fi
 
 say ""

@@ -1,0 +1,197 @@
+namespace baria2.verify
+
+/// B-27: `--check-integrity` / `--hash-check-only` — hash what is already on disk, report, and
+/// exit. The download paths are the only ones that open a socket, and this module has no
+/// network capability at all, so "verify-only" cannot accidentally announce or dial a peer.
+///
+/// Exit codes follow the rest of the CLI: 0 match, 2 bad usage, 3 no usable metainfo, 7 pieces
+/// incomplete (a torrent with bad or missing pieces), 9 the bytes cannot be read, 18 the file
+/// does not have the expected size or there is nothing to validate against, 32 digest mismatch.
+pub fn run(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Stdio } {
+    if cfg.input_file.is_some() {
+        std.sys.Stdio.eprintln("baria2: --check-integrity takes a target, not -i")
+        return 2u16
+    }
+    if cfg.upload_url.is_some() {
+        std.sys.Stdio.eprintln("baria2: --check-integrity cannot be combined with --upload")
+        return 2u16
+    }
+    if cfg.urls.len() == 0 {
+        std.sys.Stdio.eprintln("baria2: no target given (try --help)")
+        return 2u16
+    }
+    let source = cfg.urls[0].clone()
+    if source.ends_with(".torrent") { return torrent(source, cfg) }
+    if source.starts_with("magnet:") { return magnet(source, cfg) }
+    file(source, cfg)
+}
+
+/// A magnet carries no piece hashes, so it can only be checked offline when B-28 already saved
+/// its metainfo as `<infohash>.torrent`: fetching it is exactly the transfer this mode forbids.
+fn magnet(text: str, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Stdio } {
+    let link = match baria2.magnet.parse(text) {
+        .Ok(l) => l,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("baria2: ${e.why}")
+            return 3u16
+        }
+    }
+    let name = "${baria2.torrent.hex_hash(link.info_hash)}.torrent"
+    let saved = std.path.join(cfg.dir.clone(), name)
+    if !exists(saved.clone()) {
+        std.sys.Stdio.eprintln("baria2: no ${saved}: a magnet has no piece hashes until its metainfo is fetched, and verify-only does not use the network")
+        return 3u16
+    }
+    torrent(saved, cfg)
+}
+
+/// The metainfo has to be local: a remote `.torrent` is a transfer too.
+fn torrent(path: str, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = match read_bytes(path.clone()) {
+        .Some(b) => b,
+        .None => {
+            std.sys.Stdio.eprintln("baria2: cannot read ${path} (verify-only does not fetch a remote torrent)")
+            return 9u16
+        }
+    }
+    let meta = match baria2.torrent.parse(bytes) {
+        .Ok(m) => m,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("baria2: ${e.why}")
+            return 3u16
+        }
+    }
+    baria2.torrent_engine.verify_only(meta, cfg)
+}
+
+/// A finished (or partly written) plain file: check its size when the resume sidecar knows it,
+/// then the digest from `--checksum`. A mismatch is reported, never repaired or removed — this
+/// is a sweep over the only copy of the bytes, not the end of a download.
+fn file(source: str, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Stdio } {
+    let target = target_path(source.clone(), cfg.clone())
+    let path = if exists(target.clone()) {
+        target.clone()
+    } else if exists("${target}.part") {
+        "${target}.part".clone()
+    } else {
+        "".clone()
+    }
+    if path.len() == 0 {
+        std.sys.Stdio.eprintln("baria2: cannot read ${target}")
+        return 9u16
+    }
+
+    let expected = expected_size(target.clone())
+    match expected {
+        .Some(want) => {
+            match size_of(path.clone()) {
+                .Some(have) => {
+                    if have != want {
+                        std.sys.Stdio.eprintln("baria2: size mismatch on ${path}: ${have} bytes on disk, ${want} expected")
+                        return 18u16
+                    }
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("baria2: cannot read ${path}")
+                    return 9u16
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let spec = match cfg.checksum.clone() {
+        .Some(s) => s,
+        // Size alone is a weak check but it is the only one the sidecar can offer; without a
+        // sidecar there is nothing to validate at all.
+        .None => match expected {
+            .Some(want) => {
+                if !cfg.quiet {
+                    std.sys.Stdio.eprintln("baria2: ${path}: ${want} bytes match; no --checksum given, digest not checked")
+                }
+                return 0u16
+            }
+            .None => {
+                std.sys.Stdio.eprintln("baria2: --check-integrity needs --checksum=<TYPE=HEX> for a plain file")
+                return 18u16
+            }
+        },
+    }
+
+    match baria2.checksum.verify(path.clone(), spec.clone()) {
+        .Ok(true) => {
+            if !cfg.quiet {
+                std.sys.Stdio.eprintln("baria2: ${baria2.checksum.label(spec)} matches ${path}")
+            }
+            0u16
+        }
+        .Ok(false) => {
+            std.sys.Stdio.eprintln("baria2: checksum mismatch on ${path}: ${baria2.checksum.label(spec)} does not match (file left in place)")
+            32u16
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("baria2: cannot verify ${path}: ${e.why}")
+            9u16
+        }
+    }
+}
+
+/// Where the finished bytes live: a URL lands in `--dir` under its output name, a local path is
+/// used exactly as given (that is where the user pointed the check).
+fn target_path(source: str, cfg: baria2.cli.Config) -> str {
+    let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(source.clone())?) } catch { _ => .Err(()) }
+    match parsed {
+        .Ok(u) => {
+            let name = baria2.worker.output_name(u, cfg.out.clone(), Option.None, cfg.content_disposition_utf8)
+            std.path.join(cfg.dir, name)
+        }
+        .Err(_) => source,
+    }
+}
+
+/// The size a previous run recorded in `<target>.baria2`. Nothing else knows the expected size
+/// offline: `Content-Length` would cost a request, which this mode does not make.
+fn expected_size(target: str) -> Option<u64> needs { std.sys.Fs } {
+    let state = "${target}.baria2".clone()
+    let bytes = read_bytes(state) ?? { return Option.None }
+    let text: Result<str, ()> = try { .Ok(std.text.from_utf8_slice(bytes.view_of())?) } catch { _ => .Err(()) }
+    let body = match text {
+        .Ok(t) => t,
+        .Err(_) => return Option.None,
+    }
+    match baria2.segment.decode(body) {
+        .Some(st) => Option.Some(st.total),
+        .None => Option.None,
+    }
+}
+
+fn read_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(path)?) } catch { _ => .Err(()) }
+    match read {
+        .Ok(b) => Option.Some(b),
+        .Err(_) => Option.None,
+    }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, ()> = try { .Ok(std.sys.Fs.exists(path)?) } catch { _ => .Err(()) }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+fn size_of(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { _ => .Err(()) }
+    match opened {
+        .Ok(fd) => {
+            let sized: Result<u64, ()> = try { .Ok(std.sys.Fs.size(fd)?) } catch { _ => .Err(()) }
+            std.sys.Fs.close_quiet(move fd)
+            match sized {
+                .Ok(v) => Option.Some(v),
+                .Err(_) => Option.None,
+            }
+        }
+        .Err(_) => Option.None,
+    }
+}
