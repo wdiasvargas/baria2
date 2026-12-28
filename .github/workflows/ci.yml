@@ -94,6 +94,9 @@ jobs:
 
       - name: Run the installer as a user would
         shell: bash
+        env:
+          # the bootstrap fetches the source from GitHub; pin it to the commit under test
+          BARIA2_REF: ${{ github.sha }}
         run: |
           set -euo pipefail
           curl -fsSLo /tmp/baria2-install.sh \

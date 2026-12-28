@@ -81,23 +81,25 @@ PY
 # ------------------------------------------------------- 0. bootstrap the source
 # The script can be run from anywhere: from a checkout it uses that tree, from a
 # downloaded copy (curl | sh) it fetches the source first and re-executes itself there.
+# BARIA2_SRC / BARIA2_REF override the cache directory / the ref fetched (tests only).
 if [ ! -f package.blood ]; then
   src_dir=${BARIA2_SRC:-${XDG_CACHE_HOME:-$HOME/.cache}/baria2/src}
-  say "source: fetching $REPO_SLUG into $src_dir"
+  ref=${BARIA2_REF:-main}
+  say "source: fetching $REPO_SLUG ($ref) into $src_dir"
   fetched=0
   if command -v git >/dev/null 2>&1; then
     if [ -d "$src_dir/.git" ]; then
-      if git -C "$src_dir" fetch -q --depth 1 "$REPO_URL" main 2>/dev/null; then
+      if git -C "$src_dir" fetch -q --depth 1 "$REPO_URL" "$ref" 2>/dev/null; then
         git -C "$src_dir" reset -q --hard FETCH_HEAD; fetched=1
       fi
-    elif git clone -q --depth 1 "$REPO_URL" "$src_dir" 2>/dev/null; then
+    elif git clone -q --depth 1 --branch "$ref" "$REPO_URL" "$src_dir" 2>/dev/null; then
       fetched=1
     fi
   fi
   if [ "$fetched" -eq 0 ]; then
     tmp=$(mktemp "${TMPDIR:-/tmp}/baria2-src.XXXXXX") || die "cannot create a temporary file"
     trap 'rm -f "$tmp"' EXIT INT TERM
-    download "$REPO_URL/archive/refs/heads/main.tar.gz" "$tmp" || die "could not download the $PROG source from $REPO_URL"
+    download "$REPO_URL/archive/${ref}.tar.gz" "$tmp" || die "could not download the $PROG source from $REPO_URL"
     [ -s "$tmp" ] || die "the source download is empty"
     rm -rf "$src_dir.new"
     mkdir -p "$src_dir.new"
@@ -113,6 +115,7 @@ if [ ! -f package.blood ]; then
   fi
   [ -f "$src_dir/install.sh" ] || die "the source tree at $src_dir has no install.sh"
   say "source: continuing with $src_dir"
+  cd "$src_dir"
   exec sh "$src_dir/install.sh" "$@"
 fi
 
