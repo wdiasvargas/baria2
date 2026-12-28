@@ -456,6 +456,8 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     }
     let stop = std.sync.Shared.new_mutex<bool>(false)
     let slots = std.sync.Shared.new_mutex<u64>(0)
+    // B-30: the seeding policies read these counters (payload bytes given back, last life sign).
+    let activity = std.sync.Shared.new_mutex(baria2.seeder.Activity { uploaded: 0, last_ns: 0 })
     let share = baria2.seeder.Share { meta: meta.clone(), dir: cfg.dir.clone() }
     let warm_path = baria2.dht.nodes_path()
     let uplink = listen_port > 0
@@ -484,10 +486,12 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
             tasks.push_linear(fork {
                 let sh = shared.share()
                 let sl = slots.share()
+                let ac = activity.share()
                 let sp = stop.share()
-                baria2.seeder.serve_fanout(listen_port, share.clone(), sh, sl, cfg.max_uploads, peer_id, sp, cfg.quiet, 8, limits)
+                baria2.seeder.serve_fanout(listen_port, share.clone(), sh, sl, ac, cfg.max_uploads, peer_id, sp, cfg.quiet, 8, limits)
                 std.sync.Shared.release_mutex(move sh)
                 std.sync.Shared.release_mutex(move sl)
+                std.sync.Shared.release_mutex(move ac)
                 std.sync.Shared.release_mutex(move sp)
             })
         }
@@ -550,18 +554,49 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
             let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(200))?) } catch { _ => .Ok(()) }
         }
 
-        // Seeding window: keep the uplink alive for `--seed-time` minutes.
+        // Seeding window: `--seed-time`, `--seed-ratio` and `--bt-stop-timeout` each keep the
+        // uplink alive. A zero policy is off; with all three off, seeding ends at once.
         let done_now = all_done(shared)
-        if done_now && uplink && cfg.seed_time > 0 {
+        let seeding = done_now && uplink && (cfg.seed_time > 0 || cfg.seed_ratio > 0 || cfg.bt_stop_timeout > 0)
+        if seeding {
             if !cfg.quiet {
                 out("\n")
-                std.sys.Stdio.eprintln("baria2: seeding for ${cfg.seed_time} min (port ${listen_port})")
+                if cfg.seed_time > 0 {
+                    std.sys.Stdio.eprintln("baria2: seeding for ${cfg.seed_time} min (port ${listen_port})")
+                }
+                if cfg.seed_ratio > 0 {
+                    std.sys.Stdio.eprintln("baria2: seeding until uploaded/payload reaches ${baria2.cli.ratio_text(cfg.seed_ratio)} (payload ${baria2.progress.scale(total)})")
+                }
+                if cfg.bt_stop_timeout > 0 {
+                    std.sys.Stdio.eprintln("baria2: seeding until ${cfg.bt_stop_timeout} s pass without upload activity")
+                }
             }
-            let until = std.sys.Clock.now() / 1000000000 + cfg.seed_time * 60
+            let start_s = std.sys.Clock.now() / 1000000000
+            // The stall clock starts now: the download just finished, so what came before is
+            // not "idle seeding".
+            baria2.seeder.mark_active(activity)
             let ticking = true
             while ticking {
-                let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(1000))?) } catch { _ => .Err(()) }
-                if std.sys.Clock.now() / 1000000000 >= until { break }
+                // 100 ms keeps the ratio honest (a block is 16 KiB) and the stall timeout
+                // within a second; the loop is idle waiting otherwise.
+                let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(100))?) } catch { _ => .Err(()) }
+                let now_ns = std.sys.Clock.now()
+                if cfg.seed_time > 0 && now_ns / 1000000000 >= start_s + cfg.seed_time * 60 {
+                    if !cfg.quiet { std.sys.Stdio.eprintln("baria2: seed time reached (${cfg.seed_time} min)") }
+                    break
+                }
+                // Share ratio = payload bytes served / payload bytes; both sides are in
+                // thousandths so the comparison stays integer.
+                if cfg.seed_ratio > 0 && baria2.seeder.uploaded_bytes(activity) * 1000 >= total * cfg.seed_ratio {
+                    if !cfg.quiet {
+                        std.sys.Stdio.eprintln("baria2: share ratio reached (uploaded ${baria2.progress.scale(baria2.seeder.uploaded_bytes(activity))} of ${baria2.progress.scale(total)}, ratio ${baria2.cli.ratio_text(cfg.seed_ratio)})")
+                    }
+                    break
+                }
+                if cfg.bt_stop_timeout > 0 && now_ns >= baria2.seeder.last_activity_ns(activity) + cfg.bt_stop_timeout * 1000000000 {
+                    if !cfg.quiet { std.sys.Stdio.eprintln("baria2: stopping: no upload activity for ${cfg.bt_stop_timeout} s") }
+                    break
+                }
             }
         }
         std.sync.Shared.with_mutex(stop, { mut s => { s = true } })
@@ -575,6 +610,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     std.sync.Shared.release_mutex(move finish)
     std.sync.Shared.release_mutex(move stop)
     std.sync.Shared.release_mutex(move slots)
+    std.sync.Shared.release_mutex(move activity)
     std.sync.Shared.release_mutex(move dht_state)
     baria2.limit.close(move limits)
 

@@ -58,6 +58,13 @@ pub struct Config {
     pub listen_port: u16,
     /// Minutes to keep seeding after the download completes (0 = stop at once).
     pub seed_time: u64,
+    /// `--seed-ratio`: stop seeding once uploaded/payload reaches this share ratio, in
+    /// thousandths (`1.5` = 1500). The payload is the bytes the torrent holds locally — the
+    /// whole torrent, or the `--select-file` selection. 0 = no limit.
+    pub seed_ratio: u64,
+    /// `--bt-stop-timeout`: stop seeding after this many seconds with no upload progress or
+    /// peer activity, once the download is complete (0 = off).
+    pub bt_stop_timeout: u64,
     /// How many peers may be unchoked at the same time.
     pub max_uploads: u64,
     /// `--select-file`: which files of a multi-file torrent to fetch (`1,3-5`, `all`).
@@ -178,6 +185,13 @@ usage: baria2 [options] <url...>
       --dht-bootstrap=<host:port,...>  DHT entry points (default: public routers)
       --listen-port=<N>                inbound port for seeding (default 6881, 0 = any)
       --seed-time=<MIN>                keep seeding this long after completion (default 0)
+      --seed-ratio=<RATIO>             stop seeding once uploaded/payload reaches RATIO
+                                       (decimal; default 0 = no limit. The payload is the
+                                       selected bytes, i.e. the whole torrent unless
+                                       --select-file narrows it)
+      --bt-stop-timeout=<SEC>          once the download is complete, stop seeding after SEC
+                                       seconds with no upload progress or peer activity
+                                       (default 0 = off)
       --max-uploads=<N>                peers unchoked at once (default 4)
       --select-file=<INDEX,...>        fetch only these files of a multi-file torrent
                                        (1-based; commas and ranges: 1,3-5; all = default)
@@ -307,6 +321,10 @@ pub fn default_config() -> Config {
         dht_bootstrap: Option<str>.None,
         listen_port: 6881,
         seed_time: 0,
+        // B-30: seeding stops at once unless a policy asks otherwise; the ratio is against
+        // the payload and the stall timeout only starts once the download is complete.
+        seed_ratio: 0,
+        bt_stop_timeout: 0,
         max_uploads: 4,
         select_file: Option<str>.None,
         bt_metadata_only: false,
@@ -555,6 +573,18 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                         .None => { return .Err(bad_value("--seed-time", value)) }
                     }
                 }
+                .Some(.SeedRatio) => {
+                    match parse_ratio(value.clone()) {
+                        .Some(n) => cfg.seed_ratio = n,
+                        .None => { return .Err(bad_ratio(value)) }
+                    }
+                }
+                .Some(.BtStopTimeout) => {
+                    match parse_non_negative(value) {
+                        .Some(n) => cfg.bt_stop_timeout = std.num.min(86400, n),
+                        .None => { return .Err("baria2: invalid value for --bt-stop-timeout: '${value}' (expected a number of seconds, 0 = off)") }
+                    }
+                }
                 .Some(.MaxUploads) => {
                     match parse_positive(value) {
                         .Some(n) => cfg.max_uploads = std.num.min(64, n),
@@ -786,6 +816,13 @@ fn config_bool(raw: str, key: str, line_no: u64, source: str) -> Result<bool, st
     }
 }
 
+fn config_ratio(raw: str, key: str, line_no: u64, source: str) -> Result<u64, str> {
+    match parse_ratio(raw.clone()) {
+        .Some(n) => .Ok(n),
+        .None => .Err("baria2: ${source}: line ${line_no}: '${key}' expects a decimal share ratio such as 1.5"),
+    }
+}
+
 fn config_string(raw: str, key: str, line_no: u64, source: str) -> Result<str, str> {
     if raw.len() == 0 {
         return .Err("baria2: ${source}: line ${line_no}: '${key}' needs a value")
@@ -855,6 +892,11 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
             cfg.summary_interval = std.num.min(86400, config_int(raw_value, key, line_no, source)?)
         } else if key == "bt-load-saved-metadata" {
             cfg.bt_load_saved_metadata = config_bool(raw_value, key, line_no, source)?
+        } else if key == "seed-ratio" {
+            // B-30: the ratio is decimal (aria2's own unit), the stall timeout whole seconds.
+            cfg.seed_ratio = config_ratio(raw_value, key, line_no, source)?
+        } else if key == "bt-stop-timeout" {
+            cfg.bt_stop_timeout = std.num.min(86400, config_int(raw_value, key, line_no, source)?)
         } else if key == "lowest-speed-limit" {
             cfg.lowest_speed_limit = config_rate(raw_value, key, line_no, source)?
         } else if key == "max-overall-download-limit" {
@@ -959,6 +1001,8 @@ pub enum Target {
     HttpUser,
     HttpPasswd,
     SeedTime,
+    SeedRatio,
+    BtStopTimeout,
     MaxUploads,
     SelectFile,
     BtMetadataOnly,
@@ -1024,6 +1068,8 @@ fn flag_target(name: str) -> Option<Target> {
         "--http-user" => .Some(.HttpUser),
         "--http-passwd" => .Some(.HttpPasswd),
         "--seed-time" => .Some(.SeedTime),
+        "--seed-ratio" => .Some(.SeedRatio),
+        "--bt-stop-timeout" => .Some(.BtStopTimeout),
         "--max-uploads" => .Some(.MaxUploads),
         "--select-file" => .Some(.SelectFile),
         "--bt-metadata-only" => .Some(.BtMetadataOnly),
@@ -1070,6 +1116,48 @@ fn parse_non_negative(text: str) -> Option<u64> {
     }
 }
 
+/// `--seed-ratio` / `seed-ratio`: a non-negative decimal kept in thousandths so the seeding
+/// loop compares integers (`1.5` -> 1500, `0.05` -> 50). Digits past the third decimal are
+/// ignored, and a positive value too small for that grid becomes 1 so it still stops.
+fn parse_ratio(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.len() == 0 { return .None }
+    let dot = t.find(".") ?? NOFIND
+    let whole_text = if dot == NOFIND { t.clone() } else { t[0..dot].clone() }
+    let frac_text = if dot == NOFIND { "".clone() } else { t[dot + 1..].clone() }
+    if (frac_text.find(".") ?? NOFIND) != NOFIND { return .None }
+    if whole_text.len() == 0 && frac_text.len() == 0 { return .None }
+    let whole: u64 = 0
+    if whole_text.len() > 0 {
+        let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(whole_text.clone())?) } catch { _ => .Err(()) }
+        whole = match parsed {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+    }
+    let frac: u64 = 0
+    let seen: u64 = 0
+    let nonzero = false
+    let i: u64 = 0
+    while i < frac_text.len() {
+        let c = frac_text.byte(i)
+        if c < 48 || c > 57 { return .None }
+        if c != 48 { nonzero = true }
+        if seen < 3 {
+            frac = frac * 10 + (c - 48).to_u64()
+            seen += 1
+        }
+        i += 1
+    }
+    while seen < 3 {
+        frac = frac * 10
+        seen += 1
+    }
+    // `0.0004` is not zero to the user even though it rounds to nothing at this precision.
+    if whole == 0 && frac == 0 && nonzero { return .Some(1) }
+    .Some(whole * 1000 + frac)
+}
+
 /// `8388608`, `8M`, `512K` — same suffixes the rate flags use.
 fn parse_size(text: str) -> Option<u64> {
     let t = text.trim()
@@ -1114,6 +1202,30 @@ fn bad_bool(flag: str, value: str) -> str {
 
 fn bad_value(flag: str, value: str) -> str {
     "baria2: invalid value for ${flag}: '${value}' (expected a positive integer)"
+}
+
+fn bad_ratio(value: str) -> str {
+    "baria2: invalid value for --seed-ratio: '${value}' (expected a non-negative decimal such as 1.5, 0 = no limit)"
+}
+
+/// A thousandths ratio as the decimal the user typed: `1500` -> `1.5`, `50` -> `0.05`.
+pub fn ratio_text(milli: u64) -> str {
+    let whole = milli / 1000
+    let frac = milli % 1000
+    if frac == 0 { return "${whole}" }
+    let text = if frac % 100 == 0 {
+        "${frac / 100}"
+    } else if frac % 10 == 0 {
+        let tens = frac / 10
+        if tens < 10 { "0${tens}" } else { "${tens}" }
+    } else if frac < 10 {
+        "00${frac}"
+    } else if frac < 100 {
+        "0${frac}"
+    } else {
+        "${frac}"
+    }
+    "${whole}.${text}"
 }
 
 /// B-34: a proxy spec that cannot be dialled is a usage error, not a transport surprise later.

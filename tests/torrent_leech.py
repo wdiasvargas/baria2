@@ -71,6 +71,9 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--out", required=True)
     ap.add_argument("--timeout", type=float, default=30.0)
+    ap.add_argument("--limit-bytes", type=int, default=0,
+                    help="stop once this many payload bytes arrived (0 = the whole torrent); "
+                         "prints 'received=N' and exits 0, also when the peer closes first")
     a = ap.parse_args()
 
     raw = open(a.torrent, "rb").read()
@@ -118,6 +121,46 @@ def main():
     if not unchoked:
         print("never unchoked (bitfield=%s)" % heard_bitfield, file=sys.stderr)
         return 5
+
+    # Partial mode: pull until --limit-bytes arrived, or the seeder hangs up (a seeding policy
+    # such as --seed-ratio may stop it mid-transfer). Reports what actually came through.
+    if a.limit_bytes > 0:
+        got = 0
+        try:
+            for index in range(npieces):
+                plen = min(piece_len, length - index * piece_len)
+                begin = 0
+                while begin < plen:
+                    want = min(BLOCK, plen - begin)
+                    sock.sendall(struct.pack(">I", 13) + b"\x06" +
+                                 struct.pack(">III", index, begin, want))
+                    while True:
+                        head = recv_exact(sock, 4)
+                        ln = struct.unpack(">I", head)[0]
+                        if ln == 0:
+                            continue
+                        body = recv_exact(sock, ln)
+                        if body[0] != 7:
+                            continue
+                        idx, off = struct.unpack(">II", body[1:9])
+                        block = body[9:]
+                        if idx != index or off != begin:
+                            continue
+                        got += len(block)
+                        break
+                    begin += want
+                    if got >= a.limit_bytes:
+                        break
+                if got >= a.limit_bytes:
+                    break
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+        print("received=%d" % got)
+        return 0
 
     for index in range(npieces):
         plen = min(piece_len, length - index * piece_len)
