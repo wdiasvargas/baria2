@@ -145,6 +145,7 @@ baria2 --ca-certificate ./ca.pem https://internal/file.bin
 | `--listen-port=<N>` | 6881 | inbound port for seeding (`0` = any) |
 | `--seed-time=<MIN>` | 0 | keep seeding this long after completion |
 | `--max-uploads=<N>` | 4 | peers unchoked at once |
+| `--select-file=<INDEX,...>` | all | fetch only these files of a multi-file torrent (1-based; `1,3-5` or `all`) |
 | `--dht-bootstrap=<host:port,...>` | public routers | DHT entry points |
 | `--tracker-list=<URL\|FILE>` | `cf.trackerslist.com` | extra trackers merged into every torrent |
 | `--no-default-trackers` | off | keep only the torrent's own trackers |

@@ -1,0 +1,165 @@
+namespace baria2.selection
+
+/// Which files of a torrent the user asked for (`--select-file`), plus the byte total and
+/// file count they add up to. `files[i]` is true when file `i` (0-based) was selected.
+pub struct Pick {
+    pub files: Vec<bool>,
+    pub count: u64,
+    pub bytes: u64,
+}
+
+@derive(std.Show)
+pub struct SelectError {
+    pub why: str,
+}
+
+fn bad(why: str) -> SelectError {
+    SelectError { why: why.clone() }
+}
+
+const NOFIND: u64 = 18446744073709551615
+
+/// aria2c's `--select-file` grammar: 1-based indexes, comma-separated, with `-` ranges
+/// (`1,3-5`), or the word `all` for the default (every file).
+pub fn syntax(text: str) -> Option<str> {
+    let t = text.trim()
+    if t.len() == 0 { return .Some("--select-file needs at least one file index") }
+    if std.text.lower(t.clone()) == "all" { return .None }
+    let parts = t.split(",")
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i].clone().trim()
+        if part.len() == 0 { return .Some("--select-file has an empty item") }
+        let dash = part.find("-") ?? NOFIND
+        if dash == NOFIND {
+            match index_of(part.clone()) {
+                .Some(_) => {}
+                .None => return .Some("--select-file expects indexes like 1,3-5"),
+            }
+        } else {
+            let lo = match index_of(part[0..dash].clone().trim()) {
+                .Some(v) => v,
+                .None => return .Some("--select-file range '${part}' has no start index"),
+            }
+            let hi = match index_of(part[dash + 1..].clone().trim()) {
+                .Some(v) => v,
+                .None => return .Some("--select-file range '${part}' has no end index"),
+            }
+            if hi < lo {
+                return .Some("--select-file range '${part}' runs backwards")
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn index_of(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.len() == 0 { return .None }
+    let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(t)?) } catch { _ => .Err(()) }
+    match parsed {
+        .Ok(v) if v > 0 => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Expands `text` against the torrent's `files`. Out-of-range indexes are an error, not a
+/// silent clamp: aria2c refuses a selection it cannot honour.
+pub fn parse(text: str, files: Vec<baria2.torrent.TFile>) -> Result<Pick, SelectError> {
+    match syntax(text.clone()) {
+        .Some(why) => return .Err(bad(why)),
+        .None => {}
+    }
+    let t = text.trim()
+    let n = files.len()
+    let picked: Vec<bool> = Vec.filled(n, false)
+    let count: u64 = 0
+    let bytes: u64 = 0
+    let wants: Vec<u64> = Vec.new()
+    if std.text.lower(t.clone()) == "all" {
+        let all: u64 = 1
+        while all <= n {
+            wants.push(all)
+            all += 1
+        }
+    } else {
+        let parts = t.split(",")
+        let i: u64 = 0
+        while i < parts.len() {
+            let part = parts[i].clone().trim()
+            let dash = part.find("-") ?? NOFIND
+            if dash == NOFIND {
+                wants.push(index_of(part.clone()).unwrap_or(0))
+            } else {
+                let lo = index_of(part[0..dash].clone().trim()).unwrap_or(0)
+                let hi = index_of(part[dash + 1..].clone().trim()).unwrap_or(0)
+                let idx = lo
+                while idx <= hi {
+                    wants.push(idx)
+                    idx += 1
+                }
+            }
+            i += 1
+        }
+    }
+    let k: u64 = 0
+    while k < wants.len() {
+        let idx = wants[k]
+        if idx < 1 || idx > n {
+            return .Err(bad("--select-file index ${idx} is out of range (${n} file(s))"))
+        }
+        let at = idx - 1
+        if !picked[at] {
+            picked[at] = true
+            count += 1
+            bytes += files[at].length
+        }
+        k += 1
+    }
+    if count == 0 { return .Err(bad("--select-file selected no file")) }
+    .Ok(Pick { files: picked, count, bytes })
+}
+
+/// Every file when no `--select-file` was given (aria2's default).
+pub fn from_config(meta: baria2.torrent.Meta, spec: Option<str>) -> Result<Pick, SelectError> {
+    match spec {
+        .Some(text) => parse(text, meta.info.files.clone()),
+        .None => {
+            let picked: Vec<bool> = Vec.filled(meta.info.files.len(), true)
+            .Ok(Pick { files: picked, count: meta.info.files.len(), bytes: meta.info.total_length })
+        }
+    }
+}
+
+/// Selected bytes inside each piece. Zero marks a piece that no selected file touches, so
+/// it is neither requested nor verified; the sum is the byte total progress reports.
+pub fn piece_bytes(meta: baria2.torrent.Meta, pick: Pick) -> Vec<u64> {
+    let count = meta.info.pieces.len()
+    let counts: Vec<u64> = Vec.filled(count, 0u64)
+    let piece_length = meta.info.piece_length
+    let total = meta.info.total_length
+    let i: u64 = 0
+    while i < meta.info.files.len() {
+        if i < pick.files.len() && pick.files[i] {
+            let f = meta.info.files[i].clone()
+            if f.length > 0 {
+                let file_end = f.offset + f.length
+                let first = f.offset / piece_length
+                let last = (file_end - 1) / piece_length
+                let p = first
+                while p <= last && p < count {
+                    let start = p * piece_length
+                    let len = std.num.min(piece_length, total - start)
+                    let end = start + len
+                    let lo = if start > f.offset { start } else { f.offset }
+                    let hi = if end < file_end { end } else { file_end }
+                    if hi > lo { counts[p] += hi - lo }
+                    p += 1
+                }
+            }
+        }
+        i += 1
+    }
+    counts
+}
