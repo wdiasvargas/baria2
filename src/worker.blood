@@ -322,6 +322,7 @@ pub fn download_segment(
     part: str,
     u: baria2.url.Url,
     s: baria2.segment.Segment,
+    id: u64,
     counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>,
     segments: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>,
     policy: baria2.net.TlsPolicy,
@@ -371,6 +372,12 @@ pub fn download_segment(
     // B-23: `--max-tries` is the attempt budget of this segment, exactly like a whole download.
     let max_tries = if retry.max_tries == 0 { 1 } else { retry.max_tries }
     while left > 0 {
+        // B-20: a Ctrl-C stops this worker at the next unit it would fetch; the bytes already
+        // written are on disk and the caller checkpoints the sidecar on its way out.
+        if baria2.progress.stop_requested(counters) {
+            baria2.net.close_optional(move conn)
+            return SegOut { outcome: .Err(failure(7, "interrupted")), reuse: Option.None }
+        }
         if attempt >= max_tries {
             baria2.net.close_optional(move conn)
             return SegOut { outcome: .Err(failure(7, "segment ${s.index} gave up after ${max_tries} attempts (${left} bytes missing)")), reuse: Option.None }
@@ -382,7 +389,7 @@ pub fn download_segment(
             baria2.backoff.sleep_with(retry.retry_wait_ms, attempt)
         }
         attempt += 1
-        let step = transfer_range(fd, u, pos, s.end, s.index, base_done + transferred, counters, segments, policy.clone(), dl1, dl2, headers.clone(), ua.clone(), creds.clone(), retry, move conn)
+        let step = transfer_range(fd, u, pos, s.end, s.index, base_done + transferred, id, counters, segments, policy.clone(), dl1, dl2, headers.clone(), ua.clone(), creds.clone(), retry, move conn)
         conn = step.reuse
         match step.outcome {
             .Ok(n) => {
@@ -414,6 +421,7 @@ fn transfer_range(
     end: u64,
     index: u64,
     done_before: u64,
+    id: u64,
     counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>,
     segments: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>,
     policy: baria2.net.TlsPolicy,
@@ -482,8 +490,13 @@ fn transfer_range(
         pos += got
         left -= got
         moved += got
-        baria2.progress.add_bytes(counters, got)
+        baria2.progress.add_worker_bytes(counters, id, got)
         set_segment_done(segments, index, done_before + moved)
+        // B-20: the first Ctrl-C ends this read at the next chunk, not at the end of the range.
+        if baria2.progress.stop_requested(counters) {
+            baria2.net.close_reader(move reader)
+            return SegOut { outcome: .Err(failure(7, "interrupted")), reuse: Option.None }
+        }
         let now = std.sys.Clock.now()
         window_bytes += got
         if below_lowest_speed(retry.lowest_speed, window_bytes, now - window_at) {
@@ -510,9 +523,13 @@ fn transfer_range(
 }
 
 /// Single-connection streaming path: used when ranges or the length are unavailable.
-pub fn download_stream(part: str, u: baria2.url.Url, start_at: u64, total: Option<u64>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, policy: baria2.net.TlsPolicy, move dl1: Option<baria2.limit.Gate>, move dl2: Option<baria2.limit.Gate>, headers: Vec<(str, str)>, ua: str, creds: Option<baria2.auth.Credentials>, retry: Retry) -> Result<u64, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn download_stream(part: str, u: baria2.url.Url, start_at: u64, total: Option<u64>, id: u64, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, policy: baria2.net.TlsPolicy, move dl1: Option<baria2.limit.Gate>, move dl2: Option<baria2.limit.Gate>, headers: Vec<(str, str)>, ua: str, creds: Option<baria2.auth.Credentials>, retry: Retry) -> Result<u64, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     defer baria2.limit.drop_opt(move dl1)
     defer baria2.limit.drop_opt(move dl2)
+    // B-20: the single-connection path still reports its own row, so a `--log` reader sees the
+    // same shape whatever path the server's range support chose.
+    baria2.progress.conn_begin(counters, id)
+    defer baria2.progress.conn_end(counters, id)
     let fd_open: Result<std.os.Fd, Failure> = try { .Ok(std.sys.Fs.open(part, std.sys.OpenHow.ReadWriteCreate)?) } catch {
         std.sys.IoError { .. } => .Err(failure(9, "cannot open ${part} for writing")),
     }
@@ -577,7 +594,11 @@ pub fn download_stream(part: str, u: baria2.url.Url, start_at: u64, total: Optio
         write_all_at(fd, offset, buf.view_of())?
         offset += got
         transferred += got
-        baria2.progress.add_bytes(counters, got)
+        baria2.progress.add_worker_bytes(counters, id, got)
+        // B-20: a Ctrl-C ends the stream at the next chunk; the caller persists what is on disk.
+        if baria2.progress.stop_requested(counters) {
+            return .Err(failure(7, "interrupted"))
+        }
         let now = std.sys.Clock.now()
         window_bytes += got
         if below_lowest_speed(retry.lowest_speed, window_bytes, now - window_at) {

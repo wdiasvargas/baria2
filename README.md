@@ -322,9 +322,28 @@ default, keeps only the final one). Each record is a human line followed by one 
 
 `status` is `active`, `complete` or `error`; `bytes`/`total` are absolute byte counts, `speed` is
 bytes per second over the summary interval, and `error` carries the exit code of a failed run.
+When two or more connections carried the transfer, a record also carries a `workers` array of
+`{"id","bytes","speed"}` rows — one per connection — so a supervisor can tell which of them was
+the slow one. With one connection the record keeps exactly the shape above.
 Records are append-only, and the last JSON line of a run is the outcome. `--log` is created (or
 appended to) before the first transfer; a path that cannot be written exits 9. Torrent and upload
 modes keep their current output.
+
+## Interrupting a run (Ctrl-C)
+
+On the HTTP and batch paths, `SIGINT` is a stop, not a crash: at the next poll tick the workers
+leave at their current work-unit boundary, the `<file>.baria2` control file and the `.part` are
+persisted as they are, the run prints how to resume (`rerun with -c to resume`) and exits **7**
+(`download incomplete`), the code a cancelled RPC job and `--lowest-speed-limit` already use.
+`baria2 -c …` then picks the transfer up where it stopped. Records written by `--log` still end
+with an `error` record carrying code 7.
+
+A second Ctrl-C does not wait for the checkpoint: it terminates the process at once with **130**
+(the status a shell reports for a `SIGINT` death). This runtime's `std.sys.Signals.close` leaves
+`SIGINT` ignored instead of restoring its default action, so the second keypress is answered
+between worker joins rather than by the kernel; if the graceful exit has already finished, the
+run ends with 7 instead. A keypress during the probe/TLS dial (before there is a `.part` to save),
+and the torrent, upload and RPC paths, keep the shell's default meaning.
 
 ## How it works
 

@@ -1,0 +1,71 @@
+namespace baria2.sigint
+
+/// B-20: Ctrl-C is a friendly interrupt, not a crash. The watcher is opened by the thread that
+/// later forks the download workers — on Linux a watched signal is blocked per thread, so
+/// opening it first is what makes every worker inherit the mask instead of dying on it — and the
+/// download's own poll loop asks `fired` at every tick.
+pub fn arm() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    let signals = Vec.new()
+    signals.push(std.sys.Signal.Int)
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try { std.sys.Signals.open(signals)? }
+    match opened {
+        .Ok(w) => Option.Some(w),
+        .Err(_) => Option.None,
+    }
+}
+
+/// True once a watched signal is pending. A run that could not open a watcher simply never
+/// reports one, and Ctrl-C keeps its default (immediate) meaning for it.
+pub fn fired(watch: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    match watch {
+        .Some(w) => {
+            let got: Result<Option<std.sys.Signal>, std.sys.IoError> = try { std.sys.Signals.try_recv(w)? }
+            match got {
+                .Ok(s) => s is .Some(_),
+                .Err(_) => false,
+            }
+        }
+        .None => false,
+    }
+}
+
+/// Spends the watcher. The documentation says closing restores the previous disposition, but on
+/// this runtime SIGINT stays ignored afterwards (verified against the built binary), so the
+/// "second Ctrl-C is immediate" behaviour is answered by `bail` instead of by the kernel.
+pub fn disarm(move watch: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match watch {
+        .Some(w) => {
+            let closed: Result<(), std.sys.IoError> = try { std.sys.Signals.close(move w)? }
+            let _ = closed
+        }
+        .None => {}
+    }
+}
+
+/// A keypress that arrives after the graceful stop has already begun: the state on disk is as
+/// saved as the last checkpoint made it, and somebody pressing Ctrl-C twice wants out now. This
+/// runtime's `Signals.close` keeps SIGINT ignored instead of restoring the default action, so
+/// answering with the code a shell reports for a SIGINT death (130) is the honest equivalent.
+pub fn bail() needs { std.sys.Process } {
+    std.sys.Process.exit(130u8)
+}
+
+/// The run-level stop: a transfer's own counters say when *it* was interrupted, this handle says
+/// whether the queue should start another entry at all. One Ctrl-C must not let `-i` move on to
+/// the next line (and, since closing a watcher leaves SIGINT ignored on this runtime, that line
+/// would not even be interruptible).
+pub fn new_run() -> std.sync.Shared<std.sync.Mutex<bool>> {
+    std.sync.Shared.new_mutex(false)
+}
+
+pub fn request(stop: std.sync.Shared<std.sync.Mutex<bool>>) {
+    std.sync.Shared.with_mutex(stop, { mut s => { s = true } })
+}
+
+pub fn requested(stop: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex(stop, { s => s })
+}
+
+pub fn release_run(move stop: std.sync.Shared<std.sync.Mutex<bool>>) {
+    std.sync.Shared.release_mutex(move stop)
+}
