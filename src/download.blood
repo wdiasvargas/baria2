@@ -382,9 +382,24 @@ fn segmented(
     // unit layout recorded in the control file so its offsets stay valid.
     let plan = baria2.segment.plan(total, cfg.split, cfg.min_split_size, cfg.max_conn_per_server)
     let resumed = saved.is_some()
-    let segments: Vec<baria2.segment.Segment> = match saved {
-        .Some(st) => st.segments.clone(),
-        .None => plan.segments.clone(),
+    // A resumed run keeps the unit layout recorded in the control file so its offsets stay
+    // valid, but the bytes it claims to hold are only trusted while the sidecar's per-chunk
+    // digests still match the file (B-10). The first chunk that no longer matches is the
+    // frontier: every unit keeps the bytes before it and asks again for everything from it on,
+    // so a corrupt chunk costs a re-download from that chunk, never the whole file, and the
+    // bytes past it are never trusted on a file that has already lied once.
+    let (segments, known) = match saved {
+        .Some(st) => {
+            let bad = baria2.segment.verify(p.part.clone(), st.chunks.view_of())
+            if bad.len() > 0 && !cfg.quiet {
+                std.sys.Stdio.eprintln("baria2: ${bad.len()} chunk(s) of ${p.part} no longer match their digest; re-fetching from the first one")
+            }
+            (baria2.segment.repair(st.segments.view_of(), bad.view_of()), st.chunks.clone())
+        }
+        .None => {
+            let none: Vec<baria2.segment.Chunk> = Vec.new()
+            (plan.segments.clone(), none)
+        }
     }
     let nseg = segments.len()
     let conns = std.num.min(plan.connections, nseg)
@@ -394,6 +409,7 @@ fn segmented(
 
     let base = std.sync.Shared.new_mutex(baria2.progress.new_counters())
     let seg_base = std.sync.Shared.new_mutex(segments.clone())
+    let dig_base = std.sync.Shared.new_mutex(known)
     let queue_base = std.sync.Shared.new_mutex<u64>(0)
     let err_base = std.sync.Shared.new_mutex(Vec.new())
     let started = std.perf.now_ns()
@@ -438,9 +454,9 @@ fn segmented(
                 last_render = now
                 last_bytes = snap.bytes
                 ticks += 1
-                // Persist the control file about once per second so even `kill -9`
+                // Persist the control file about twice a second so even `kill -9`
                 // leaves a resumable state, like aria2c does.
-                if ticks == 1 || ticks % 8 == 0 { checkpoint(p, total, meta, seg_base) }
+                if ticks == 1 || ticks % 4 == 0 { checkpoint(p, total, meta, seg_base, dig_base) }
             }
             let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(15))?) } catch { _ => .Ok(()) }
         }
@@ -451,19 +467,19 @@ fn segmented(
     let failures = summary.1
 
     if snap.failed != 0 {
-        let current = std.sync.Shared.with_mutex(seg_base, { v => v.clone() })
-        let text = baria2.segment.encode(total, meta.etag.clone(), meta.last_modified.clone(), current.view_of())
+        checkpoint(p, total, meta, seg_base, dig_base)
         std.sync.Shared.release_mutex(move base)
         std.sync.Shared.release_mutex(move seg_base)
+        std.sync.Shared.release_mutex(move dig_base)
         std.sync.Shared.release_mutex(move queue_base)
         std.sync.Shared.release_mutex(move err_base)
-        persist(p.state, text)
         if !cfg.quiet { out("\n") }
         fail first_failure(failures, snap.failed.to_u16())
     }
 
     std.sync.Shared.release_mutex(move base)
     std.sync.Shared.release_mutex(move seg_base)
+    std.sync.Shared.release_mutex(move dig_base)
     std.sync.Shared.release_mutex(move queue_base)
     std.sync.Shared.release_mutex(move err_base)
     if !cfg.quiet {
@@ -491,10 +507,24 @@ fn write_stream_state(p: Paths, total: u64, meta: baria2.worker.Meta, done: u64)
     persist(p.state, text)
 }
 
-/// Writes the per-segment progress snapshot used by `-c`.
-fn checkpoint(p: Paths, total: u64, meta: baria2.worker.Meta, segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>) needs { std.sys.Fs } {
+/// Writes the per-segment progress snapshot used by `-c`, sealing a digest for every chunk that
+/// just became complete (B-10). Hashing happens here, on the checkpoint thread, and only for
+/// chunks that are fully on disk, so the sidecar always describes bytes it actually saw.
+fn checkpoint(p: Paths, total: u64, meta: baria2.worker.Meta, segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>, digests: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Chunk>>>) needs { std.sys.Fs } {
     let current = std.sync.Shared.with_mutex(segs, { v => v.clone() })
-    let text = baria2.segment.encode(total, meta.etag.clone(), meta.last_modified.clone(), current.view_of())
+    let known = std.sync.Shared.with_mutex(digests, { v => v.clone() })
+    let sealed = baria2.segment.fresh(p.part.clone(), total, current.view_of(), known.view_of())
+    if sealed.len() > 0 {
+        std.sync.Shared.with_mutex(digests, { mut v => {
+            let i: u64 = 0
+            while i < sealed.len() {
+                v.push(sealed[i].clone())
+                i += 1
+            }
+        } })
+    }
+    let have = std.sync.Shared.with_mutex(digests, { v => v.clone() })
+    let text = baria2.segment.encode_with(total, meta.etag.clone(), meta.last_modified.clone(), current.view_of(), have.view_of())
     persist(p.state, text)
 }
 

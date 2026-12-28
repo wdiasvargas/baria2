@@ -1,0 +1,142 @@
+namespace baria2.segment
+
+const HEX_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const HEX_B: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn two_segments() -> Vec<Segment> {
+    let segs = Vec.with_capacity(2)
+    segs.push(Segment { index: 0, start: 0, end: 1048575, done: 1048576 })
+    segs.push(Segment { index: 1, start: 1048576, end: 1572863, done: 262144 })
+    segs
+}
+
+fn digests() -> Vec<Chunk> {
+    let chunks = Vec.with_capacity(2)
+    chunks.push(Chunk { index: 0, offset: 0, len: 1048576, hex: HEX_A })
+    chunks.push(Chunk { index: 1, offset: 1048576, len: 524288, hex: HEX_B })
+    chunks
+}
+
+/// B-10: the chunk block survives a write/read round trip, digest included.
+test "the control file keeps the per-chunk digests" {
+    let segs = two_segments()
+    let chunks = digests()
+    let text = encode_with(1572864, Option.Some("\"etag-1\"".clone()), Option.Some("Wed, 01 Jan 2025 00:00:00 GMT".clone()), segs.view_of(), chunks.view_of())
+    assert text.contains("\nchunks 2\n")
+    assert text.contains("chunk 0 0 1048576 ${HEX_A}")
+    let state = decode(text) ?? { assert false; return }
+    assert state.total == 1572864
+    assert state.segments.len() == 2
+    assert state.chunks.len() == 2
+    assert state.chunks[0].index == 0
+    assert state.chunks[0].offset == 0
+    assert state.chunks[0].len == 1048576
+    assert state.chunks[0].hex == HEX_A
+    assert state.chunks[1].offset == 1048576
+    assert state.chunks[1].len == 524288
+    assert state.chunks[1].hex == HEX_B
+}
+
+/// A sidecar from before B-10 has no chunk block at all: it must still decode, with no digests,
+/// so a resume falls back to trusting the bytes it has.
+test "a sidecar without digests still decodes" {
+    let segs = two_segments()
+    let text = encode(1572864, Option.None, Option.Some("mtime".clone()), segs.view_of())
+    assert !text.contains("chunks")
+    let state = decode(text) ?? { assert false; return }
+    assert state.chunks.len() == 0
+    assert state.segments.len() == 2
+    assert state.segments[1].done == 262144
+}
+
+/// Forward compatibility: a block this build does not know is ignored, not treated as corruption.
+test "an unknown trailing block is ignored" {
+    let segs = two_segments()
+    let base = encode(1572864, Option.None, Option.None, segs.view_of())
+    let text = base.clone()
+    text.push("future 3\nwhatever 1 2 3\n")
+    let state = decode(text) ?? { assert false; return }
+    assert state.chunks.len() == 0
+    assert state.segments.len() == 2
+}
+
+/// Digests are only trusted on the lattice they were written for.
+test "a digest off the chunk lattice is refused" {
+    let segs = two_segments()
+    let chunks = Vec.with_capacity(1)
+    chunks.push(Chunk { index: 1, offset: 1048577, len: 524288, hex: HEX_A })
+    let text = encode_with(1572864, Option.None, Option.None, segs.view_of(), chunks.view_of())
+    assert decode(text).is_none()
+
+    let short = Vec.with_capacity(1)
+    short.push(Chunk { index: 0, offset: 0, len: 1048576, hex: "abc".clone() })
+    let bad_hex = encode_with(1572864, Option.None, Option.None, segs.view_of(), short.view_of())
+    assert decode(bad_hex).is_none()
+}
+
+/// The grid covers the file exactly, last chunk short.
+test "the chunk grid ends where the file ends" {
+    assert count_chunks(0) == 0
+    assert count_chunks(1) == 1
+    assert count_chunks(1048576) == 1
+    assert count_chunks(1048577) == 2
+    assert count_chunks(1572864) == 2
+    let first = chunk_span(0, 1572864)
+    assert first.start == 0
+    assert first.end == 1048575
+    let last = chunk_span(1, 1572864)
+    assert last.start == 1048576
+    assert last.end == 1572863
+}
+
+/// A chunk is hashed only when every unit overlapping it has all its bytes.
+test "a chunk is covered only when its units are complete" {
+    let segs = two_segments()
+    // chunk 0 lies inside segment 0, which is done: covered.
+    assert covered(segs.view_of(), 0, 1048576)
+    // chunk 1 is partly inside segment 1, which is not done: not covered.
+    assert !covered(segs.view_of(), 1048576, 524288)
+    assert !covered(segs.view_of(), 0, 0)
+    let empty: Vec<Segment> = Vec.new()
+    assert !covered(empty.view_of(), 0, 1)
+    // A straddling chunk needs both units.
+    let straddle = Vec.with_capacity(2)
+    straddle.push(Segment { index: 0, start: 0, end: 655359, done: 655360 })
+    straddle.push(Segment { index: 1, start: 655360, end: 1310719, done: 0 })
+    assert !covered(straddle.view_of(), 0, 1048576)
+}
+
+/// B-10: the bytes before the first bad chunk survive, everything from it on is asked for again.
+test "repair keeps the verified prefix and rewinds the rest" {
+    let segs = Vec.with_capacity(4)
+    segs.push(Segment { index: 0, start: 0, end: 524287, done: 524288 })
+    segs.push(Segment { index: 1, start: 524288, end: 1048575, done: 524288 })
+    segs.push(Segment { index: 2, start: 1048576, end: 1572863, done: 0 })
+    segs.push(Segment { index: 3, start: 1572864, end: 2097151, done: 262144 })
+
+    // No bad chunk: the layout is returned untouched.
+    let none: Vec<Chunk> = Vec.new()
+    let same = repair(segs.view_of(), none.view_of())
+    assert same.len() == 4
+    assert same[0].done == 524288
+    assert same[1].done == 524288
+    assert same[2].done == 0
+    assert same[3].done == 262144
+
+    // A bad chunk at 1 MiB: segment 1 keeps only the bytes before it, segment 3 loses its
+    // unverified tail, and the ones wholly before it are untouched.
+    let bad = Vec.with_capacity(1)
+    bad.push(Chunk { index: 1, offset: 1048576, len: 524288, hex: HEX_A })
+    let fixed = repair(segs.view_of(), bad.view_of())
+    assert fixed[0].done == 524288
+    assert fixed[1].done == 524288
+    assert fixed[2].done == 0
+    assert fixed[3].done == 0
+
+    // A bad chunk in the middle of segment 0 rewinds that segment too.
+    let early = Vec.with_capacity(1)
+    early.push(Chunk { index: 0, offset: 0, len: 1048576, hex: HEX_A })
+    let from_zero = repair(segs.view_of(), early.view_of())
+    assert from_zero[0].done == 0
+    assert from_zero[1].done == 0
+}

@@ -1135,6 +1135,129 @@ else
   bad "no resume state produced by interruption"
 fi
 
+say "== per-chunk digests in the resume sidecar (B-10) =="
+# 1 MiB chunks over the 5 MiB body. `-x 2 -s 2` plans eight 640 KiB units, so a chunk spans one
+# and a half units: repairing a chunk has to keep the bytes before it and ask again for the rest.
+b10_ranges_from() { # hdr.log line count
+  tail -n "+$(($1 + 1))" "$WORK/hdr.log" 2>/dev/null | grep '^Range: bytes=' | sed 's/^Range: bytes=//' | cut -d- -f1 | sort -n | head -1
+}
+b10_first_missing() { # control file -> lowest start+done among the unfinished units
+  awk '$1 ~ /^[0-9]+$/ { if ($4 < $3 - $2 + 1) { v = $2 + $4; if (best == "" || v < best) best = v } } END { print best + 0 }' "$1" 2>/dev/null
+}
+b10_interrupt() { # dir -> kills a run once the sidecar holds a digest for chunk 1
+  rm -rf "$1"; mkdir -p "$1"
+  "$BIN" -q -x 2 -s 2 -d "$1" -o f.bin "$BASE/file.bin?delay=0.05" >/dev/null 2>&1 &
+  local pid=$!
+  local i=0
+  while [ "$i" -lt 150 ]; do
+    if awk '$1=="chunk" && $2==1 {found=1} END{exit !found}' "$1/f.bin.baria2" 2>/dev/null; then break; fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  kill -9 "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+}
+
+B10="$WORK/b10"
+b10_interrupt "$B10"
+if [ -f "$B10/f.bin.baria2" ] && [ -f "$B10/f.bin.part" ]; then
+  B10_N=$(awk '$1=="chunk"{n++} END{print n+0}' "$B10/f.bin.baria2")
+  B10_BAD=$(awk '$1=="chunk" && ($2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $5 !~ /^[0-9a-f]{64}$/){n++} END{print n+0}' "$B10/f.bin.baria2")
+  if [ "${B10_N:-0}" -ge 2 ] && [ "${B10_BAD:-1}" -eq 0 ]; then
+    ok "B-10: the sidecar records $B10_N per-chunk SHA-256 digests next to the segments"
+  else
+    bad "B-10: the sidecar has ${B10_N:-0} digest line(s), ${B10_BAD:-?} malformed"
+  fi
+  B10_HEX=$(awk '$1=="chunk" && $2==0 {print $5}' "$B10/f.bin.baria2")
+  B10_CALC=$(dd if="$B10/f.bin.part" bs=1048576 count=1 2>/dev/null | shasum -a 256 | cut -d' ' -f1)
+  if [ -n "$B10_HEX" ] && [ "$B10_HEX" = "$B10_CALC" ]; then
+    ok "B-10: the chunk 0 digest is the SHA-256 of the bytes on disk"
+  else
+    bad "B-10: chunk 0 digest ${B10_HEX:-missing} does not match $B10_CALC"
+  fi
+
+  # Corrupt a chunk the sidecar has already sealed: the resume must notice, re-fetch from that
+  # chunk's first byte and keep the verified prefix (chunk 0) instead of starting over.
+  printf 'NOT-THE-REAL-PAYLOAD' | dd of="$B10/f.bin.part" bs=1 seek=1048576 conv=notrunc 2>/dev/null
+  stats_reset /file.bin
+  B10_MARK=$(wc -l < "$WORK/hdr.log")
+  $BIN -q -c -x 2 -s 2 -d "$B10" -o f.bin "$BASE/file.bin?delay=0.05"
+  expect_code "B-10: resume after corrupting a completed chunk" 0 $?
+  cmp_hash "B-10: the repaired file is byte-exact" "$B10/f.bin"
+  B10_MIN=$(b10_ranges_from "$B10_MARK")
+  B10_FETCH=$(stats_field /file.bin bytes)
+  if [ "${B10_MIN:-0}" = "1048576" ]; then
+    ok "B-10: the resume re-fetched from the corrupt chunk at byte 1048576"
+  else
+    bad "B-10: the resume started at byte ${B10_MIN:-nothing}, wanted the corrupt chunk at 1048576"
+  fi
+  if [ "${B10_FETCH:-0}" -lt "$BODY_SIZE" ]; then
+    ok "B-10: the repair kept the intact prefix ($B10_FETCH of $BODY_SIZE bytes fetched)"
+  else
+    bad "B-10: the repair fetched $B10_FETCH of $BODY_SIZE bytes (a full re-download)"
+  fi
+
+  # A different file at the same path: every recorded chunk mismatches, so nothing on disk can be
+  # trusted and the resume has to fetch the whole body again.
+  B10F="$WORK/b10foreign"
+  b10_interrupt "$B10F"
+  python3 - "$B10F/f.bin.part" "$BODY_SIZE" <<'PY'
+import sys
+path, size = sys.argv[1], int(sys.argv[2])
+with open(path, "wb") as f:
+    f.write(bytes((i * 7 + 3) % 251 for i in range(size)))
+PY
+  $BIN -q -c -x 2 -s 2 -d "$B10F" -o f.bin "$BASE/file.bin?delay=0.05"
+  expect_code "B-10: resume over a foreign .part" 0 $?
+  cmp_hash "B-10: a foreign .part is replaced, not trusted" "$B10F/f.bin"
+else
+  bad "B-10: no resume state produced by interruption"
+fi
+
+# A sidecar from before B-10 has no chunk block: it must still resume, trusting the bytes it
+# recorded (today's behaviour) and downloading the rest.
+B10O="$WORK/b10old"
+b10_interrupt "$B10O"
+if [ -f "$B10O/f.bin.baria2" ]; then
+  awk 'BEGIN{drop=0} $1=="chunks"{drop=1} !drop{print}' "$B10O/f.bin.baria2" > "$B10O/legacy"
+  mv "$B10O/legacy" "$B10O/f.bin.baria2"
+  B10O_FIRST=$(b10_first_missing "$B10O/f.bin.baria2")
+  stats_reset /file.bin
+  $BIN -q -c -x 2 -s 2 -d "$B10O" -o f.bin "$BASE/file.bin?delay=0.05"
+  expect_code "B-10: resume from a sidecar without digests" 0 $?
+  cmp_hash "B-10: the digest-less resume is byte-exact" "$B10O/f.bin"
+  if [ "$(stats_field /file.bin bytes)" -lt "$BODY_SIZE" ]; then
+    ok "B-10: a sidecar without digests falls back to trusting the recorded progress"
+  else
+    bad "B-10: a sidecar without digests re-downloaded everything"
+  fi
+fi
+
+# Nothing changed on disk: a clean resume must not re-hash-and-re-fetch, and must start exactly at
+# the first byte the sidecar does not have.
+B10C="$WORK/b10clean"
+b10_interrupt "$B10C"
+if [ -f "$B10C/f.bin.baria2" ]; then
+  B10C_FIRST=$(b10_first_missing "$B10C/f.bin.baria2")
+  stats_reset /file.bin
+  B10C_MARK=$(wc -l < "$WORK/hdr.log")
+  $BIN -q -c -x 2 -s 2 -d "$B10C" -o f.bin "$BASE/file.bin?delay=0.05"
+  expect_code "B-10: clean resume" 0 $?
+  cmp_hash "B-10: clean resume content matches curl" "$B10C/f.bin"
+  B10C_MIN=$(b10_ranges_from "$B10C_MARK")
+  B10C_BYTES=$(stats_field /file.bin bytes)
+  if [ "${B10C_MIN:-0}" = "$B10C_FIRST" ]; then
+    ok "B-10: clean resume started at the first missing byte ($B10C_FIRST), no chunk re-fetched"
+  else
+    bad "B-10: clean resume started at ${B10C_MIN:-nothing}, wanted $B10C_FIRST"
+  fi
+  if [ "${B10C_BYTES:-0}" -lt "$BODY_SIZE" ]; then
+    ok "B-10: clean resume fetched only $B10C_BYTES of $BODY_SIZE bytes"
+  else
+    bad "B-10: clean resume fetched $B10C_BYTES of $BODY_SIZE bytes (a full re-download)"
+  fi
+fi
+
 say ""
 say "passed: $PASS   failed: $FAIL"
 [ "$FAIL" -eq 0 ]
