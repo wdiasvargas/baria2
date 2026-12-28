@@ -49,6 +49,9 @@ pub struct Config {
     pub upload_concurrency: u64,
     pub upload_retries: u64,
     pub upload_session: Option<str>,
+    /// Upload protocol: `custom` (baria2's own field contract) or `s3` (S3/OpenStack
+    /// multipart: CreateMultipartUpload / UploadPart / CompleteMultipartUpload).
+    pub upload_style: str,
     /// SOCKS5 proxy (`host:port`) every HTTP(S) connection tunnels through.
     pub socks: Option<str>,
     pub socks_user: Option<str>,
@@ -109,6 +112,9 @@ usage: baria2 [options] <url...>
       --upload-concurrency=<N>         chunks in flight at once (default 2)
       --upload-retries=<N>             retries per chunk on a transient failure (default 3)
       --upload-session=<ID>            resume a specific server-side session
+      --upload-style=<custom|s3>       upload protocol: custom (baria2's field contract)
+                                       or s3 (S3/OpenStack multipart: ?uploads,
+                                       partNumber/uploadId, ETags)
       --socks=<HOST:PORT>              tunnel HTTP(S) through a SOCKS5 proxy (DNS at the proxy)
       --socks-user=<USER>              username for SOCKS5 authentication
       --socks-password=<PASS>          password for SOCKS5 authentication
@@ -165,6 +171,7 @@ pub fn default_config() -> Config {
         upload_concurrency: 2,
         upload_retries: 3,
         upload_session: Option<str>.None,
+        upload_style: "custom".clone(),
         socks: Option<str>.None,
         socks_user: Option<str>.None,
         socks_pass: Option<str>.None,
@@ -277,6 +284,13 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                 .Some(.UploadUrl) => { cfg.upload_url = Option.Some(value.clone()) }
                 .Some(.UploadFile) => { cfg.upload_file = Option.Some(value.clone()) }
                 .Some(.UploadSession) => { cfg.upload_session = Option.Some(value.clone()) }
+                .Some(.UploadStyle) => {
+                    if value.clone() == "custom" || value.clone() == "s3" {
+                        cfg.upload_style = value.clone()
+                    } else {
+                        return .Err("baria2: invalid value for --upload-style: '${value}' (expected custom or s3)")
+                    }
+                }
                 .Some(.ChunkSize) => {
                     match parse_size(value) {
                         .Some(n) => cfg.chunk_size = n,
@@ -518,6 +532,7 @@ pub enum Target {
     UploadConcurrency,
     UploadRetries,
     UploadSession,
+    UploadStyle,
     Socks,
     SocksUser,
     SocksPass,
@@ -556,6 +571,7 @@ fn flag_target(name: str) -> Option<Target> {
         "--upload-concurrency" => .Some(.UploadConcurrency),
         "--upload-retries" => .Some(.UploadRetries),
         "--upload-session" => .Some(.UploadSession),
+        "--upload-style" => .Some(.UploadStyle),
         "--socks" => .Some(.Socks),
         "--socks-user" => .Some(.SocksUser),
         "--socks-password" => .Some(.SocksPass),
