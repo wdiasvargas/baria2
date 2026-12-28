@@ -56,6 +56,13 @@ phase lands with tests that prove the behaviour end to end.
   fatal, 5xx retries, no sidecar; the SigV4 insertion point is marked. S3 mock + 11 suite cases
   (4-part byte-exact upload, single completion, abort-on-refusal, custom contract still default),
   239 total.
+- B-14: Kademlia DHT — new `src/dhttable.blood` (160-bit XOR, k = 8 buckets, insert/refresh,
+  evict after three missed queries, closest-N across buckets) and an iterative `find_peers`
+  (alpha = 3 in flight, 64-node shortlist, stops when the k closest answered or three rounds find
+  nothing closer), replacing the bounded breadth-first walk. DHT-only magnet, announce while
+  seeding and the local server are preserved. 16 `blood test` units plus a 40-hop chain integration
+  case (the old lookup stops at depth 24; the new one reaches 39 and downloads byte-exact), 246
+  suite cases total.
 
 ## [0.17.0] - 2026-12-27
 

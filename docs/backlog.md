@@ -109,11 +109,18 @@ planner (unknown total, `chunk_count` discovered at the end).
 Documented as out of scope in the README. Peer exchange alone would noticeably improve magnet
 resolution on well-seeded torrents; encryption would matter on networks that throttle BitTorrent.
 
-### B-14 — DHT: real routing table and iterative `find_node` (P1, M)
-The node answers queries, but with the nodes it learned *this run* and only via a bounded
-breadth-first `get_peers`. k-buckets plus iterative lookups would make it a proper citizen: better
-peer discovery and fewer wasted queries, especially now that the table persists to
-`~/.cache/baria2/dht-nodes.txt`.
+### B-14 — DHT: real routing table and iterative `find_node` (P1, M) — DONE
+
+`src/dhttable.blood` is a 160-bit XOR routing table: k = 8 buckets named by the first differing
+bit, `insert`/`touch` (refresh instead of duplicating), `mark_fail`/`remove` (a full bucket only
+evicts a node after three missed queries) and `closest(target, want)` across every bucket. The flat
+node list in `src/dht.blood` was replaced by the table and the bounded breadth-first walk by an
+iterative `find_peers`: alpha = 3 queries in flight per round, each round asks the closest not-yet-
+asked nodes, folds answers into a 64-node shortlist, and stops when the k closest have answered or
+three rounds surface nothing closer. `dht-nodes.txt` persistence, DHT-only magnet, announce while
+seeding and the local server are unchanged. 16 `blood test` units cover bucket insert/refusal/
+eviction/refresh/closest; `tests/dht_chain.py` builds a 40-link chain where only the last link has
+the peer — the old lookup stops at depth 24, the new one reaches 39 and the payload is byte-exact.
 
 ### B-15 — SOCKS5: cover UDP or refuse BitTorrent (P0, M) — DONE
 
