@@ -252,24 +252,147 @@ as_root() { # run a command as root when possible; 127 when we cannot
   fi
 }
 
+apt_candidate() { # $1 = package -> the candidate version, empty when the archive has none
+  v=$(apt-cache policy "$1" 2>/dev/null | sed -n 's/^ *Candidate: *//p' | head -1)
+  case $v in ""|"(none)") return 0 ;; esac
+  printf '%s' "$v"
+}
+
+apt_major() { # "1:14.0-55~exp2" -> 14
+  printf '%s' "$1" | sed 's/^[0-9][0-9]*://' | sed -n 's/^\([0-9][0-9]*\).*/\1/p'
+}
+
 apt_clang_pkgs() {
-  # bookworm ships clang 14 as 'clang' and 16 as 'clang-16'; trixie/noble ship >= 16 as 'clang'
-  if apt-cache policy clang-16 2>/dev/null | grep -q 'Candidate: [0-9]'; then
-    printf '%s' "clang-16 lld-16"
-  elif grep -q '^VERSION_ID="\?12' /etc/os-release 2>/dev/null \
-       && ! apt-cache policy clang 2>/dev/null | grep -q 'Candidate: [0-9]'; then
-    # a fresh bookworm with no apt lists yet: the versioned package is the safe guess
-    printf '%s' "clang-16 lld-16"
-  else
-    printf '%s' "clang lld"
+  # prints the apt package list that installs a clang >= MIN_CLANG from the current lists,
+  # or nothing when this archive has none (Ubuntu 20.04 ships 10, 22.04 ships 14).
+  for c in 16 17 18 19 20 21; do
+    v=$(apt_candidate "clang-$c")
+    m=$(apt_major "$v")
+    if [ -n "$m" ] && [ "$m" -ge "$MIN_CLANG" ]; then
+      printf 'clang-%s lld-%s' "$c" "$c"
+      return 0
+    fi
+  done
+  v=$(apt_candidate clang)
+  m=$(apt_major "$v")
+  if [ -n "$m" ] && [ "$m" -ge "$MIN_CLANG" ]; then
+    printf 'clang lld'
+    return 0
   fi
+  return 1
+}
+
+# apt.llvm.org publishes versioned clang/lld packages for the LTS codenames whose own
+# archive never got clang >= 16. Adds the repo for the newest suite this codename has
+# (18 when present, else 17, else 16); 0 when a sources.list entry was written.
+llvm_repo_add() {
+  codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release 2>/dev/null | tr -d '"')
+  [ -n "$codename" ] || return 1
+  suite=
+  for v in 18 17 16; do
+    probe=$(mktemp "${TMPDIR:-/tmp}/baria2-llvm.XXXXXX") || return 1
+    if download "https://apt.llvm.org/$codename/dists/llvm-toolchain-$codename-$v/Release" "$probe" 2>/dev/null \
+       && [ -s "$probe" ]; then
+      suite="llvm-toolchain-$codename-$v"
+      rm -f "$probe"
+      break
+    fi
+    rm -f "$probe"
+  done
+  [ -n "$suite" ] || return 1
+  key=$(mktemp "${TMPDIR:-/tmp}/baria2-llvm-key.XXXXXX") || return 1
+  if ! download "https://apt.llvm.org/llvm-snapshot.gpg.key" "$key" || [ ! -s "$key" ]; then
+    rm -f "$key"
+    return 1
+  fi
+  if ! as_root install -m 0644 "$key" /etc/apt/trusted.gpg.d/llvm-snapshot.asc; then
+    rm -f "$key"
+    return 1
+  fi
+  rm -f "$key"
+  line="deb https://apt.llvm.org/$codename/ $suite main"
+  tmp="${TMPDIR:-/tmp}/baria2-llvm.list"
+  printf '%s\n' "$line" > "$tmp" || return 1
+  if ! as_root install -m 0644 "$tmp" /etc/apt/sources.list.d/llvm-snapshot.list; then
+    rm -f "$tmp"
+    return 1
+  fi
+  rm -f "$tmp"
+  say "deps: added apt.llvm.org ($line) — $codename has no clang >= $MIN_CLANG"
+  return 0
+}
+
+# `blood pkg fetch` runs `git config --show-scope` (git 2.26+); Ubuntu 20.04 ships 2.25.
+git_needs_ppa() { # 0 when the git on PATH is older than 2.26
+  gv=$(git --version 2>/dev/null | sed -n 's/.* \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+  [ -n "$gv" ] || return 1
+  major=${gv% *}
+  minor=${gv#* }
+  [ "$major" -lt 2 ] && return 0
+  [ "$major" -eq 2 ] && [ "$minor" -lt 26 ]
+}
+
+git_ppa_add() { # ppa:git-core/ppa for this Ubuntu codename; 0 when a sources.list entry was written
+  id=$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '"')
+  [ "$id" = ubuntu ] || return 1
+  codename=$(sed -n 's/^UBUNTU_CODENAME=//p' /etc/os-release 2>/dev/null | tr -d '"')
+  if [ -z "$codename" ]; then
+    codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release 2>/dev/null | tr -d '"')
+  fi
+  [ -n "$codename" ] || return 1
+  probe=$(mktemp "${TMPDIR:-/tmp}/baria2-ppa.XXXXXX") || return 1
+  if ! download "https://ppa.launchpadcontent.net/git-core/ppa/ubuntu/dists/$codename/Release" "$probe" 2>/dev/null \
+     || [ ! -s "$probe" ]; then
+    rm -f "$probe"
+    return 1
+  fi
+  rm -f "$probe"
+  api=$(mktemp "${TMPDIR:-/tmp}/baria2-ppa-api.XXXXXX") || return 1
+  fp=F911AB184317630C59970973E363C90F8F1B6217  # "Git stable releases" PPA key
+  if download "https://api.launchpad.net/1.0/~git-core/+archive/ubuntu/ppa" "$api" 2>/dev/null; then
+    got=$(tr -d ' \n' < "$api" | sed -n 's/.*"signing_key_fingerprint":"\([0-9A-Fa-f]*\)".*/\1/p')
+    [ -n "$got" ] && fp=$got
+  fi
+  rm -f "$api"
+  key=$(mktemp "${TMPDIR:-/tmp}/baria2-ppa-key.XXXXXX") || return 1
+  if ! download "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$fp" "$key" || [ ! -s "$key" ]; then
+    rm -f "$key"
+    return 1
+  fi
+  if ! as_root install -m 0644 "$key" /etc/apt/trusted.gpg.d/git-core-ppa.asc; then
+    rm -f "$key"
+    return 1
+  fi
+  rm -f "$key"
+  line="deb https://ppa.launchpadcontent.net/git-core/ppa/ubuntu $codename main"
+  tmp="${TMPDIR:-/tmp}/baria2-ppa.list"
+  printf '%s\n' "$line" > "$tmp" || return 1
+  if ! as_root install -m 0644 "$tmp" /etc/apt/sources.list.d/git-core-ppa.list; then
+    rm -f "$tmp"
+    return 1
+  fi
+  rm -f "$tmp"
+  say "deps: added ppa:git-core/ppa ($line) — git $(git --version 2>/dev/null | sed 's/^git version //') is older than 2.26"
+  return 0
 }
 
 deps_cmd() { # prints the exact package-install command for this system
   case $pkgmgr in
     apt-get)
       say "  sudo apt-get update"
-      say "  sudo apt-get install -y $(apt_clang_pkgs) make binutils git curl ca-certificates"
+      if pkgs=$(apt_clang_pkgs); then
+        say "  sudo apt-get install -y $pkgs make binutils git curl ca-certificates"
+      else
+        say "  # this archive has no clang >= $MIN_CLANG (Ubuntu 20.04/22.04): add apt.llvm.org"
+        say "  curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm-snapshot.asc >/dev/null"
+        say "  . /etc/os-release; echo \"deb https://apt.llvm.org/\$VERSION_CODENAME/ llvm-toolchain-\$VERSION_CODENAME-18 main\" | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list"
+        say "  sudo apt-get update"
+        say "  sudo apt-get install -y clang-18 lld-18 make binutils git curl ca-certificates"
+      fi
+      if git_needs_ppa || ! command -v git >/dev/null 2>&1; then
+        say "  # git < 2.26 cannot run 'git config --show-scope' (blood pkg fetch): add ppa:git-core/ppa"
+        say "  sudo add-apt-repository -y ppa:git-core/ppa && sudo apt-get update && sudo apt-get install -y git"
+      fi
       ;;
     dnf)     say "  sudo dnf install -y clang lld make binutils git curl ca-certificates" ;;
     yum)     say "  sudo yum install -y clang lld make binutils git curl ca-certificates" ;;
@@ -285,8 +408,18 @@ install_deps() { # 0 = installed, 127 = needs root and cannot get it, other = pa
   case $pkgmgr in
     apt-get)
       as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq || return $?
-      # shellcheck disable=SC2046
-      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $(apt_clang_pkgs) make binutils git curl ca-certificates || return $?
+      pkgs=$(apt_clang_pkgs) || pkgs=
+      if [ -z "$pkgs" ]; then
+        llvm_repo_add || return 1
+        as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq || return $?
+        pkgs=$(apt_clang_pkgs) || pkgs=
+        if [ -z "$pkgs" ]; then
+          warn "no clang >= $MIN_CLANG available from the archive or apt.llvm.org"
+          return 1
+        fi
+      fi
+      # shellcheck disable=SC2086
+      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $pkgs make binutils git curl ca-certificates || return $?
       ;;
     dnf)     as_root dnf install -y clang lld make binutils git curl ca-certificates || return $? ;;
     yum)     as_root yum install -y clang lld make binutils git curl ca-certificates || return $? ;;
@@ -367,6 +500,21 @@ if [ "$need_deps" -eq 1 ]; then
     deps_cmd
     exit 2
   fi
+fi
+
+# git >= 2.26: `blood pkg fetch` runs `git config --show-scope`, which older git rejects
+# (Ubuntu 20.04 ships 2.25). Checked here, after the packages above, so a rerun fixes it too.
+if [ "$pkgmgr" = apt-get ] && git_needs_ppa; then
+  if [ "$auto_deps" -eq 0 ]; then
+    warn "git $(git --version 2>/dev/null | sed 's/^git version //') is older than 2.26 — 'blood pkg fetch' needs 'git config --show-scope'"
+    deps_cmd
+    exit 2
+  fi
+  say "deps: git is older than 2.26 — adding ppa:git-core/ppa"
+  git_ppa_add || die "could not add ppa:git-core/ppa (needed for git >= 2.26)"
+  as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq || die "apt-get update failed"
+  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git || die "could not install git from ppa:git-core/ppa"
+  say "deps: git $(git --version 2>/dev/null | sed 's/^git version //')"
 fi
 
 say "clang: $clang_version ($clang_path)"
@@ -460,7 +608,13 @@ case ":${PATH}:" in
   *)
     if [ "$edit_path" -eq 1 ] && [ "$prefix" = "${HOME:-/root}/.local" ]; then
       add_path "$HOME/.profile"
-      case "${SHELL:-}" in
+      # $SHELL is unset in non-interactive runs (docker exec, cron): fall back to the
+      # login shell in /etc/passwd so the interactive rc file is the right one anyway.
+      shell=${SHELL:-}
+      if [ -z "$shell" ] && command -v getent >/dev/null 2>&1; then
+        shell=$(getent passwd "$(id -un 2>/dev/null)" 2>/dev/null | cut -d: -f7)
+      fi
+      case "$shell" in
         *zsh)  add_path "$HOME/.zshrc" ;;
         *bash) add_path "$HOME/.bashrc" ;;
       esac

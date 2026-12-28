@@ -102,8 +102,11 @@ It is safe to rerun: every step is skipped when it is already satisfied.
 2. `platform` — checks the OS/arch and, on Linux x86_64, the x86-64-v3 CPU baseline.
 3. `deps` — installs what is missing: Clang >= 16 (`clang-16` on Debian 12/bookworm, `clang` on
    trixie/noble), `lld`, `make`, `binutils`, `git`, `curl`, through apt, dnf, pacman, zypper or
-   brew, using `sudo` when you are not root. `--no-deps` turns this off and only prints the
-   commands.
+   brew, using `sudo` when you are not root. On an apt archive that never got Clang 16 (Ubuntu
+   20.04 focal ships 10, 22.04 jammy ships 14) it adds the official `apt.llvm.org` repository for
+   that codename and installs `clang-18`/`lld-18` from there. If the archive's git is older than
+   2.26 (Ubuntu 20.04 has 2.25) it adds `ppa:git-core/ppa`, since `blood pkg fetch` runs
+   `git config --show-scope`. `--no-deps` turns this off and only prints the commands.
 4. `toolchain` — installs the pinned Blood 0.0.25 into `~/.blood` (skipped when present).
 5. `build` — `blood pkg fetch`, then `make` with the compiler it found.
 6. `install` — copies the binary to `~/.local/bin` (or `/usr/local/bin` when run as root), runs it
@@ -115,7 +118,7 @@ It is safe to rerun: every step is skipped when it is already satisfied.
 | Requirement | Why | Notes |
 |---|---|---|
 | macOS 15+ arm64, or Linux x86_64 / arm64 | Blood ships `macos-arm64`, `linux-x86_64` and `linux-arm64` toolchains | 32-bit and Windows are not supported |
-| **Clang >= 16** | Blood emits opaque-pointer IR; Clang 14 (Debian 12's default) rejects it | `install.sh` installs it (`clang-16` on bookworm) |
+| **Clang >= 16** | Blood emits opaque-pointer IR; Clang 14 (Debian 12's default) rejects it | `install.sh` installs it (`clang-16` on bookworm, `clang-18` from `apt.llvm.org` on Ubuntu 20.04/22.04) |
 | x86-64-v3 on Linux x86_64 | the toolchain and the built binary are compiled for that baseline | Haswell (2013) or newer; some VMs must use CPU type `host` |
 | `make`, `binutils` (`strip`), `git`, `curl` or `wget` | build step, smaller binary, `blood pkg fetch` (dependencies are git checkouts), toolchain download | `install.sh` installs them; `--check` lists what is missing |
 | ~2 GB free disk | toolchain (172 MB) + build cache (~185 MB) + clang (~210 MB) | the binary itself is ~2 MB |

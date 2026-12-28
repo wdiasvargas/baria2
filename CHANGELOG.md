@@ -28,6 +28,15 @@ phase lands with tests that prove the behaviour end to end.
   read cannot skip a gap and report a false digest mismatch.
 
 ### Changed
+- `install.sh` works on Ubuntu 20.04 (focal, the Kasm desktop image): the apt path now asks
+  `apt-cache policy` which versioned clang has a candidate >= 16 (focal-updates ships `clang-18`;
+  before, the script installed plain `clang`, which on focal is 10, and stopped), falls back to
+  `apt.llvm.org` for a codename whose archive has none, and upgrades an old git through
+  `ppa:git-core/ppa` because `blood pkg fetch` runs `git config --show-scope` (git 2.26+; focal
+  ships 2.25). When `$SHELL` is unset (docker exec, cron) the PATH block now picks the login shell
+  from `/etc/passwd` instead of writing no rc file. Verified end to end in `ubuntu:20.04` as root
+  and as `kasm-user` with passwordless sudo: clang 18, git 2.50, built and installed
+  `baria2 0.18.0 (Blood)`; Debian 12 (clang 16 path), Debian 13 and a clean macOS HOME still pass.
 - `install.sh` is now a one-command, idempotent bootstrap. Run from anywhere (`sh` on the downloaded
   script) it fetches the source into `~/.cache/baria2/src` and re-executes itself there; it
   installs the missing build prerequisites (Clang >= 16, `lld`, `make`, `binutils`, `git`, `curl`)
