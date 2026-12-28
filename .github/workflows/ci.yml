@@ -61,6 +61,10 @@ jobs:
       - name: Functional suite
         run: bash tests/run_tests.sh
 
+      # Flags, limitations and the version on the project page must match the binary under test.
+      - name: Documents agree with the binary
+        run: python3 tests/check_docs.py --bin ./bin/baria2 --root .
+
   # install.sh is the documented path for a user, so it gets its own clean runners: the
   # preflight must pass and the installed binary must run from the prefix it chose. Both
   # architectures are exercised because the script branches on platform and CPU baseline.

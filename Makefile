@@ -7,7 +7,7 @@ STRIP ?= strip
 PREFIX ?= /usr/local
 DESTDIR ?=
 
-.PHONY: all build dev check lint lint-strict test bench bench-upload install uninstall clean
+.PHONY: all build dev check lint lint-strict test docs-check bench bench-upload install uninstall clean
 
 all: build
 
@@ -33,6 +33,11 @@ lint-strict:
 
 test:
 	./tests/run_tests.sh
+
+# The public documents are the front door: fail when a flag, a limitation or the version on
+# docs/index.html no longer matches the binary in bin/. Needs a built binary first (`make`).
+docs-check:
+	python3 tests/check_docs.py --bin $(OUT) --root .
 
 bench:
 	./tests/bench.sh

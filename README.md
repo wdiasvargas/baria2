@@ -329,8 +329,19 @@ curl -s -X POST -H 'Content-Type: application/json' \
 | `--proxy-bypass=<LIST>` | off | hosts to reach directly: names, `.domains`, IPv4 literals/CIDR blocks |
 | `--no-proxy[=true\|false]` | false | ignore every configured proxy |
 | `--allow-torrent-over-socks=<true\|false>` | false | allow a torrent with a proxy: every TCP peer is tunnelled, DHT and `udp://` trackers are off (without it, B-15 refuses with exit 2) |
-|| `--http-user=<USER>` / `--http-passwd=<PASS>` | none | HTTP credentials (Basic/Digest); override `.netrc` |
-|| `--no-netrc` | off | do not read `$NETRC` / `~/.netrc` |
+| `--http-user=<USER>` / `--http-passwd=<PASS>` | none | HTTP credentials (Basic/Digest); override `.netrc` |
+| `--no-netrc` | off | do not read `$NETRC` / `~/.netrc` |
+| `--header=<NAME: VALUE>` | — | add a request header (repeatable); a `user-agent` header here is honored |
+| `--user-agent=<UA>` | `baria2/0.1` | User-Agent sent with every HTTP request |
+| `--allow-overwrite[=true\|false]` | false | replace a target that already exists instead of refusing (exit 13 with overwrite and renaming off) |
+| `--auto-file-renaming[=true\|false]` | true | when the target exists, take the next free `name.N.ext` |
+| `--remote-time[=true\|false]` | false | set the file's mtime from the server's `Last-Modified` |
+| `--conditional-get[=true\|false]` | false | ask with `If-Modified-Since`; an HTTP 304 leaves the local file untouched |
+| `--content-disposition-default-utf8[=true\|false]` | false | read a `Content-Disposition` filename as UTF-8 when it names no charset |
+| `--follow-metalink[=true\|false]` | false | Metalink is out of scope: `=true` exits 2 (a `.meta4` is saved as a plain file) |
+| `-Z, --parameterized-uri[=true\|false]` | false | expand `[001-100]`, `[a-z]` and `{a,b}` patterns in the URL |
+| `--bt-load-saved-metadata[=true\|false]` | false | reuse `<infohash>.torrent` from `--dir` or `~/.cache/baria2` before asking the swarm |
+| `-h, --help` | — | print the usage summary with every flag and exit |
 | `-q, --quiet` | off | no progress output |
 | `--log=<FILE>` | — | append the run's messages and summary records to FILE as well (exit 9 if unwritable) |
 | `--summary-interval=<SEC>` | 0 (off) | write a summary record to the `--log` file every SEC seconds |
@@ -743,8 +754,8 @@ missing.
   `Alert { code: 40 }` at ServerHello — the same alert an expired or self-signed certificate
   produces, because the handshake never reaches validation. `tls-v1-2.badssl.com` is the
   reproducible case; other clients fetch from it.
-- BitTorrent is v1 only: no v2/hybrid torrents, no WebSocket trackers, no `ut_pex`, no
-  endgame, no rarest-first picking, no encryption (MSE/PE).
+- BitTorrent is v1 only: no v2/hybrid torrents, no WebSocket trackers, no encryption (MSE/PE —
+  the crypto surface has no RC4 or DH).
 - Webseed (BEP 19 `url-list`) is one HTTP connection per mirror: a piece the mirror fails three
   times is left to the swarm, `url-list` entries that are not http(s) are ignored, and a relative
   entry needs the `.torrent` to have been fetched from a URL (a local `.torrent` has no base). BEP
@@ -776,9 +787,11 @@ missing.
 
 ## Roadmap
 
-- Rarest-first piece picking and an endgame mode.
-- Rate limits (`--max-overall-download-limit`) and a JSON-RPC surface.
-- Windows/ARM Linux CI once the toolchain supports those targets reliably.
+What is actually open is [`docs/backlog.md`](docs/backlog.md), each item with the evidence that
+put it there. At 0.19.0 that is: B-40 (move to Blood 0.0.26 and refresh `package.lock`), the two
+TLS items blocked inside the toolchain (B-06 session resumption, B-33 client certificates and an
+explicit insecure switch — `tls.ClientConfig` has neither field), BitTorrent encryption MSE/PE
+(no RC4 or DH in `std.crypto`), B-19 Windows (Blood publishes no Windows toolchain) and BEP 17 `httpseeding`.
 
 ## Project layout
 
