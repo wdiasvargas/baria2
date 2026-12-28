@@ -98,6 +98,12 @@ phase lands with tests that prove the behaviour end to end.
   always goes through the proxy (a bypass entry is ignored; `--no-proxy` + `.onion` exits 2), and a
   torrent over any proxy is still refused (B-15). New `src/proxy.blood`; 40 suite checks + 7 unit
   tests (433 total).
+- B-35: JSON-RPC subset — `--enable-rpc`, `--rpc-listen-port` (6800), `--rpc-listen-all` and
+  `--rpc-secret`; HTTP POST JSON-RPC 2.0 with `aria2.addUri`, `tellStatus`, `getGlobalStat`,
+  `remove`, `forceRemove` and `getVersion` (token auth, 16-hex gids, aria2-style status strings).
+  A shared job board plus `download.run_tracked` publish progress and cancellation on a worker
+  pool, so accept/tellStatus never blocks a transfer. Subset limits: HTTP downloads only; no
+  XML-RPC, `system.*`, pause/seek, notifications or BitTorrent gids. 13 suite checks (438 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

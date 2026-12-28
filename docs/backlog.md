@@ -287,11 +287,18 @@ and bad CIDRs exit 2 at parse time and for the config keys. `.onion` always goes
 proxy is still refused (B-15). 40 suite checks (including a CONNECT log proving a bypassed host
 never reaches the proxy) plus 7 unit tests.
 
-### B-35 — A JSON-RPC subset for interoperability (P1, L)
-`aria2.addUri`, `aria2.tellStatus`, `aria2.pause`, `aria2.remove`, `aria2.getVersion` with
-`--rpc-secret`, enough for existing aria2 clients (AriaNg, rclone's aria2 backend, n8n nodes) to
-drive BARIA unchanged. That is the cheapest route to being usable as a component of the CTI
-platform instead of a thing invoked by hand; XML-RPC is deliberately out of scope.
+### B-35 — A JSON-RPC subset for interoperability (P1, L) — DONE (documented subset)
+
+`--enable-rpc` (default false), `--rpc-listen-port` (6800), `--rpc-listen-all` and `--rpc-secret`
+expose an HTTP POST JSON-RPC 2.0 endpoint. Implemented: `aria2.addUri` (16-hex gid, `dir`/`out`
+options, HTTP URIs), `aria2.tellStatus` (`status`, `totalLength`, `completedLength`,
+`downloadSpeed`, `connections`, `errorCode` as aria2 strings), `aria2.getGlobalStat`,
+`aria2.remove`/`forceRemove` and `aria2.getVersion`; the aria2 `token:<secret>` convention and
+JSON-RPC error codes (-32601 unknown method, -32700 malformed JSON, code 1 unauthorized) are
+honoured. A shared job board and `download.run_tracked` publish progress and cancellation on a
+worker pool, so accepting and answering status never blocks a transfer; a normal CLI run is
+unchanged. Out of scope in this subset, and documented in the README: XML-RPC, `system.*`,
+pause/seek/resume, notifications and BitTorrent gids. 13 suite checks.
 
 ### B-36 — Follow a URL that is a torrent (P2, S)
 `--follow-torrent` / `--follow-metalink`: when the response content type is
