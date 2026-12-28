@@ -1378,7 +1378,7 @@ kill -9 "$DL" 2>/dev/null
 wait "$DL" 2>/dev/null
 if [ -f "$WORK/k/f.bin.baria2" ] && [ -f "$WORK/k/f.bin.part" ]; then
   ok "control file and .part left behind"
-  PARTBEFORE=$(stat -f%z "$WORK/k/f.bin.part")
+  PARTBEFORE=$(stat -c %s "$WORK/k/f.bin.part" 2>/dev/null || stat -f%z "$WORK/k/f.bin.part")
   DONEBEFORE=$(awk '$1=="0"{print $4}' "$WORK/k/f.bin.baria2" 2>/dev/null)
   SEGS=$(awk '$1=="segments"{print $2}' "$WORK/k/f.bin.baria2" 2>/dev/null)
   # B-03: the plan is many small work units, and the control file has to record all of
@@ -1530,7 +1530,7 @@ fi
 say "== file policy (B-24) =="
 # The same URL mirrored twice into one directory must not destroy the first copy: aria2 keeps
 # it and writes name.1.ext, then name.2.ext.
-mtime_of() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1"; }
+mtime_of() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
 mkdir -p "$WORK/fp1"
 $BIN -q -x 1 -s 1 -d "$WORK/fp1" -o f.bin "$BASE/file.bin"
 expect_code "B-24: first download" 0 $?
