@@ -5,7 +5,9 @@ const NOFIND: u64 = 18446744073709551615
 /// `http.Socket` treats this as "wait without a deadline".
 const NO_DEADLINE: u64 = 18446744073709551615
 /// Per-read timeout: a stalled peer or tracker must fail, not hang.
-const READ_TIMEOUT_MS: u64 = 45000
+// Drop a silent connection after 15 s of no data and retry the remaining range on a
+// fresh connection; a 45 s stall ties up the whole download (B-04).
+const READ_TIMEOUT_MS: u64 = 15000
 
 /// Resolves `host` (IP literal or DNS name) and returns the first address that connects.
 /// TCP_NODELAY and SIGPIPE suppression are applied by `std.sys.Net.connect`.

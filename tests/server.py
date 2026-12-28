@@ -55,6 +55,7 @@ def build_body(size: int) -> bytes:
 AUTH_USER = "alice"
 AUTH_PASS = "s3cr3t"
 _auth_state = {}
+_slow_hits = {}
 _auth_lock = threading.Lock()
 _nonce_counter = [0]
 
@@ -224,6 +225,14 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/basic/") or path.startswith("/digest"):
             if not self._auth_ok(path):
                 return
+        if path.startswith("/slow-stall/") and self.command == "GET":
+            with _auth_lock:
+                first = not _slow_hits.get(path, False)
+                _slow_hits[path] = True
+            if first:
+                # Stall the first range past the client's 15 s read deadline; the retry
+                # (second request) must be served immediately.
+                time.sleep(30)
         self.delay = 0.0
         if "delay=" in query:
             try:
@@ -347,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
                 n = int(q.get("n", "3"))
             self._redirect(f"/hop?n={n - 1}" if n > 1 else "/file.bin")
             return
-        if path.startswith("/basic/") or path.startswith("/digest"):
+        if path.startswith("/slow-stall/") or path.startswith("/basic/") or path.startswith("/digest"):
             rng = self._parse_range()
             if rng is None:
                 self._send_body(0, len(BODY) - 1, 200, {"Accept-Ranges": "bytes"})

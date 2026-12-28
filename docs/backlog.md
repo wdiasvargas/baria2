@@ -34,10 +34,12 @@ work units and let a fixed pool pull from a shared queue, so a fast connection t
 segment queue in `download.blood` already is a shared counter, so this is a scheduling change, not
 an architectural one. Source: the onionRush review.
 
-### B-04 — Stall detection with requeue (P0, M)
+### B-04 — Stall detection with requeue (P0, M) — DONE
 A connection that stops receiving holds its segment until the read deadline (`READ_TIMEOUT_MS`,
 45 s). It should be dropped after a much shorter silence and the *remaining* range returned to the
-queue. Today one stuck peer costs the whole download up to 45 s.
+queue. Implemented: the read deadline is 15 s (was 45 s), so a silent connection is dropped and the
+remaining range retried on a fresh connection from its current offset. A suite case stalls the
+first range for 30 s and asserts the download recovers in ~16 s with the full content.
 
 ### B-05 — Jittered exponential backoff for download retries (P1, S)
 `worker.blood` retries with `25 + attempt * 50` ms, identical for every worker. With `-x 16` a

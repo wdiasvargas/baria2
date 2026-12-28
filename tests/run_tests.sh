@@ -582,6 +582,20 @@ expect_code "auth: --no-netrc refuses .netrc" 3 $?
 "$BIN" -q -d "$WORK/auth-bad" --http-user alice --http-passwd wrong "$BASE/basic/file.bin" >/dev/null 2>&1
 expect_code "auth: wrong password exits 3" 3 $?
 
+say "== Stall detection (B-04) =="
+mkdir -p "$WORK/auth-stall2"
+start_s=$(date +%s)
+"$BIN" -q -d "$WORK/auth-stall2" "$BASE/slow-stall/file.bin"
+code=$?
+elapsed_s=$(( $(date +%s) - start_s ))
+expect_code "B-04: stalled first range is dropped and retried" 0 $code
+if [ "$elapsed_s" -lt 25 ]; then
+  ok "B-04: stall dropped at 15s (took ${elapsed_s}s)"
+else
+  bad "B-04: stall took ${elapsed_s}s (expected < 25s)"
+fi
+cmp_hash "B-04: content after stall retry" "$WORK/auth-stall2/file.bin"
+
 say "== BitTorrent =="
 # Local seeder + HTTP tracker: deterministic swarm, no internet needed.
 TOR=$WORK/tor; mkdir -p "$TOR"

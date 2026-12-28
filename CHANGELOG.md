@@ -10,6 +10,9 @@ phase lands with tests that prove the behaviour end to end.
   `qop=auth`, `opaque`, stale-nonce retry), `.netrc` (`$NETRC`/`$HOME/.netrc`) with `--no-netrc`,
   CLI-over-file precedence, and exit 3 on failure. 12 new suite cases, including range-request
   downloads through the auth challenge.
+- B-04: drop a stalled connection after 15 s of silence and retry the remaining range on a
+  fresh connection (was a 45 s read deadline tying up the segment). 1 new suite case with a
+  30 s first-range stall: the download recovers in ~16 s with the full content.
 
 ## [0.17.0] - 2026-12-27
 
