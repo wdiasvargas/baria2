@@ -1,0 +1,97 @@
+namespace baria2.md5
+
+// The module's production path is `new`/`update`/`finish` (through `hex_finish` in
+// `checksum.verify`), so the tests use the same three calls instead of a convenience wrapper —
+// a helper only the tests reach is dead weight the linter flags.
+
+fn digest(data: [u8]) -> [u8; 16] {
+    let s = new()
+    update(mut s, data)
+    finish(mut s)
+}
+
+fn same(a: [u8; 16], b: [u8; 16]) -> bool {
+    let i: u64 = 0
+    while i < 16 {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// The RFC 1321 test suite, the acceptance criterion for the hand-written core.
+test "rfc 1321 vectors" {
+    assert hex(digest("")) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert hex(digest("abc")) == "900150983cd24fb0d6963f7d28e17f72"
+    assert hex(digest("message digest")) == "f96b697d7cb7938d525a2f31aaf161d0"
+    assert hex(digest("abcdefghijklmnopqrstuvwxyz")) == "c3fcd3d76192e4007dfb496cca67e13b"
+    assert hex(digest("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")) == "d174ab98d277d9f5a5611c2c9f419d9f"
+    assert hex(digest("12345678901234567890123456789012345678901234567890123456789012345678901234567890")) == "57edf4a22be3c955ac49da2e2107b67a"
+}
+
+fn pattern(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push((i * 31 + 7).to_u8())
+        i += 1
+    }
+    out
+}
+
+/// Byte-for-byte agreement with the stdlib's one-shot helper for every length that crosses a
+/// block boundary, short-pads and needs the extra padding block, 0..255.
+test "agrees with std.crypto.md5 for 0..255 bytes" {
+    let data = pattern(255)
+    let view = data.view_of()
+    let n: u64 = 0
+    while n <= 255 {
+        let mine = digest(view[0..n])
+        let their = std.crypto.md5(view[0..n])
+        assert same(mine, their)
+        n += 1
+    }
+}
+
+/// A multi-MiB stream fed at odd boundaries must equal the same bytes hashed at once: the
+/// incremental path cannot depend on where the caller splits.
+test "streams a multi-MiB body across odd chunk sizes" {
+    let size: u64 = 3145728 + 37
+    let data = pattern(size)
+    let view = data.view_of()
+    let whole = std.crypto.md5(view)
+
+    let cuts: [u64; 7] = [1, 63, 64, 65, 1000, 65537, 1048576]
+    let c: u64 = 0
+    while c < 7 {
+        let step = cuts[c]
+        let s = new()
+        let at: u64 = 0
+        while at < size {
+            let take = std.num.min(step, size - at)
+            update(mut s, view[at..at + take])
+            at += take
+        }
+        assert same(finish(mut s), whole)
+        c += 1
+    }
+}
+
+/// The byte counter is the message length; padding reads it, so off-by-one here shows up as a
+/// wrong digest only for cross-block lengths.
+test "the total counts every fed byte" {
+    let s = new()
+    update(mut s, "0123456789")
+    update(mut s, "abc")
+    update(mut s, "done!")
+    assert hex(finish(mut s)) == hex(std.crypto.md5("0123456789abcdone!"))
+}
+
+/// Between calls the buffer holds fewer than 64 bytes and the chaining words survive; a fresh
+/// state must not remember anything.
+test "a new state is independent" {
+    let one = new()
+    update(mut one, "junk")
+    let two = new()
+    assert hex(finish(mut two)) == "d41d8cd98f00b204e9800998ecf8427e"
+}

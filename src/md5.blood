@@ -1,0 +1,204 @@
+namespace baria2.md5
+
+// RFC 1321 MD5 with an incremental state.
+//
+// The installed Blood std only ships the one-shot `std.crypto.md5`/`md5_into`, so a
+// multi-gigabyte file had to be read whole before it could be hashed. This module keeps the
+// four chaining words, the byte count and a 64-byte block, exactly as the RFC describes, so a
+// caller can feed any number of chunks and finish once.
+
+const BLOCK: u64 = 64
+
+/// Digest length in bytes.
+pub const DIGEST_LEN: u64 = 16
+
+const INIT_A: u32 = 0x67452301
+const INIT_B: u32 = 0xefcdab89
+const INIT_C: u32 = 0x98badcfe
+const INIT_D: u32 = 0x10325476
+
+/// `T[i] = floor(abs(sin(i + 1)) * 2**32)`, the RFC's table.
+const K: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
+    0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+    0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+    0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+    0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+    0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
+    0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
+    0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+    0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+]
+
+/// Message-schedule rotation per step, four per round.
+const ROT: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+]
+
+pub struct State {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    /// bytes fed so far, buffered or already blocked
+    total: u64,
+    /// bytes currently in `buf` (always < 64 between calls)
+    fill: u64,
+    buf: [u8; 64],
+}
+
+pub fn new() -> State {
+    State {
+        a: INIT_A,
+        b: INIT_B,
+        c: INIT_C,
+        d: INIT_D,
+        total: 0,
+        fill: 0,
+        buf: [0u8; 64],
+    }
+}
+
+/// Modular 32-bit arithmetic is the whole algorithm; the default checked operators would trap on
+/// the first carried sum.
+@overflow(wrap)
+fn rotl(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+/// Mixes `buf` into the chaining words. Always consumes one full 64-byte block.
+@overflow(wrap)
+fn block(mut s: State) {
+    let m: [u32; 16] = [0u32; 16]
+    let i: u64 = 0
+    while i < 16 {
+        let at = i * 4
+        m[i] = s.buf[at].to_u32()
+            | (s.buf[at + 1].to_u32() << 8)
+            | (s.buf[at + 2].to_u32() << 16)
+            | (s.buf[at + 3].to_u32() << 24)
+        i += 1
+    }
+    let aa = s.a
+    let bb = s.b
+    let cc = s.c
+    let dd = s.d
+    let r: u64 = 0
+    while r < 64 {
+        let f: u32 = if r < 16 {
+            (s.b & s.c) | (~s.b & s.d)
+        } else if r < 32 {
+            (s.d & s.b) | (~s.d & s.c)
+        } else if r < 48 {
+            s.b ^ s.c ^ s.d
+        } else {
+            s.c ^ (s.b | ~s.d)
+        }
+        let g: u64 = if r < 16 {
+            r
+        } else if r < 32 {
+            (5 * r + 1) % 16
+        } else if r < 48 {
+            (3 * r + 5) % 16
+        } else {
+            (7 * r) % 16
+        }
+        let tmp = s.d
+        s.d = s.c
+        s.c = s.b
+        s.b = s.b + rotl(s.a + f + K[r] + m[g], ROT[r])
+        s.a = tmp
+        r += 1
+    }
+    s.a += aa
+    s.b += bb
+    s.c += cc
+    s.d += dd
+}
+
+/// Feeds `data` into the state. Any chunking works: the buffer is flushed whenever it fills.
+pub fn update(mut s: State, data: [u8]) {
+    s.total += data.len()
+    let i: u64 = 0
+    while i < data.len() {
+        let take = std.num.min(BLOCK - s.fill, data.len() - i)
+        let j: u64 = 0
+        while j < take {
+            s.buf[s.fill + j] = data[i + j]
+            j += 1
+        }
+        s.fill += take
+        i += take
+        if s.fill == BLOCK {
+            block(mut s)
+            s.fill = 0
+        }
+    }
+}
+
+/// Appends the RFC 1321 padding (0x80, zeros to 56 mod 64, the bit length little-endian) and
+/// returns the digest. The state is spent afterwards: feed a new one for another hash.
+pub fn finish(mut s: State) -> [u8; 16] {
+    let bits: u64 = s.total << 3
+    s.buf[s.fill] = 128
+    s.fill += 1
+    if s.fill > 56 {
+        while s.fill < BLOCK {
+            s.buf[s.fill] = 0
+            s.fill += 1
+        }
+        block(mut s)
+        s.fill = 0
+    }
+    while s.fill < 56 {
+        s.buf[s.fill] = 0
+        s.fill += 1
+    }
+    let i: u64 = 0
+    while i < 8 {
+        s.buf[56 + i] = ((bits >> (i * 8)) & 255).to_u8()
+        i += 1
+    }
+    block(mut s)
+
+    let out: [u8; 16] = [0u8; 16]
+    let w: u64 = 0
+    while w < 4 {
+        let v: u32 = if w == 0 { s.a } else if w == 1 { s.b } else if w == 2 { s.c } else { s.d }
+        let b: u64 = 0
+        while b < 4 {
+            out[w * 4 + b] = ((v >> (b * 8).to_u32()) & 255).to_u8()
+            b += 1
+        }
+        w += 1
+    }
+    out
+}
+
+/// Lowercase hex of a 16-byte digest.
+pub fn hex(d: [u8; 16]) -> str {
+    let alphabet = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32)
+    let i: u64 = 0
+    while i < 16 {
+        out.push_byte(alphabet.byte((d[i] / 16).to_u64()))
+        out.push_byte(alphabet.byte((d[i] % 16).to_u64()))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Hex of the digest and a spent state, for callers that do not need the raw bytes.
+pub fn hex_finish(mut s: State) -> str {
+    hex(finish(mut s))
+}

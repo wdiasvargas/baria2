@@ -22,9 +22,6 @@ fn bad(why: str) -> SumError {
     SumError { why: why.clone() }
 }
 
-/// md5 has no streaming implementation in the stdlib; read the file whole, but not blindly.
-const MD5_MAX_BYTES: u64 = 536870912
-
 fn hex_val(c: u8) -> i32 {
     if c >= 48 && c <= 57 { return (c - 48).to_i32() }
     if c >= 65 && c <= 70 { return (c - 55).to_i32() }
@@ -100,24 +97,8 @@ fn read_chunk(fd: std.os.Fd, at: u64, want: u64) -> Result<Vec<u8>, SumError> ne
     }
 }
 
-/// Reads the whole file (md5 path only).
-fn read_whole(fd: std.os.Fd, size: u64) -> Result<Vec<u8>, SumError> needs { std.sys.Fs } {
-    let out: Vec<u8> = Vec.with_capacity(size)
-    let at: u64 = 0
-    while at < size {
-        let want = std.num.min(1048576, size - at)
-        let chunk = read_chunk(fd, at, want)?
-        let i: u64 = 0
-        while i < chunk.len() {
-            out.push(chunk[i])
-            i += 1
-        }
-        at += want
-    }
-    .Ok(out)
-}
-
-/// Hashes the file at `path` and compares with the expected digest.
+/// Hashes the file at `path` in 1 MiB chunks (every algorithm streams: sha-1 and sha-256 through
+/// `std.crypto`, md5 through `baria2.md5`) and compares with the expected digest.
 pub fn verify(path: str, spec: Spec) -> Result<bool, SumError> needs { std.sys.Fs } {
     let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)?) } catch {
         _ => .Err(()),
@@ -171,18 +152,21 @@ pub fn verify(path: str, spec: Spec) -> Result<bool, SumError> needs { std.sys.F
             hex_of(std.crypto.Sha256.finish(mut h))
         }
         .Md5 => {
-            if size > MD5_MAX_BYTES {
-                std.sys.Fs.close_quiet(move fd)
-                return .Err(bad("md5 is read-whole in this build; file is over 512 MiB"))
-            }
-            let body = match read_whole(fd, size) {
-                .Ok(b) => b,
-                .Err(e) => {
-                    std.sys.Fs.close_quiet(move fd)
-                    return .Err(e)
+            let h = baria2.md5.new()
+            let at: u64 = 0
+            while at < size {
+                let want = std.num.min(1048576, size - at)
+                let chunk = match read_chunk(fd, at, want) {
+                    .Ok(c) => c,
+                    .Err(e) => {
+                        std.sys.Fs.close_quiet(move fd)
+                        return .Err(e)
+                    }
                 }
+                baria2.md5.update(mut h, chunk.view_of())
+                at += want
             }
-            hex_of(std.crypto.md5(body.view_of()))
+            baria2.md5.hex_finish(mut h)
         }
     }
     std.sys.Fs.close_quiet(move fd)

@@ -36,6 +36,7 @@ torrent path can reuse the same transport, progress and exit-code rules.
 | `batch.blood` | Input-file dialect: entries, mirrors, per-entry options |
 | `udptracker.blood` | BEP 15: connect handshake, announce, peer decoding |
 | `checksum.blood` | `--checksum` spec parsing and chunked digest verification |
+| `md5.blood` | Incremental RFC 1321 MD5 state (the std only ships a one-shot `md5`) |
 | `limit.blood` | Token buckets for the four aria2 rate-limit flags |
 | `download.blood` | Queue with `-j` concurrency over entries, checkpointing, rename and cleanup |
 | `bencode.blood` | Bencode decoder that keeps byte spans, plus a minimal encoder |

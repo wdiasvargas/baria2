@@ -378,7 +378,10 @@ code reports the first failure and every other entry still completes.
 Checksums follow aria2's syntax (`--checksum=sha-256=…`) and apply per download; in a batch
 file each entry can carry its own `checksum=` line. The digest is computed over the finished
 file in 1 MiB chunks (constant memory), and a mismatch deletes the payload — a wrong file left
-on disk is worse than no file.
+on disk is worse than no file. All three types stream: `sha-1` and `sha-256` through
+`std.crypto`, and `md5` through the project's own incremental RFC 1321 state (`src/md5.blood`),
+because the installed Blood std only ships a one-shot `std.crypto.md5` — so a multi-gigabyte
+file is hashed without ever being read whole.
 
 `--check-integrity` makes the check the whole job: it hashes what is already on disk and exits
 without a byte of transfer. For a URL or a plain path the target is the output file (or its
@@ -578,8 +581,6 @@ missing.
 - The JSON-RPC surface (`--enable-rpc`) is a subset: `aria2.addUri`, `aria2.tellStatus`,
   `aria2.getGlobalStat`, `aria2.remove`, `aria2.forceRemove`, `aria2.getVersion`, HTTP
   downloads only. No XML-RPC, `system.*`, pause/seek, notifications or BitTorrent gids.
-- `md5` verification reads the file whole in this build (sha-1 and sha-256 stream in 1 MiB
-  chunks), so it is refused above 512 MiB.
 - Real-swarm behaviour depends on peers actually being reachable; a lookup can return dozens
   of peers that are all behind NAT.
 
