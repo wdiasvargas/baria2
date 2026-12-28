@@ -43,6 +43,17 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
 }
 
 fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    // B-25: --log is opened once before anything transfers, so a path that cannot be written
+    // fails the run (exit 9, the write/disk code) instead of quietly losing every record.
+    match cfg.log.clone() {
+        .Some(path) => {
+            if !baria2.runlog.writable(path.clone()) {
+                std.sys.Stdio.eprintln("baria2: cannot write --log '${path}'")
+                return 9u8
+            }
+        }
+        .None => {}
+    }
     // A SOCKS proxy carries TCP only, so BitTorrent (DHT/udp/peers) would bypass it:
     // refuse a torrent over --socks instead of leaking (B-15).
     let first_url = if cfg.urls.len() > 0 { cfg.urls[0].clone() } else { "".clone() }

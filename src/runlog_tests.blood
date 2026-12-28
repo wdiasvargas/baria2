@@ -1,0 +1,45 @@
+namespace baria2.runlog
+
+/// The machine-readable record is the contract a cron job or supervisor parses: fixed keys,
+/// integers only, one line, and `status` first so `tail -1` reads naturally.
+test "a complete record carries the byte counts and no error" {
+    let line = json_line("complete", 5242880, 5242880, 0, 0, Option.None)
+    assert line == "{\"status\":\"complete\",\"bytes\":5242880,\"total\":5242880,\"speed\":0,\"connections\":0,\"percent\":100}\n"
+}
+
+test "an error record appends the exit code" {
+    let line = json_line("error", 1024, 4096, 900, 2, Option.Some(7))
+    assert line == "{\"status\":\"error\",\"bytes\":1024,\"total\":4096,\"speed\":900,\"connections\":2,\"percent\":25,\"error\":7}\n"
+}
+
+/// Percent is floor and capped, and an unknown length is 0 rather than 100: a supervisor must
+/// not read a missing Content-Length as a finished transfer.
+test "percent is floor, capped, and unknown length is zero" {
+    assert percent(0, 0) == 0
+    assert percent(10, 0) == 0
+    assert percent(0, 200) == 0
+    assert percent(1, 3) == 33
+    assert percent(199, 200) == 99
+    assert percent(200, 200) == 100
+    assert percent(300, 200) == 100
+}
+
+/// The human half of a record is the log's readable line: status, percent, sizes, speed, conns.
+test "the human summary line mirrors the json numbers" {
+    assert human("active", 1024, 4096, 2048, 3) == "baria2: active(25%) 1.0 KiB/4.0 KiB 2.0 KiB/s conns=3"
+}
+
+/// The log is append-only: two records leave four lines, never a rewrite, so a run's trace
+/// survives until someone removes the file.
+test "records append to the log and never rewrite it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/run.log", b"")?
+        record("/run.log", "active", 1, 4, 3, 1, Option.None)
+        record("/run.log", "complete", 4, 4, 0, 0, Option.None)
+        let text = std.sys.Fs.read_text("/run.log")?
+        assert text.lines().len() == 4
+        assert text.contains("\"status\":\"active\"")
+        assert text.contains("\"status\":\"complete\"")
+        assert writable("/run.log")
+    }
+}
