@@ -18,6 +18,7 @@ RPC_SRV=""
 B35_OFF_PID=""
 V6_SRV=""
 NNTP_PID=""
+NNTP_PIDS=""
 
 say() { printf '%s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); say "  ok   $*"; }
@@ -42,6 +43,7 @@ cleanup() {
   [ -n "${V6_SRV:-}" ] && kill "$V6_SRV" 2>/dev/null
   [ -n "${B26_SRV:-}" ] && kill "$B26_SRV" 2>/dev/null
   [ -n "${NNTP_PID:-}" ] && kill "$NNTP_PID" 2>/dev/null
+  for p in ${NNTP_PIDS:-}; do kill "$p" 2>/dev/null; done
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -329,11 +331,13 @@ CNF
   kill "$TLSSRV" 2>/dev/null
 fi
 
-# B-38: NNTP/NZB. The fixture is a deterministic yEnc-encoded payload behind implicit TLS,
-# with RFC 4643 auth, dot-stuffing, a 430 article and a one-shot truncated article for
-# resume. Counters in stats.json prove the connection pool from the server's side.
+# B-38: NNTP/NZB. The fixture is a deterministic yEnc-encoded payload behind TLS, with
+# RFC 4643 auth, dot-stuffing, a 430 article and a one-shot truncated article for resume.
+# Counters in stats.json prove the connection pool, the STARTTLS upgrade and the pipeline
+# depth from the server's side; the same process can serve the NZB over HTTP(S).
 if [ -n "$TLSPY" ] && [ -f "$TLS/ca.pem" ]; then
   nntp_stat() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2],0))' "$1" "$2"; }
+  nntp_by_id() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("bodies_by_id",{}).get(sys.argv[2],0))' "$1" "$2"; }
   start_nntp() { # dir [extra fixture args...]
     local dir=$1
     shift
@@ -341,14 +345,22 @@ if [ -n "$TLSPY" ] && [ -f "$TLS/ca.pem" ]; then
     "$TLSPY" tests/nntp_server.py --port "$NNTPPORT" --cert "$TLS/srv.pem" --key "$TLS/srv.key" \
       --user baria2 --pass s3cret \
       --nzb-out "$dir/good.nzb" --nzb-missing-out "$dir/missing.nzb" \
+      --nzb-pipelined-out "$dir/pipelined.nzb" --nzb-broken-out "$dir/broken.nzb" \
       --expect-out "$dir/expected.bin" --stats-out "$dir/stats.json" "$@" \
       >"$dir/server.log" 2>&1 &
     NNTP_PID=$!
+    NNTP_PIDS="$NNTP_PIDS $NNTP_PID"
     for _ in $(seq 1 60); do
       [ -s "$dir/stats.json" ] && break
       sleep 0.1
     done
     sleep 0.2
+  }
+  wait_http() { # port
+    for _ in $(seq 1 40); do
+      curl -sS -o /dev/null "http://127.0.0.1:$1/absent.nzb" 2>/dev/null && break
+      sleep 0.1
+    done
   }
 
   say "== NNTP / NZB (B-38) =="
@@ -377,8 +389,15 @@ if [ -n "$TLSPY" ] && [ -f "$TLS/ca.pem" ]; then
   else
     bad "B-38: pool ignored --nntp-connections=2 (server saw $NT_CONNS connections, max $NT_MAX)"
   fi
+  # The default is strictly sequential: one BODY in flight per connection.
+  NT_PIPE=$(nntp_stat "$NT/stats.json" pipelined_max)
+  if [ "$NT_PIPE" -le 1 ]; then
+    ok "B-38: default pipeline sends one BODY at a time (pipelined_max=$NT_PIPE)"
+  else
+    bad "B-38: default run pipelined $NT_PIPE commands"
+  fi
 
-  # The positional form is the documented convenience for `--nzb=`.
+  # The positional form is the documented convenience for `--nzb=` (path and URL).
   $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
     --ca-certificate="$TLS/ca.pem" -d "$NT/out2" -o got.bin "$NT/good.nzb"
   expect_code "B-38: positional FILE.nzb" 0 $?
@@ -437,6 +456,310 @@ if [ -n "$TLSPY" ] && [ -f "$TLS/ca.pem" ]; then
   else
     bad "B-38: resumed file differs"
   fi
+  kill "$NNTP_PID" 2>/dev/null
+
+  # -- phase 1: the NZB itself may come over HTTP(S), through the project's HTTP plumbing.
+  say "== B-38 phase 1: NZB over HTTP(S) =="
+  NT5="$WORK/nntp5"
+  mkdir -p "$NT5"
+  HTTPPORT=$(free_port)
+  start_nntp "$NT5" --http-port "$HTTPPORT"
+  wait_http "$HTTPPORT"
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --ca-certificate="$TLS/ca.pem" -d "$NT5/out" -o got.bin --nzb="http://127.0.0.1:$HTTPPORT/good.nzb"
+  expect_code "B-38: NZB fetched over HTTP (--nzb=URL)" 0 $?
+  if cmp -s "$NT5/out/got.bin" "$NT5/expected.bin"; then
+    ok "B-38: HTTP-fetched NZB produced a byte-exact file"
+  else
+    bad "B-38: HTTP-fetched NZB differs from the decoded payload"
+  fi
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --ca-certificate="$TLS/ca.pem" -d "$NT5/out2" -o got.bin "http://127.0.0.1:$HTTPPORT/good.nzb"
+  expect_code "B-38: positional URL.nzb" 0 $?
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --ca-certificate="$TLS/ca.pem" -d "$NT5/out3" -o got.bin \
+    --nzb="http://127.0.0.1:$HTTPPORT/redirect.nzb"
+  expect_code "B-38: NZB URL 302 followed" 0 $?
+  if cmp -s "$NT5/out3/got.bin" "$NT5/expected.bin"; then
+    ok "B-38: redirected NZB is byte-exact"
+  else
+    bad "B-38: redirected NZB differs"
+  fi
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --ca-certificate="$TLS/ca.pem" -d "$NT5/out4" -o got.bin \
+    --nzb="http://127.0.0.1:$HTTPPORT/absent.nzb" >/dev/null 2>&1
+  expect_code "B-38: NZB URL 404 fails (exit 3)" 3 $?
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --ca-certificate="$TLS/ca.pem" -d "$NT5/out5" -o got.bin \
+    --nzb="http://127.0.0.1:$HTTPPORT/broken.nzb" >/dev/null 2>&1
+  expect_code "B-38: a URL body that is not an NZB fails (exit 2)" 2 $?
+  kill "$NNTP_PID" 2>/dev/null
+
+  # Basic auth on the NZB fetch: --http-user/--http-passwd, not the NNTP credentials.
+  NT6="$WORK/nntp6"
+  mkdir -p "$NT6"
+  HTTPPORT=$(free_port)
+  start_nntp "$NT6" --http-port "$HTTPPORT" --http-user mirror --http-pass n3t
+  wait_http "$HTTPPORT"
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --ca-certificate="$TLS/ca.pem" -d "$NT6/out" -o got.bin \
+    --nzb="http://127.0.0.1:$HTTPPORT/good.nzb" >/dev/null 2>&1
+  expect_code "B-38: NZB URL needs credentials (exit 3)" 3 $?
+  if [ "$(nntp_stat "$NT6/stats.json" http_401)" -ge 1 ]; then
+    ok "B-38: the HTTP fixture recorded the 401 challenge"
+  else
+    bad "B-38: no 401 was recorded for the unauthenticated NZB fetch"
+  fi
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --http-user=mirror --http-passwd=n3t --ca-certificate="$TLS/ca.pem" \
+    -d "$NT6/out2" -o got.bin --nzb="http://127.0.0.1:$HTTPPORT/good.nzb"
+  expect_code "B-38: NZB URL with --http-user/--http-passwd" 0 $?
+  if cmp -s "$NT6/out2/got.bin" "$NT6/expected.bin"; then
+    ok "B-38: authenticated NZB fetch is byte-exact"
+  else
+    bad "B-38: authenticated NZB fetch differs"
+  fi
+  kill "$NNTP_PID" 2>/dev/null
+
+  # HTTPS: the same NZB fetch over TLS, proving --ca-certificate and the CA policy apply.
+  NT7="$WORK/nntp7"
+  mkdir -p "$NT7"
+  HTTPSPORT=$(free_port)
+  start_nntp "$NT7" --https-port "$HTTPSPORT"
+  for _ in $(seq 1 40); do
+    curl -sS --cacert "$TLS/ca.pem" -o /dev/null "https://localhost:$HTTPSPORT/absent.nzb" 2>/dev/null && break
+    sleep 0.1
+  done
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --ca-certificate="$TLS/ca.pem" -d "$NT7/out" -o got.bin \
+    --nzb="https://localhost:$HTTPSPORT/good.nzb"
+  expect_code "B-38: NZB fetched over HTTPS" 0 $?
+  if cmp -s "$NT7/out/got.bin" "$NT7/expected.bin"; then
+    ok "B-38: HTTPS-fetched NZB is byte-exact"
+  else
+    bad "B-38: HTTPS-fetched NZB differs"
+  fi
+  kill "$NNTP_PID" 2>/dev/null
+
+  # -- phase 2: STARTTLS on the plain port (RFC 4642), then AUTHINFO as usual.
+  say "== B-38 phase 2: STARTTLS =="
+  NT8="$WORK/nntp8"
+  mkdir -p "$NT8"
+  start_nntp "$NT8" --starttls
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-starttls --nntp-user=baria2 --nntp-pass=s3cret \
+    --nntp-connections=2 --ca-certificate="$TLS/ca.pem" -d "$NT8/out" -o got.bin --nzb="$NT8/good.nzb"
+  expect_code "B-38: download over STARTTLS" 0 $?
+  if cmp -s "$NT8/out/got.bin" "$NT8/expected.bin"; then
+    ok "B-38: STARTTLS run is byte-exact"
+  else
+    bad "B-38: STARTTLS run differs"
+  fi
+  if [ "$(nntp_stat "$NT8/stats.json" starttls)" -ge 2 ]; then
+    ok "B-38: both pooled connections were upgraded by STARTTLS"
+  else
+    bad "B-38: STARTTLS upgrades were $(nntp_stat "$NT8/stats.json" starttls), wanted 2"
+  fi
+  if [ "$(nntp_stat "$NT8/stats.json" auth_failures)" -eq 0 ]; then
+    ok "B-38: AUTHINFO succeeded over STARTTLS"
+  else
+    bad "B-38: AUTHINFO failed over STARTTLS"
+  fi
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-starttls --nntp-user=baria2 --nntp-pass=wrong \
+    --ca-certificate="$TLS/ca.pem" -d "$NT8/out2" -o got.bin --nzb="$NT8/good.nzb" >/dev/null 2>&1
+  expect_code "B-38: AUTHINFO rejected over STARTTLS (exit 6)" 6 $?
+  kill "$NNTP_PID" 2>/dev/null
+
+  # A provider without a written port defaults to 119 once STARTTLS is on. Nothing listens
+  # there, so the dial is refused and the message has to name the port it used.
+  $BIN --nntp-starttls --nntp-server="127.0.0.1" --max-tries=1 \
+    -d "$NT8/out3" -o got.bin --nzb="$NT8/good.nzb" >"$WORK/nntp8/port.out" 2>&1
+  expect_code "B-38: STARTTLS provider without a port is unreachable" 6 $?
+  if grep -q "127.0.0.1:119" "$WORK/nntp8/port.out"; then
+    ok "B-38: --nntp-starttls defaulted the provider to port 119"
+  else
+    bad "B-38: STARTTLS default port was not 119 ($(head -1 "$WORK/nntp8/port.out"))"
+  fi
+
+  NT9="$WORK/nntp9"
+  mkdir -p "$NT9"
+  start_nntp "$NT9" --starttls --refuse-starttls 454
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-starttls --nntp-user=baria2 --nntp-pass=s3cret \
+    --ca-certificate="$TLS/ca.pem" -d "$NT9/out" -o got.bin --nzb="$NT9/good.nzb" >/dev/null 2>&1
+  expect_code "B-38: STARTTLS 454 fails cleanly (exit 6)" 6 $?
+  kill "$NNTP_PID" 2>/dev/null
+
+  NT10="$WORK/nntp10"
+  mkdir -p "$NT10"
+  start_nntp "$NT10" --starttls --refuse-starttls 500
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-starttls --nntp-user=baria2 --nntp-pass=s3cret \
+    --ca-certificate="$TLS/ca.pem" -d "$NT10/out" -o got.bin --nzb="$NT10/good.nzb" >/dev/null 2>&1
+  expect_code "B-38: STARTTLS 500 fails cleanly (exit 6)" 6 $?
+  kill "$NNTP_PID" 2>/dev/null
+
+  # -- phase 3: pipelined BODY commands.
+  say "== B-38 phase 3: command pipelining =="
+  NT11="$WORK/nntp11"
+  mkdir -p "$NT11"
+  start_nntp "$NT11"
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --nntp-connections=1 --nntp-pipeline=4 --ca-certificate="$TLS/ca.pem" \
+    -d "$NT11/out" -o got.bin --nzb="$NT11/good.nzb"
+  expect_code "B-38: pipelined NZB download" 0 $?
+  if cmp -s "$NT11/out/got.bin" "$NT11/expected.bin"; then
+    ok "B-38: pipelined run is byte-exact"
+  else
+    bad "B-38: pipelined run differs"
+  fi
+  NT_PIPE=$(nntp_stat "$NT11/stats.json" pipelined_max)
+  if [ "$NT_PIPE" -gt 1 ]; then
+    ok "B-38: --nntp-pipeline=4 kept $NT_PIPE BODY commands in flight"
+  else
+    bad "B-38: pipelining never had more than one command in flight ($NT_PIPE)"
+  fi
+  kill "$NNTP_PID" 2>/dev/null
+
+  # --nntp-pipeline=0 is the documented spelling of "strictly sequential".
+  NT13="$WORK/nntp13"
+  mkdir -p "$NT13"
+  start_nntp "$NT13"
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --nntp-connections=1 --nntp-pipeline=0 --ca-certificate="$TLS/ca.pem" \
+    -d "$NT13/out" -o got.bin --nzb="$NT13/good.nzb"
+  expect_code "B-38: --nntp-pipeline=0 downloads sequentially" 0 $?
+  if cmp -s "$NT13/out/got.bin" "$NT13/expected.bin" \
+     && [ "$(nntp_stat "$NT13/stats.json" pipelined_max)" -le 1 ]; then
+    ok "B-38: --nntp-pipeline=0 kept one BODY in flight and stayed byte-exact"
+  else
+    bad "B-38: --nntp-pipeline=0 did not behave sequentially"
+  fi
+  kill "$NNTP_PID" 2>/dev/null
+
+  # One 430 inside a pipeline must not desync the stream: the other articles still land at
+  # their own offsets and the hole stays zero, then the run fails with exit 3.
+  NT12="$WORK/nntp12"
+  mkdir -p "$NT12"
+  start_nntp "$NT12"
+  $BIN -q --nntp-server="127.0.0.1:$NNTPPORT" --nntp-user=baria2 --nntp-pass=s3cret \
+    --nntp-connections=1 --nntp-pipeline=8 --max-tries=1 --ca-certificate="$TLS/ca.pem" \
+    -d "$NT12/out" -o got.bin --nzb="$NT12/pipelined.nzb" >/dev/null 2>&1
+  expect_code "B-38: 430 inside the pipeline fails the run (exit 3)" 3 $?
+  if python3 tests/nntp_pipelined_check.py "$NT12/out/got.bin.part" "$NT12/expected.bin" "$NT12/pipelined.nzb" >"$WORK/nntp12/check.log" 2>&1; then
+    ok "B-38: pipelined 430 left every other article at its own offset ($(cat "$WORK/nntp12/check.log"))"
+  else
+    bad "B-38: pipelined 430 desynced the stream ($(cat "$WORK/nntp12/check.log"))"
+  fi
+  kill "$NNTP_PID" 2>/dev/null
+
+  # -- phase 4: failover across providers, with per-provider credentials.
+  say "== B-38 phase 4: multi-provider failover =="
+  NTA="$WORK/nntp-a"
+  NTB="$WORK/nntp-b"
+  mkdir -p "$NTA" "$NTB"
+  start_nntp "$NTA" --user "" --pass "" --hide-id "part2@baria2.test"
+  PORA=$NNTPPORT
+  start_nntp "$NTB" --user alt --pass other
+  PORB=$NNTPPORT
+  $BIN -q --nntp-server="127.0.0.1:$PORA" \
+    --nntp-server="127.0.0.1:$PORB#alt:other" --nntp-connections=1 --max-tries=1 \
+    --ca-certificate="$TLS/ca.pem" -d "$NTA/out" -o got.bin --nzb="$NTA/good.nzb"
+  expect_code "B-38: 430 on provider 1 fetched from provider 2" 0 $?
+  if cmp -s "$NTA/out/got.bin" "$NTA/expected.bin"; then
+    ok "B-38: failover run is byte-exact"
+  else
+    bad "B-38: failover run differs"
+  fi
+  if [ "$(nntp_stat "$NTA/stats.json" missing_bodies)" -eq 1 ] \
+     && [ "$(nntp_by_id "$NTB/stats.json" "part2@baria2.test")" -eq 1 ] \
+     && [ "$(nntp_stat "$NTB/stats.json" bodies)" -eq 1 ]; then
+    ok "B-38: provider 1 stayed primary and provider 2 served only the missing article"
+  else
+    bad "B-38: failover did not move the article to provider 2 (A missing=$(nntp_stat "$NTA/stats.json" missing_bodies), B bodies=$(nntp_stat "$NTB/stats.json" bodies))"
+  fi
+  kill "$NNTP_PID" 2>/dev/null
+
+  # Every provider answers 430: exit 3, not the network code. Fresh directories, so the
+  # counters read below belong to this pair only.
+  NTC="$WORK/nntp-c1"
+  NTD="$WORK/nntp-c2"
+  mkdir -p "$NTC" "$NTD"
+  start_nntp "$NTC" --user "" --pass "" --hide-id "part2@baria2.test"
+  PORC=$NNTPPORT
+  start_nntp "$NTD" --user "" --pass "" --hide-id "part2@baria2.test"
+  PORD=$NNTPPORT
+  $BIN -q --nntp-server="127.0.0.1:$PORC" --nntp-server="127.0.0.1:$PORD" \
+    --nntp-connections=1 --max-tries=1 --ca-certificate="$TLS/ca.pem" \
+    -d "$NTC/out2" -o got.bin --nzb="$NTC/good.nzb" >/dev/null 2>&1
+  expect_code "B-38: 430 on every provider (exit 3)" 3 $?
+  if [ "$(nntp_stat "$NTC/stats.json" missing_bodies)" -ge 1 ] \
+     && [ "$(nntp_stat "$NTD/stats.json" missing_bodies)" -ge 1 ]; then
+    ok "B-38: both providers were asked for the missing article"
+  else
+    bad "B-38: the second provider was never asked after provider 1 said 430"
+  fi
+  kill "$NNTP_PID" 2>/dev/null
+
+  # No provider answers at all: exit 6 (both ports are free, so both dials are refused).
+  DEAD1=$(free_port)
+  DEAD2=$(free_port)
+  $BIN -q --nntp-server="127.0.0.1:$DEAD1" --nntp-server="127.0.0.1:$DEAD2" \
+    --max-tries=1 -d "$NTB/out2" -o got.bin --nzb="$NTB/good.nzb" >/dev/null 2>&1
+  expect_code "B-38: every provider unreachable (exit 6)" 6 $?
+
+  # A single provider still behaves exactly like the MVP: one flag, no credentials syntax.
+  start_nntp "$NTB"
+  PORB=$NNTPPORT
+  $BIN -q --nntp-server="127.0.0.1:$PORB" --nntp-user=baria2 --nntp-pass=s3cret \
+    --nntp-connections=2 --ca-certificate="$TLS/ca.pem" \
+    -d "$NTB/out3" -o one.bin --nzb="$NTB/missing.nzb" >/dev/null 2>&1
+  expect_code "B-38: single provider keeps the MVP exit code (exit 3)" 3 $?
+  kill "$NNTP_PID" 2>/dev/null
+
+  # More than four providers, and a provider spec without credentials: both are exit 2.
+  $BIN -q --nntp-server=a:563 --nntp-server=b:563 --nntp-server=c:563 \
+    --nntp-server=d:563 --nntp-server=e:563 -d "$NTA/out4" -o x.bin \
+    --nzb="$NTA/good.nzb" >/dev/null 2>&1
+  expect_code "B-38: more than 4 providers refused (exit 2)" 2 $?
+  $BIN -q --nntp-server="news.example.net#nouser" -d "$NTA/out5" -o x.bin \
+    --nzb="$NTA/good.nzb" >/dev/null 2>&1
+  expect_code "B-38: '#' without USER:PASS refused (exit 2)" 2 $?
+
+  # -- phase 5: credentials and providers from the environment.
+  say "== B-38 phase 5: environment =="
+  NTC="$WORK/nntp-c"
+  mkdir -p "$NTC"
+  start_nntp "$NTC"
+  PORA=$NNTPPORT
+  BARIA2_NNTP_SERVER="127.0.0.1:$PORA" BARIA2_NNTP_USER=baria2 BARIA2_NNTP_PASS=s3cret \
+    $BIN -q --ca-certificate="$TLS/ca.pem" -d "$NTC/out" -o got.bin --nzb="$NTC/good.nzb"
+  expect_code "B-38: provider and credentials from the environment" 0 $?
+  if cmp -s "$NTC/out/got.bin" "$NTC/expected.bin"; then
+    ok "B-38: env-provided provider is byte-exact"
+  else
+    bad "B-38: env-provided provider differs"
+  fi
+  # Flag > env: a dead BARIA2_NNTP_SERVER must not beat --nntp-server.
+  BARIA2_NNTP_SERVER="127.0.0.1:$DEAD1" BARIA2_NNTP_USER=baria2 BARIA2_NNTP_PASS=s3cret \
+    $BIN -q --nntp-server="127.0.0.1:$PORA" --ca-certificate="$TLS/ca.pem" \
+    -d "$NTC/out2" -o got.bin --nzb="$NTC/good.nzb"
+  expect_code "B-38: --nntp-server wins over BARIA2_NNTP_SERVER" 0 $?
+  # Config file > env: the same, with ~/.baria2.toml holding the provider.
+  CHOME="$WORK/nntp-c/home"
+  mkdir -p "$CHOME"
+  printf 'nntp-server = "127.0.0.1:%s"\n' "$PORA" > "$CHOME/.baria2.toml"
+  BARIA2_NNTP_SERVER="127.0.0.1:$DEAD2" BARIA2_NNTP_USER=baria2 BARIA2_NNTP_PASS=s3cret \
+    HOME="$CHOME" $BIN -q --ca-certificate="$TLS/ca.pem" \
+    -d "$NTC/out3" -o got.bin --nzb="$NTC/good.nzb"
+  expect_code "B-38: config file wins over BARIA2_NNTP_SERVER" 0 $?
+  # And the credentials alone come from the environment when no flag/config names them.
+  BARIA2_NNTP_USER=baria2 BARIA2_NNTP_PASS=s3cret \
+    $BIN -q --nntp-server="127.0.0.1:$PORA" --ca-certificate="$TLS/ca.pem" \
+    -d "$NTC/out4" -o got.bin --nzb="$NTC/good.nzb"
+  expect_code "B-38: BARIA2_NNTP_USER/_PASS feed AUTHINFO" 0 $?
+  # A wrong env password is still a failure, so the values are really used.
+  BARIA2_NNTP_USER=baria2 BARIA2_NNTP_PASS=wrong \
+    $BIN -q --nntp-server="127.0.0.1:$PORA" --ca-certificate="$TLS/ca.pem" \
+    -d "$NTC/out5" -o got.bin --nzb="$NTC/good.nzb" >/dev/null 2>&1
+  expect_code "B-38: a wrong BARIA2_NNTP_PASS fails (exit 6)" 6 $?
   kill "$NNTP_PID" 2>/dev/null
 else
   say "  skip B-38 NNTP: needs an OpenSSL 3 python (TLS 1.3) and the suite's test certificate"
