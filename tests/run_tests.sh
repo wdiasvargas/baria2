@@ -408,6 +408,70 @@ $BIN -q -i "$WORK/ckc.txt" >/dev/null 2>&1
 expect_code "batch entry checksum fails (32)" 32 $?
 if [ -e "$WORK/ck6/bad.bin" ]; then bad "batch mismatch left the file"; else ok "batch mismatch removed the file"; fi
 
+say "== streaming md5 (B-21) =="
+# The incremental core's equality with the stdlib's one-shot md5 is proven directly: the RFC
+# vectors, every length 0..255 and a 3 MiB body fed at odd boundaries. The suite then proves
+# --checksum=md5 lands on that path: a normal download still verifies, a wrong digest still
+# exits 32, and a file past the old 512 MiB ceiling is hashed instead of refused.
+B21_BLOOD=${BLOOD:-$HOME/.blood/bin/blood}
+if [ -x "$B21_BLOOD" ]; then
+  for b21_case in "rfc 1321 vectors" "agrees with std.crypto.md5 for 0..255 bytes" "streams a multi-MiB body across odd chunk sizes"; do
+    if "$B21_BLOOD" test "baria2.md5.${b21_case}" --engine native > "$WORK/b21-unit.log" 2>&1; then
+      ok "B-21: ${b21_case}"
+    else
+      bad "B-21: ${b21_case}"
+      tail -n 4 "$WORK/b21-unit.log" | sed 's/^/       /'
+    fi
+  done
+else
+  say "  skip B-21 md5 unit tests: no blood toolchain at $B21_BLOOD"
+fi
+
+BADMD5="00000000000000000000000000000000"
+$BIN -q -d "$WORK/ck7" --checksum=md5="$BADMD5" "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-21: a wrong md5 on a normal download exits 32" 32 $?
+if [ -e "$WORK/ck7/file.bin" ]; then bad "B-21: the md5-mismatched file was left"; else ok "B-21: the md5-mismatched file was removed"; fi
+
+# Past the old ceiling: a 600 MiB sparse file (python writes it with truncate, so the suite
+# costs no disk) must hash in the same 1 MiB loop sha-1/sha-256 use. The elapsed time is
+# reported: it is a few seconds, which is why a full >512 MiB case fits in the suite.
+SPARSE="$WORK/sparse.bin"
+SPARSE_MD5=$(python3 - "$SPARSE" <<'PY'
+import hashlib, sys
+path = sys.argv[1]
+size = 600 * 1024 * 1024
+with open(path, "wb") as f:
+    f.truncate(size)
+h = hashlib.md5()
+left = size
+with open(path, "rb") as f:
+    while left:
+        chunk = f.read(min(8 << 20, left))
+        h.update(chunk)
+        left -= len(chunk)
+print(h.hexdigest())
+PY
+)
+B21_T0=$SECONDS
+$BIN -q --check-integrity=true --checksum=md5="$SPARSE_MD5" "$SPARSE" > "$WORK/b21-sparse.log" 2>&1
+B21_CODE=$?
+B21_DT=$((SECONDS - B21_T0))
+expect_code "B-21: a 600 MiB sparse file hashes and verifies (was refused above 512 MiB)" 0 $B21_CODE
+if grep -qi "over 512 MiB" "$WORK/b21-sparse.log"; then
+  bad "B-21: the read-whole size refusal is still on the md5 path"
+else
+  ok "B-21: no size refusal on the md5 path"
+fi
+say "       600 MiB md5 took ${B21_DT}s"
+$BIN -q --check-integrity=true --checksum=md5="$BADMD5" "$SPARSE" >/dev/null 2>&1
+expect_code "B-21: the same 600 MiB file with a wrong md5 is 32, not a refusal" 32 $?
+
+# sha-1 and sha-256 keep their own streaming path and exit codes.
+$BIN -q --check-integrity=true --checksum=sha-256="$REF256" "$WORK/ref.bin" >/dev/null 2>&1
+expect_code "B-21: sha-256 verify-only is unchanged" 0 $?
+$BIN -q -d "$WORK/ck8" --checksum=sha-1="0000000000000000000000000000000000000000" "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-21: a wrong sha-1 still exits 32" 32 $?
+
 say "== chunked upload =="
 python3 tests/upload_server.py --port 49360 --header-log "$WORK/uhdr.log" > "$WORK/up.log" 2>&1 &
 UPJOB=$!
