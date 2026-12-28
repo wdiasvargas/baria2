@@ -28,6 +28,8 @@ for by hand.
 - ~5.1k lines of Blood across 19 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
+- Usenet (MVP): local `.nzb`, one NNTP provider over implicit TLS, AUTHINFO, `BODY` by
+  Message-ID, streaming yEnc with per-part CRC32, positioned writes and resume.
 - 119 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
@@ -106,6 +108,10 @@ baria2 -d /tmp/iso https://host/file.torrent
 # a magnet link (trackers first, DHT when they fail)
 baria2 -d /tmp/dl "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10"
 
+# a Usenet download: an NZB index, one provider over implicit TLS (port 563)
+baria2 -d /tmp/dl --nntp-server=news.example.com:563 \
+  --nntp-user=me --nntp-pass=secret --nntp-connections=4 release.nzb
+
 # what is in this swarm? fetch the metadata only and keep the .torrent, no payload
 baria2 -d /tmp/dl --bt-metadata-only=true \
   "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10"
@@ -153,6 +159,10 @@ curl -s -X POST -H 'Content-Type: application/json' \
 | `-o, --out=<FILE>` | URL basename | output file name inside `DIR` |
 | `-j, --max-concurrent-downloads=<N>` | 4 | URLs downloaded at the same time |
 | `-i, --input-file=<FILE\|->` | — | read URIs from a file (`-` = stdin) |
+| `--nzb=<FILE>` | — | download a local `.nzb`: articles by Message-ID, yEnc-decoded, positioned writes; `baria2 FILE.nzb` is the same |
+| `--nntp-server=<HOST[:PORT]>` | — | NNTP provider over implicit TLS (default port 563) |
+| `--nntp-user=<USER>` / `--nntp-pass=<PASS>` | none | AUTHINFO USER/PASS (RFC 4643); no user means no auth |
+| `--nntp-connections=<N>` | 4 (max 16) | persistent NNTP connections in the pool, separate from `-x` |
 | `--checksum=<TYPE=HEX>` | — | verify the finished file: `sha-1`, `sha-256` or `md5` |
 | `--check-integrity=<true\|false>` | false | hash what is already on disk and exit; a torrent's bad pieces are listed |
 | `--hash-check-only=<true\|false>` | false | the same verify-only pass: nothing is downloaded or seeded after the check |
@@ -232,6 +242,9 @@ off).
 | `all-proxy` / `http-proxy` / `https-proxy` | `--all-proxy` / `--http-proxy` / `--https-proxy` |
 | `proxy-bypass` | `--proxy-bypass` |
 | `no-proxy` | `--no-proxy` |
+| `nzb` | `--nzb` |
+| `nntp-server` / `nntp-user` / `nntp-pass` | `--nntp-server` / `--nntp-user` / `--nntp-pass` |
+| `nntp-connections` | `--nntp-connections` |
 | `log` | `--log` |
 | `summary-interval` | `--summary-interval` |
 | `exec` | `--exec` (repeatable: one line per command) |
@@ -578,6 +591,10 @@ missing.
   unreachable first family costs one connect timeout. The DHT and BitTorrent still use IPv4.
 - Choking is a fixed slot count (`--max-uploads`), not tit-for-tat.
 - No HTTP CONNECT proxy support (only SOCKS5) and no per-proxy credentials.
+- Usenet is an MVP: one provider, implicit TLS only (no STARTTLS on 119), NZB over a local
+  path only (no `http(s)://` NZB), one article per `BODY` (no pipelining or XOVER), and no
+  PAR2 verification or RAR/7z extraction. `--out` names the file; without it the target is
+  `nzb-N.bin`.
 - The JSON-RPC surface (`--enable-rpc`) is a subset: `aria2.addUri`, `aria2.tellStatus`,
   `aria2.getGlobalStat`, `aria2.remove`, `aria2.forceRemove`, `aria2.getVersion`, HTTP
   downloads only. No XML-RPC, `system.*`, pause/seek, notifications or BitTorrent gids.
