@@ -1,0 +1,327 @@
+namespace baria2.param
+
+/// B-37: aria2's parameterized URIs (`-Z` / `--parameterized-uri`). A URI is broken into
+/// literal runs and pattern groups, and the groups are combined as a cartesian product, so
+/// `http://host/image[001-003].jpg` is three downloads and `http://{a,b}/x{1,2}` is four.
+/// Numeric ranges keep the padding of START (`[001-003]` -> 001,002,003); alphabetic ranges
+/// are single ASCII letters, inclusive. Nothing here touches the network: the CLI expands
+/// every URI before the batch planner, so each value becomes an ordinary download.
+const NOFIND: u64 = 18446744073709551615
+
+@derive(std.Show)
+pub struct ParamError {
+    pub why: str,
+}
+
+/// The message names the whole URI: a malformed pattern in one line of a long `-i` file has
+/// to be findable without counting columns.
+fn oops(template: str, why: str) -> ParamError {
+    ParamError { why: "invalid parameterized URI '${template}': ${why}" }
+}
+
+fn has_pattern(text: str) -> bool {
+    if text.contains("[") { return true }
+    if text.contains("]") { return true }
+    if text.contains("{") { return true }
+    if text.contains("}") { return true }
+    false
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn is_letter(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn all_digits(text: str) -> bool {
+    if text.len() == 0 { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_digit(text.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Expands one URI. A URI without any pattern delimiters is returned unchanged (one value),
+/// so the flag is a no-op for ordinary downloads.
+pub fn expand(template: str) -> Result<Vec<str>, ParamError> {
+    if !has_pattern(template.clone()) {
+        let one: Vec<str> = Vec.new()
+        one.push(template.clone())
+        return .Ok(one)
+    }
+    // One group per literal run or pattern, in URI order; combine() folds them left to
+    // right so the leftmost group varies slowest.
+    let parts: Vec<Vec<str>> = Vec.new()
+    let i: u64 = 0
+    let lit: u64 = 0
+    while i < template.len() {
+        let c = template.byte(i)
+        if c == 91 {
+            if i > lit {
+                let seg: Vec<str> = Vec.new()
+                seg.push(template[lit..i].clone())
+                parts.push(move seg)
+            }
+            let j = i + 1
+            let end = NOFIND
+            while j < template.len() {
+                let d = template.byte(j)
+                if d == 93 { end = j; break }
+                if d == 91 || d == 123 || d == 125 {
+                    return .Err(oops(template.clone(), "a range cannot contain another pattern"))
+                }
+                j += 1
+            }
+            if end == NOFIND {
+                return .Err(oops(template.clone(), "unbalanced '[' (no closing ']')"))
+            }
+            let values = range_values(template[i + 1..end].clone(), template.clone())?
+            parts.push(move values)
+            i = end + 1
+            lit = i
+            continue
+        }
+        if c == 123 {
+            if i > lit {
+                let seg: Vec<str> = Vec.new()
+                seg.push(template[lit..i].clone())
+                parts.push(move seg)
+            }
+            let j = i + 1
+            let end = NOFIND
+            while j < template.len() {
+                let d = template.byte(j)
+                if d == 125 { end = j; break }
+                if d == 123 || d == 91 || d == 93 {
+                    return .Err(oops(template.clone(), "a set list cannot contain another pattern"))
+                }
+                j += 1
+            }
+            if end == NOFIND {
+                return .Err(oops(template.clone(), "unbalanced '{' (no closing '}')"))
+            }
+            let items = template[i + 1..end].clone().split(",")
+            let values: Vec<str> = Vec.new()
+            let k: u64 = 0
+            while k < items.len() {
+                let item = items[k].clone().trim()
+                if item.len() == 0 {
+                    return .Err(oops(template.clone(), "a set list has an empty item"))
+                }
+                values.push(move item)
+                k += 1
+            }
+            parts.push(move values)
+            i = end + 1
+            lit = i
+            continue
+        }
+        if c == 93 {
+            return .Err(oops(template.clone(), "unbalanced ']' (no opening '[')"))
+        }
+        if c == 125 {
+            return .Err(oops(template.clone(), "unbalanced '}' (no opening '{')"))
+        }
+        let d = std.text.decode_char(template, i)
+        i += d.len
+    }
+    if lit < template.len() {
+        let seg: Vec<str> = Vec.new()
+        seg.push(template[lit..].clone())
+        parts.push(move seg)
+    }
+    .Ok(combine(parts, 0))
+}
+
+/// The values of one `[START-END]`: digits (zero-padded to START's width when START starts
+/// with `0`) or single letters of one case, always inclusive.
+fn range_values(content: str, template: str) -> Result<Vec<str>, ParamError> {
+    let dash: Result<u64, ()> = try { .Ok(content.find("-")?) } catch { _ => .Err(()) }
+    let at = match dash {
+        .Ok(v) => v,
+        .Err(_) => return .Err(oops(template.clone(), "a range needs 'START-END'")),
+    }
+    let start = content[0..at].clone()
+    let end = content[at + 1..].clone()
+    if start.len() == 0 || end.len() == 0 {
+        return .Err(oops(template.clone(), "a range needs a value on both sides of '-'"))
+    }
+    if end.contains("-") {
+        return .Err(oops(template.clone(), "a range takes exactly one '-'"))
+    }
+    let values: Vec<str> = Vec.new()
+    if all_digits(start.clone()) && all_digits(end.clone()) {
+        let a = number(start.clone(), template.clone())?
+        let b = number(end.clone(), template.clone())?
+        if a > b {
+            return .Err(oops(template.clone(), "a numeric range ends before it starts"))
+        }
+        let width: u64 = if start.len() > 1 && start.byte(0) == 48 { start.len() } else { 0 }
+        let n = a
+        while n <= b {
+            values.push(pad_number(n, width))
+            n += 1
+        }
+        return .Ok(values)
+    }
+    if start.len() == 1 && end.len() == 1 && is_letter(start.byte(0)) && is_letter(end.byte(0)) {
+        let s = start.byte(0)
+        let e = end.byte(0)
+        if (s >= 97) != (e >= 97) {
+            return .Err(oops(template.clone(), "an alphabetic range cannot mix 'a-z' and 'A-Z'"))
+        }
+        let from: u64 = (s - (if s >= 97 { 97u8 } else { 65u8 })).to_u64()
+        let last: u64 = (e - (if e >= 97 { 97u8 } else { 65u8 })).to_u64()
+        if from > last {
+            return .Err(oops(template.clone(), "an alphabetic range ends before it starts"))
+        }
+        let table = if s >= 97 { "abcdefghijklmnopqrstuvwxyz" } else { "ABCDEFGHIJKLMNOPQRSTUVWXYZ" }
+        let k = from
+        while k <= last {
+            values.push(table[k..k + 1].clone())
+            k += 1
+        }
+        return .Ok(values)
+    }
+    .Err(oops(template.clone(), "a range is '[START-END]' with numbers or single letters, e.g. [001-100] or [a-z]"))
+}
+
+fn number(text: str, template: str) -> Result<u64, ParamError> {
+    let parsed: Result<u64, ()> = try { .Ok(std.num.parse_u64(text.clone())?) } catch { _ => .Err(()) }
+    match parsed {
+        .Ok(n) => .Ok(n),
+        .Err(_) => .Err(oops(template.clone(), "range value '${text}' is not a number")),
+    }
+}
+
+/// `7` with width 3 -> `007`; a number wider than the pad is left as it is, so
+/// `[001-1000]` still reaches 1000.
+fn pad_number(n: u64, width: u64) -> str {
+    let text = "${n}"
+    if width == 0 || text.len() >= width { return text.clone() }
+    let out = "".clone()
+    let k = text.len()
+    while k < width {
+        out.push("0")
+        k += 1
+    }
+    out.push(text)
+    out
+}
+
+/// Left-to-right cartesian product; index `at` names the group being substituted.
+fn combine(parts: Vec<Vec<str>>, at: u64) -> Vec<str> {
+    if at >= parts.len() {
+        let one: Vec<str> = Vec.new()
+        one.push("".clone())
+        return one
+    }
+    let rest = combine(parts, at + 1)
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < parts[at].len() {
+        let value = parts[at][i].clone()
+        let j: u64 = 0
+        while j < rest.len() {
+            out.push("${value}${rest[j]}")
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Every URL argument in order, each expanded; duplicates are kept so `{a,a}` stays two
+/// requests. With `enabled` false the list is copied verbatim, which is what makes a literal
+/// `[1-3]` reach the server as typed.
+pub fn expand_many(urls: Vec<str>, enabled: bool) -> Result<Vec<str>, ParamError> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < urls.len() {
+        if enabled {
+            let one = expand(urls[i].clone())?
+            let j: u64 = 0
+            while j < one.len() {
+                out.push(one[j].clone())
+                j += 1
+            }
+        } else {
+            out.push(urls[i].clone())
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Every URL line of an `-i` file. An entry whose URL list carries a pattern is split into
+/// one entry per expanded value (each keeping the line's `dir`/`out`/limits), so expanded
+/// downloads are normal batch entries. Entries without a pattern keep their mirror list.
+pub fn expand_entries(entries: Vec<baria2.batch.Entry>, enabled: bool) -> Result<Vec<baria2.batch.Entry>, ParamError> {
+    let out: Vec<baria2.batch.Entry> = Vec.new()
+    let i: u64 = 0
+    while i < entries.len() {
+        if enabled {
+            let patterned = false
+            let u: u64 = 0
+            while u < entries[i].urls.len() {
+                if has_pattern(entries[i].urls[u].clone()) { patterned = true }
+                u += 1
+            }
+            if patterned {
+                let v: u64 = 0
+                while v < entries[i].urls.len() {
+                    let one = expand(entries[i].urls[v].clone())?
+                    let k: u64 = 0
+                    while k < one.len() {
+                        let urls: Vec<str> = Vec.new()
+                        urls.push(one[k].clone())
+                        out.push(baria2.batch.Entry {
+                            urls,
+                            dir: entries[i].dir.clone(),
+                            out: entries[i].out.clone(),
+                            split: entries[i].split,
+                            conns: entries[i].conns,
+                            min_split: entries[i].min_split,
+                            resume: entries[i].resume,
+                            checksum: entries[i].checksum.clone(),
+                            dl_overall: entries[i].dl_overall,
+                            dl_local: entries[i].dl_local,
+                            ul_overall: entries[i].ul_overall,
+                            ul_local: entries[i].ul_local,
+                        })
+                        k += 1
+                    }
+                    v += 1
+                }
+                i += 1
+                continue
+            }
+        }
+        let urls: Vec<str> = Vec.new()
+        let u: u64 = 0
+        while u < entries[i].urls.len() {
+            urls.push(entries[i].urls[u].clone())
+            u += 1
+        }
+        out.push(baria2.batch.Entry {
+            urls,
+            dir: entries[i].dir.clone(),
+            out: entries[i].out.clone(),
+            split: entries[i].split,
+            conns: entries[i].conns,
+            min_split: entries[i].min_split,
+            resume: entries[i].resume,
+            checksum: entries[i].checksum.clone(),
+            dl_overall: entries[i].dl_overall,
+            dl_local: entries[i].dl_local,
+            ul_overall: entries[i].ul_overall,
+            ul_local: entries[i].ul_local,
+        })
+        i += 1
+    }
+    .Ok(out)
+}
