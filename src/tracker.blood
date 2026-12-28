@@ -119,6 +119,19 @@ pub fn announce(base: str, info_hash: [u8; 20], peer_id: [u8; 20], port: u16, le
     .Ok(peers)
 }
 
+/// B-16: a SOCKS5 proxy carries TCP only, so a run that tunnels BitTorrent through one has no
+/// route to a `udp://` tracker. Dropping them before `discover` keeps the UDP announce off the
+/// direct network instead of letting it fail late (or, worse, succeed and leak).
+pub fn tcp_only(trackers: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < trackers.len() {
+        if !baria2.udptracker.handles(trackers[i].clone()) { out.push(trackers[i].clone()) }
+        i += 1
+    }
+    out
+}
+
 /// Tries each tracker in order until one yields peers.
 pub fn discover(trackers: Vec<str>, info_hash: [u8; 20], peer_id: [u8; 20], port: u16, left: u64, policy: baria2.net.TlsPolicy) -> Result<Vec<Peer>, TrackerError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let last = bad("no tracker answered")

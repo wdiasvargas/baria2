@@ -66,6 +66,29 @@ pub fn select(rules: Rules, host: str, secure: bool) -> Option<baria2.socks.Prox
     rules.fallback.clone()
 }
 
+/// B-16: the proxy a BitTorrent peer connection tunnels through, or `None` to dial the peer
+/// directly. A peer is plain TCP — neither `http` nor `https` — so the scheme-specific keys
+/// cannot be judged: `--all-proxy` wins, then `--https-proxy`, then `--http-proxy`, then the
+/// legacy `--socks`. `--no-proxy` and `--proxy-bypass` still apply, so a bypass entry naming
+/// the peer is honoured; an `.onion` name never is, because only the proxy can reach it.
+pub fn torrent_route(rules: Rules, host: str) -> Option<baria2.socks.Proxy> {
+    if rules.disabled { return Option.None }
+    if !is_onion(host) && bypassed(rules.bypass, host) { return Option.None }
+    match rules.all.clone() {
+        .Some(p) => return Option.Some(p),
+        .None => {}
+    }
+    match rules.https.clone() {
+        .Some(p) => return Option.Some(p),
+        .None => {}
+    }
+    match rules.http.clone() {
+        .Some(p) => return Option.Some(p),
+        .None => {}
+    }
+    rules.fallback.clone()
+}
+
 /// True when `host` appears in `--proxy-bypass`.
 pub fn bypassed(bypass: Vec<Rule>, host: str) -> bool {
     let h = lower(host.trim())

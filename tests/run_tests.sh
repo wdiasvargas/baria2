@@ -1584,6 +1584,130 @@ else
 fi
 stop_seed
 
+say "== B-16: BitTorrent through a SOCKS5 proxy (--allow-torrent-over-socks) =="
+# The default stays B-15's refusal; the opt-in tunnels every TCP peer connection through the
+# proxy and makes the run TCP-only (no DHT, no udp:// tracker). The proxy's CONNECT log and the
+# seeder's DHT query log are the observable side of each promise.
+B16=$WORK/b16; mkdir -p "$B16"
+B16_TP=$(free_port); B16_PP=$(free_port); B16_DP=$(free_port)
+B16_PX=$(free_port); B16_LP=$(free_port); B16_LP2=$(free_port); B16_LP3=$(free_port)
+B16_LP4=$(free_port); B16_LP5=$(free_port)
+start_seed "$B16/src.bin" "$B16/t.torrent" --size 262144 --piece 32768 \
+  --tracker-port "$B16_TP" --peer-port "$B16_PP" --dht-port "$B16_DP"
+B16_HASH=$(shasum -a 256 "$B16/src.bin" | cut -d' ' -f1)
+B16_IH=$(sed -n 's/.*infohash=\([0-9a-f]*\).*/\1/p' "$WORK/seed.log" | head -1)
+b16_hash() { shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; }
+b16_dht_queries() { grep -c "dht query" "$WORK/seed.log" 2>/dev/null || true; }
+python3 tests/proxy.py --port "$B16_PX" > "$B16/proxy.log" 2>&1 &
+B16_PROXY=$!
+for _ in $(seq 1 20); do grep -q "listening" "$B16/proxy.log" 2>/dev/null && break; sleep 0.2; done
+b16_connects() { grep -c "CONNECT" "$B16/proxy.log" 2>/dev/null || true; }
+
+# 1. the opt-in: payload byte-exact, tracker and peer both arrived at the proxy, warning shown
+B16_Q0=$(b16_dht_queries)
+$BIN -q -d "$B16/tunnel" --socks="127.0.0.1:$B16_PX" --allow-torrent-over-socks=true \
+  --no-default-trackers --listen-port "$B16_LP" --dht-bootstrap="127.0.0.1:$B16_DP" \
+  "$B16/t.torrent" >"$B16/tunnel.log" 2>&1
+expect_code "B-16: a torrent over --socks with the opt-in downloads" 0 $?
+if [ "$(b16_hash "$B16/tunnel/src.bin")" = "$B16_HASH" ]; then
+  ok "B-16: the tunneled torrent is byte-exact"
+else
+  bad "B-16: the tunneled torrent differs"
+fi
+grep -q "CONNECT atyp=1(ipv4) host=127.0.0.1 port=$B16_PP" "$B16/proxy.log" \
+  && ok "B-16: the peer connection went through the proxy" \
+  || bad "B-16: the peer connection bypassed the proxy"
+grep -q "CONNECT atyp=1(ipv4) host=127.0.0.1 port=$B16_TP" "$B16/proxy.log" \
+  && ok "B-16: the HTTP tracker went through the proxy" \
+  || bad "B-16: the HTTP tracker bypassed the proxy"
+grep -q "no UDP over SOCKS" "$B16/tunnel.log" \
+  && ok "B-16: the no-UDP warning is on stderr" \
+  || bad "B-16: the no-UDP warning is missing"
+if [ "$(b16_dht_queries)" -eq "$B16_Q0" ]; then
+  ok "B-16: a tunneled torrent never announces to the DHT"
+else
+  bad "B-16: a tunneled torrent queried the DHT"
+fi
+
+# 2. the default: still refused with exit 2, and nothing reaches the proxy
+B16_BEFORE=$(b16_connects)
+$BIN -q -d "$B16/refuse" --socks="127.0.0.1:$B16_PX" "$B16/t.torrent" >"$B16/refuse.log" 2>&1
+expect_code "B-16: without the opt-in a torrent over a proxy is still refused" 2 $?
+grep -q "a proxy cannot carry BitTorrent (DHT/udp/peers bypass it); refusing this torrent" "$B16/refuse.log" \
+  && ok "B-16: the refusal keeps B-15's message" \
+  || bad "B-16: the refusal message changed"
+$BIN -q -d "$B16/refuse2" --socks="127.0.0.1:$B16_PX" --allow-torrent-over-socks=false "$B16/t.torrent" >/dev/null 2>&1
+expect_code "B-16: an explicit =false keeps the refusal" 2 $?
+if [ "$(b16_connects)" -eq "$B16_BEFORE" ]; then
+  ok "B-16: a refused torrent never reaches the proxy"
+else
+  bad "B-16: a refused torrent still talked to the proxy"
+fi
+
+# 3. a DHT-only magnet under the tunnel: no lookup at all, so exit 7 without a DHT query
+B16_Q1=$(b16_dht_queries)
+$BIN -q -d "$B16/dhtm" --socks="127.0.0.1:$B16_PX" --allow-torrent-over-socks=true \
+  --no-default-trackers --listen-port "$B16_LP2" --dht-bootstrap="127.0.0.1:$B16_DP" \
+  "magnet:?xt=urn:btih:${B16_IH}&dn=src.bin" >/dev/null 2>&1
+expect_code "B-16: a DHT-only magnet is not resolved over the tunnel" 7 $?
+if [ "$(b16_dht_queries)" -eq "$B16_Q1" ]; then
+  ok "B-16: a tunneled magnet never walks the DHT"
+else
+  bad "B-16: a tunneled magnet queried the DHT"
+fi
+
+# 4. a udp:// tracker cannot follow the torrent through a TCP proxy: the run has no peers
+B16_UT=$(free_port); B16_UTP=$(free_port); B16_UPP=$(free_port)
+start_seed "$B16/u.bin" "$B16/u.torrent" --size 131072 --piece 32768 \
+  --tracker-port "$B16_UTP" --peer-port "$B16_UPP" --udp-tracker-port "$B16_UT" --announce-udp
+$BIN -q -d "$B16/udp" --socks="127.0.0.1:$B16_PX" --allow-torrent-over-socks=true \
+  --no-default-trackers --listen-port "$B16_LP3" "$B16/u.torrent" >"$B16/udp.log" 2>&1
+expect_code "B-16: a udp:// tracker is disabled for a tunneled torrent" 7 $?
+if [ ! -e "$B16/udp/u.bin" ]; then
+  ok "B-16: the udp:// tracker served nothing (it was not announced)"
+else
+  bad "B-16: the udp:// tracker still reached the peer"
+fi
+
+# 5. the config key is honoured and validated like the flag
+mkdir -p "$B16/home"
+printf 'socks = "127.0.0.1:%s"\nallow-torrent-over-socks = true\n' "$B16_PX" > "$B16/home/.baria2.toml"
+HOME="$B16/home" $BIN -q -d "$B16/cfg" --no-default-trackers --listen-port "$B16_LP4" "$B16/t.torrent"
+expect_code "B-16: config allow-torrent-over-socks = true downloads" 0 $?
+if [ "$(b16_hash "$B16/cfg/src.bin")" = "$B16_HASH" ]; then
+  ok "B-16: the config-driven tunneled torrent is byte-exact"
+else
+  bad "B-16: the config-driven tunneled torrent differs"
+fi
+printf 'allow-torrent-over-socks = maybe\n' > "$B16/home/.baria2.toml"
+HOME="$B16/home" $BIN -q "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-16: config allow-torrent-over-socks = maybe is rejected" 2 $?
+
+# 6. a direct torrent is unchanged by the flag: no proxy configured means no tunnel
+B16_BEFORE=$(b16_connects)
+$BIN -q -d "$B16/direct" --allow-torrent-over-socks=true --no-default-trackers \
+  --listen-port "$B16_LP5" "$B16/t.torrent"
+expect_code "B-16: a direct torrent with the flag set still downloads" 0 $?
+if [ "$(b16_hash "$B16/direct/src.bin")" = "$B16_HASH" ]; then
+  ok "B-16: the direct torrent is byte-exact"
+else
+  bad "B-16: the direct torrent differs"
+fi
+if [ "$(b16_connects)" -eq "$B16_BEFORE" ]; then
+  ok "B-16: the direct torrent did not touch the proxy"
+else
+  bad "B-16: the direct torrent reached the proxy"
+fi
+
+# 7. values that cannot mean anything are usage errors
+for b16_bad in "--allow-torrent-over-socks=maybe" "--allow-torrent-over-socks="; do
+  $BIN -q "$b16_bad" "$BASE/file.bin" >/dev/null 2>&1
+  expect_code "B-16: ${b16_bad} is a usage error" 2 $?
+done
+
+kill "$B16_PROXY" 2>/dev/null; wait "$B16_PROXY" 2>/dev/null
+stop_seed
+
 MF_TP=$(free_port); MF_PP=$(free_port)
 start_seed "$TOR/m.bin" "$TOR/multi.torrent" --size 524288 --piece 16384 --multi --tracker-port "$MF_TP" --peer-port "$MF_PP"
 MB=$(shasum -a 256 "$TOR/m.bin" | cut -d' ' -f1)
