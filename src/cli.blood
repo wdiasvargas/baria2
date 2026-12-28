@@ -211,7 +211,8 @@ usage: baria2 [options] <url...>
       --no-dht-announce                do not publish the torrent to the DHT
       --dht-listen-port=<PORT>         udp port for answering DHT queries (default: --listen-port)
       --upload=<URL>                   chunked upload to URL (needs --file)
-      --file=<PATH>                    file to upload
+      --file=<PATH|->                  file to upload; `-` reads standard input and spools it
+                                       to <dir>/baria2-stdin.bin (removed once uploaded)
       --chunk-size=<BYTES|NM>          upload chunk size (default: the whole file)
       --upload-concurrency=<N>         chunks in flight at once (default 2)
       --upload-retries=<N>             retries per chunk on a transient failure (default 3)
