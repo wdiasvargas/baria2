@@ -13,6 +13,11 @@ pub struct Config {
     pub input_file: Option<str>,
     /// Expected digest of the finished file (`--checksum=type=hex`).
     pub checksum: Option<baria2.checksum.Spec>,
+    /// B-26: how the `.part` file is extended before the first byte (`--file-allocation`).
+    pub file_allocation: str,
+    /// B-26: bytes of the bounded in-memory digest cache used by verification/scan
+    /// (`--disk-cache`; 0 = disabled).
+    pub disk_cache: u64,
     /// B-27: hash what is already on disk and exit without transferring anything
     /// (`--check-integrity`); for a torrent it reports the pieces that are bad.
     pub check_integrity: bool,
@@ -169,6 +174,16 @@ usage: baria2 [options] <url...>
                                        supports Accept-Ranges (default: 8, max: 16)
   -s, --split=<N>                      segments to split the file into (default: 8)
   -c, --continue                       resume from <file>.baria2 / <file>.part
+      --file-allocation=<none|prealloc|trunc>
+                                       how the .part file is extended before the transfer:
+                                       none = let the writes extend it, prealloc = write
+                                       zeros up to the announced length (default), trunc =
+                                       ftruncate to the length (a sparse file, almost no
+                                       blocks). aria2's falloc is refused: fallocate is not
+                                       available in this toolchain
+      --disk-cache=<SIZE>              bytes of an in-memory cache of piece/chunk digests
+                                       used by verification and scans, so the same bytes are
+                                       not hashed twice; K/M/G suffixes, 0 = off (default: 0)
   -d, --dir=<DIR>                      output directory (default: .)
   -o, --out=<FILE>                     output file name inside DIR
   -j, --max-concurrent-downloads=<N>   simultaneous downloads (default: 4)
@@ -340,6 +355,11 @@ pub fn default_config() -> Config {
         max_concurrent: 4,
         input_file: Option<str>.None,
         checksum: Option<baria2.checksum.Spec>.None,
+        // B-26: aria2's default allocation is a preallocation; `trunc` keeps the sparse file an
+        // interrupted run leaves, and `none` writes only what arrives. No digest cache unless
+        // asked for, so an ordinary run keeps its old memory use.
+        file_allocation: "prealloc".clone(),
+        disk_cache: 0,
         // B-27: nothing is checked that was not asked for.
         check_integrity: false,
         hash_check_only: false,
@@ -519,6 +539,18 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                     match parsed {
                         .Ok(spec) => cfg.checksum = Option.Some(spec),
                         .Err(e) => { return .Err("baria2: ${e.why}") }
+                    }
+                }
+                .Some(.FileAllocation) => {
+                    match baria2.alloc.parse(value.clone()) {
+                        .Ok(mode) => cfg.file_allocation = mode,
+                        .Err(e) => { return .Err("baria2: invalid value for --file-allocation: '${value}' (${e.why})") }
+                    }
+                }
+                .Some(.DiskCache) => {
+                    match parse_size(value.clone()) {
+                        .Some(n) => cfg.disk_cache = n,
+                        .None => { return .Err("baria2: invalid value for --disk-cache: '${value}' (expected a byte size such as 8M, 0 = off)") }
                     }
                 }
                 .Some(.CheckIntegrity) => {
@@ -993,6 +1025,19 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
             cfg.log = Option.Some(config_string(raw_value, key, line_no, source)?)
         } else if key == "check-integrity" {
             cfg.check_integrity = config_bool(raw_value, key, line_no, source)?
+        } else if key == "file-allocation" {
+            // B-26: the same parser as the flag, so `falloc` is refused with the same reason.
+            let spec = config_string(raw_value, key, line_no, source)?
+            match baria2.alloc.parse(spec.clone()) {
+                .Ok(mode) => cfg.file_allocation = mode,
+                .Err(e) => { return .Err("baria2: ${source}: line ${line_no}: 'file-allocation' is '${spec}' (${e.why})") }
+            }
+        } else if key == "disk-cache" {
+            let spec = config_string(raw_value, key, line_no, source)?
+            match parse_size(spec.clone()) {
+                .Some(n) => cfg.disk_cache = n,
+                .None => { return .Err("baria2: ${source}: line ${line_no}: 'disk-cache' expects a byte size such as 8M (0 = off)") }
+            }
         } else if key == "hash-check-only" {
             cfg.hash_check_only = config_bool(raw_value, key, line_no, source)?
         } else if key == "summary-interval" {
@@ -1087,6 +1132,8 @@ pub enum Target {
     MaxConcurrent,
     InputFile,
     Checksum,
+    FileAllocation,
+    DiskCache,
     CheckIntegrity,
     HashCheckOnly,
     OverallDown,
@@ -1159,6 +1206,8 @@ fn flag_target(name: str) -> Option<Target> {
         "--max-concurrent-downloads" | "-j" => .Some(.MaxConcurrent),
         "--input-file" | "-i" => .Some(.InputFile),
         "--checksum" => .Some(.Checksum),
+        "--file-allocation" => .Some(.FileAllocation),
+        "--disk-cache" => .Some(.DiskCache),
         "--check-integrity" => .Some(.CheckIntegrity),
         "--hash-check-only" => .Some(.HashCheckOnly),
         "--max-overall-download-limit" => .Some(.OverallDown),

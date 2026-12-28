@@ -457,7 +457,10 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
 
     // Anything already on disk counts as done: a restart becomes a resume, and a complete
     // torrent can be seeded without downloading it again.
-    let verified = verify_existing(meta.clone(), cfg.dir.clone(), shared, cfg.quiet, pick.clone())
+    // B-26: the run's digest cache; a piece hashed here is not read again if the same scan is
+    // repeated while the payload files are untouched.
+    let scan_cache = baria2.cache.new(cfg.disk_cache)
+    let verified = verify_existing(meta.clone(), cfg.dir.clone(), shared, cfg.quiet, pick.clone(), mut scan_cache)
     if !cfg.quiet && verified > 0 {
         std.sys.Stdio.eprintln("baria2: ${verified}/${target_pieces} pieces already on disk")
     }
@@ -1042,7 +1045,7 @@ fn payload_present(meta: baria2.torrent.Meta, dir: str, pick: baria2.selection.P
 
 /// SHA-1s every wanted piece on disk against the metainfo. Never touches the network, never
 /// writes: a corrupt piece is reported, not repaired, because repairing is the download path.
-fn scan_pieces(meta: baria2.torrent.Meta, dir: str, pick: baria2.selection.Pick) -> Scan needs { std.sys.Fs } {
+fn scan_pieces(meta: baria2.torrent.Meta, dir: str, pick: baria2.selection.Pick, mut cache: baria2.cache.Cache) -> Scan needs { std.sys.Fs } {
     let share = baria2.seeder.Share { meta: meta.clone(), dir: dir.clone() }
     let any = payload_present(meta.clone(), dir, pick.clone())
     let sizes = baria2.selection.piece_bytes(meta.clone(), pick.clone())
@@ -1050,6 +1053,7 @@ fn scan_pieces(meta: baria2.torrent.Meta, dir: str, pick: baria2.selection.Pick)
     let bad = Vec.with_capacity(4)
     let missing = Vec.with_capacity(4)
     let wanted: u64 = 0
+    let torrent = baria2.torrent.hex_hash(meta.info_hash)
     let p: u64 = 0
     while p < meta.info.pieces.len() {
         if sizes[p] > 0 {
@@ -1057,7 +1061,19 @@ fn scan_pieces(meta: baria2.torrent.Meta, dir: str, pick: baria2.selection.Pick)
             if any {
                 match baria2.seeder.read_piece(share.clone(), p) {
                     .Some(bytes) => {
-                        if std.crypto.sha1(bytes.view_of()) == meta.info.pieces[p] {
+                        // B-26: the digest of these exact bytes is answered from the cache when
+                        // the same piece is hashed again in this run.
+                        let key = baria2.cache.key("sha1".clone(), "${torrent}|${dir}".clone(), (0, 0), p, sizes[p])
+                        let cached = baria2.cache.get(mut cache, key)
+                        let hex: str = match cached {
+                            .Some(h) => h,
+                            .None => {
+                                let h = baria2.torrent.hex_hash(std.crypto.sha1(bytes.view_of()))
+                                baria2.cache.put(mut cache, key, h.clone())
+                                h
+                            },
+                        }
+                        if hex == baria2.torrent.hex_hash(meta.info.pieces[p]) {
                             good.push(p)
                         } else {
                             bad.push(p)
@@ -1076,8 +1092,8 @@ fn scan_pieces(meta: baria2.torrent.Meta, dir: str, pick: baria2.selection.Pick)
 }
 
 /// Marks every wanted piece already present and matching its hash as done (2), returning how many.
-fn verify_existing(meta: baria2.torrent.Meta, dir: str, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, quiet: bool, pick: baria2.selection.Pick) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
-    let scan = scan_pieces(meta.clone(), dir, pick.clone())
+fn verify_existing(meta: baria2.torrent.Meta, dir: str, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, quiet: bool, pick: baria2.selection.Pick, mut cache: baria2.cache.Cache) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let scan = scan_pieces(meta.clone(), dir, pick.clone(), mut cache)
     // Nothing to check when none of the selected payload was ever written: skip the marking.
     if !scan.any { return 0 }
     let sizes = baria2.selection.piece_bytes(meta.clone(), pick.clone())
@@ -1116,7 +1132,8 @@ pub fn verify_only(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config) -> u1
     if !cfg.quiet {
         std.sys.Stdio.eprintln("baria2: checking ${meta.info.name} (${meta.info.pieces.len()} pieces, ${meta.info.files.len()} file(s)) under ${cfg.dir}")
     }
-    let scan = scan_pieces(meta.clone(), cfg.dir.clone(), pick)
+    let scan_cache = baria2.cache.new(cfg.disk_cache)
+    let scan = scan_pieces(meta.clone(), cfg.dir.clone(), pick, mut scan_cache)
     let wanted = scan.wanted
     let good = scan.good.len()
     let bad = scan.bad.len()

@@ -1,0 +1,128 @@
+namespace baria2.cache
+
+/// B-26: a bounded, in-memory cache of digests that were read off disk. It stores nothing but
+/// hex digests, so the bound is over the bytes the entries themselves occupy (key + digest),
+/// never over the payload. `cap == 0` means the cache is off: no lookup, no counters move.
+///
+/// Every key carries a stamp of the file it describes (size and mtime in nanoseconds), so an
+/// entry can never answer for bytes that were rewritten after it was stored — a checkpoint, a
+/// repair or a torrent piece landing updates the file's mtime and the stale entry simply misses.
+pub struct Entry {
+    pub key: str,
+    pub hex: str,
+    /// Insertion tick: the oldest entry is evicted first, so the cache is FIFO-bounded.
+    pub age: u64,
+}
+
+pub struct Cache {
+    pub entries: Vec<Entry>,
+    /// Bytes the entries may occupy (0 = disabled).
+    pub cap: u64,
+    /// Bytes the entries occupy right now.
+    pub spent: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub tick: u64,
+}
+
+pub struct Stats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: u64,
+    pub bytes: u64,
+    pub cap: u64,
+}
+
+/// Fixed per-entry overhead beyond the key and the digest (struct fields, vector slot).
+const ENTRY_OVERHEAD: u64 = 32
+
+pub fn new(cap_bytes: u64) -> Cache {
+    Cache {
+        entries: Vec.new(),
+        cap: cap_bytes,
+        spent: 0,
+        hits: 0,
+        misses: 0,
+        tick: 0,
+    }
+}
+
+pub fn enabled(c: Cache) -> bool {
+    c.cap > 0
+}
+
+/// The key for one digest: algorithm, path, the file stamp (size and mtime ns), then the range.
+/// The stamp is what makes a hit trustworthy after the file has been written to.
+pub fn key(algo: str, path: str, stamp: (u64, i64), offset: u64, len: u64) -> str {
+    let (size, mtime) = stamp
+    "${algo}|${path}|${size}|${mtime}|${offset}|${len}"
+}
+
+fn cost(key: str, hex: str) -> u64 {
+    key.len() + hex.len() + ENTRY_OVERHEAD
+}
+
+/// The digest stored for `key`, or None. Only a real hit or miss on an enabled cache moves the
+/// counters, so a disabled cache is invisible in the statistics.
+pub fn get(mut c: Cache, key: str) -> Option<str> {
+    if c.cap == 0 { return Option.None }
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].key == key {
+            c.hits += 1
+            c.tick += 1
+            c.entries[i].age = c.tick
+            return Option.Some(c.entries[i].hex.clone())
+        }
+        i += 1
+    }
+    c.misses += 1
+    Option.None
+}
+
+/// Stores `hex` for `key`, replacing an older digest for the same key and evicting the oldest
+/// entries until the byte bound holds. An entry larger than the whole cap is dropped instead of
+/// raising the cap, so `--disk-cache=SIZE` is a hard ceiling.
+pub fn put(mut c: Cache, key: str, hex: str) {
+    if c.cap == 0 { return }
+    let weight = cost(key.clone(), hex.clone())
+    if weight > c.cap { return }
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].key == key {
+            let old = cost(c.entries[i].key.clone(), c.entries[i].hex.clone())
+            c.spent -= old
+            c.entries[i].hex = hex.clone()
+            c.tick += 1
+            c.entries[i].age = c.tick
+            c.spent += weight
+            return
+        }
+        i += 1
+    }
+    while c.entries.len() > 0 && c.spent + weight > c.cap {
+        let old = c.entries.remove(0) ?? { return }
+        c.spent -= cost(old.key.clone(), old.hex.clone())
+    }
+    if c.spent + weight > c.cap { return }
+    c.tick += 1
+    c.entries.push(Entry { key: key.clone(), hex: hex.clone(), age: c.tick })
+    c.spent += weight
+}
+
+/// Drops one key, for a caller that knows the bytes behind it will be rewritten.
+pub fn forget(mut c: Cache, key: str) {
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].key == key {
+            let old = c.entries.remove(i) ?? { return }
+            c.spent -= cost(old.key.clone(), old.hex.clone())
+            return
+        }
+        i += 1
+    }
+}
+
+pub fn stats(c: Cache) -> Stats {
+    Stats { hits: c.hits, misses: c.misses, entries: c.entries.len(), bytes: c.spent, cap: c.cap }
+}

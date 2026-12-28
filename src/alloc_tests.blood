@@ -1,0 +1,26 @@
+namespace baria2.alloc
+
+/// B-26: the three honoured modes parse to their canonical spelling, and `falloc` is refused
+/// with the reason the CLI prints instead of being mapped onto one of them.
+test "the allocation grammar names three modes and refuses falloc" {
+    let modes = ["none", "prealloc", "trunc"]
+    let i: u64 = 0
+    while i < modes.len() {
+        let parsed = parse(modes[i].clone())
+        match parsed {
+            .Ok(mode) => assert mode == modes[i],
+            .Err(_) => assert false,
+        }
+        i += 1
+    }
+    let falloc = parse("falloc")
+    match falloc {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.why == "fallocate is not available in this toolchain; use none, prealloc or trunc",
+    }
+    let bogus = parse("sparse")
+    match bogus {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.why == "expected none, prealloc or trunc",
+    }
+}
