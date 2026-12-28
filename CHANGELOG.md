@@ -28,6 +28,9 @@ phase lands with tests that prove the behaviour end to end.
 - B-19: CI matrix now runs on `ubuntu-latest` and `ubuntu-24.04-arm`; both jobs are green
   (ARM64 2m56s, x86_64 3m05s). Windows is not possible yet: the Blood installer publishes only
   macos-arm64, linux-x86_64 and linux-arm64.
+- B-33 (blocked): client certificates and `--check-certificate=false` need a Blood std-lib TLS
+  client API that 0.0.25 does not have (`tls.ClientConfig` has no identity field, the handshake
+  sends an empty Certificate, and verification cannot be disabled). Documented, not faked.
 
 ## [0.17.0] - 2026-12-27
 

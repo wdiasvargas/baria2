@@ -206,10 +206,14 @@ media through Jellyfin. Follows naturally from the piece scheduler in B-03.
 `--enable-dht6`, `--dht-entry-point6`, `--disable-ipv6`. Everything today is IPv4: the DHT binds v4,
 the tracker and HTTP paths resolve to the first v4 address, and a v6-only host is unreachable.
 
-### B-33 — Client certificates, and an explicit insecure switch (P1, M)
-`--certificate` / `--private-key` for mTLS, and `--check-certificate=false` for self-signed hosts.
-Home-lab services are exactly the case that needs the second one, which is why it should print the
-warning loudly rather than be quietly implied by a flag name.
+### B-33 — Client certificates, and an explicit insecure switch (P1, M) — BLOCKED (std.tls client API)
+
+`--certificate` / `--private-key` (mTLS) and `--check-certificate=false` cannot be implemented with
+the installed Blood 0.0.25: `tls.ClientConfig` exposes only `server_name`, `roots`, `alpn` and
+`sig_schemes`; the client handshake answers a `CertificateRequest` with an empty Certificate list;
+and server-chain verification is unconditional (`TrustStore` is the only trust input, with no
+`insecure`/`skip_verify` option). This needs new std-lib TLS client API (client identity plus a
+verification policy). No baria2 code was changed; revisit when the compiler exposes those knobs.
 
 ### B-34 — Proxy bypass and per-scheme proxies (P1, S)
 `--no-proxy` (comma-separated hosts and CIDR ranges) and `--http-proxy` / `--https-proxy` as
