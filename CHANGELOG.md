@@ -185,6 +185,17 @@ phase lands with tests that prove the behaviour end to end.
   disables it; hit/miss/entries/bytes counters via `baria2.cache.stats`, five unit tests. The suite
   proves allocation shapes on a 32 MiB fixture (trunc 4.1 MiB vs prealloc 32 MiB) and a 100 MiB
   sparse part at 0 blocks/16 KiB, plus byte-exact normal/resume under each mode (665 total).
+- B-13 (ut_pex/rarest-first/endgame; MSE/PE blocked): `src/pex.blood` encodes/decodes BEP 11
+  `ut_pex` (added, added.f, dropped; ≤50 per message, overfull truncated, mismatched flags
+  rejected); every connection sends the BEP 10 handshake after the wire handshake, answers with the
+  addresses it knows (after handshake, then once a minute) and received peers join a bounded roster
+  (200, no duplicates/self) that workers dial mid-download; `--no-ut-pex`/`ut-pex=false` silences it.
+  Pieces track per-piece availability (unchoke adds, leaving drops); `claim_next` picks the free
+  piece the fewest peers advertise (cursor breaks ties), keeping B-31 head/tail first and B-29 SKIP;
+  endgame (≤4 pieces, >1 peer) lets a CLAIMED piece be claimed again and the loser cancels its
+  outstanding blocks when the winner lands. 8 pex unit tests + 8 scheduler/handshake units + 31
+  suite checks (663 total). MSE/PE is blocked: std.crypto has no RC4 and no DH/modpow primitive, and
+  the TLS 1.3-only stack cannot stand in for a raw obfuscation layer.
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

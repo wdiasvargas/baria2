@@ -125,9 +125,25 @@ with its sidecar after a transfer failure for replay-resume. Chunk hashing moved
 twice; retries rebuild from disk. 12 suite checks cover byte-exact custom and S3 stdin uploads,
 two-worker stdin, empty stdin and spool cleanup.
 
-### B-13 — BitTorrent: `ut_pex`, endgame, rarest-first, MSE/PE (P2, L)
-Documented as out of scope in the README. Peer exchange alone would noticeably improve magnet
-resolution on well-seeded torrents; encryption would matter on networks that throttle BitTorrent.
+### B-13 — BitTorrent: `ut_pex`, endgame, rarest-first, MSE/PE (P2, L) — DONE (MSE/PE blocked)
+
+`src/pex.blood` encodes and decodes BEP 11 `ut_pex` (added, added.f, dropped; at most 50 entries per
+message, overfull lists truncated, mismatched flag counts rejected). Every connection sends the BEP
+10 handshake after the wire handshake, learns the id the peer wants used, answers with the addresses
+it knows (after the handshake and once a minute while pieces arrive), and received peers join a
+bounded roster (200 entries, no duplicates, never ourselves) that workers pull from, so a peer named
+over pex is dialled mid-download. `--no-ut-pex` / `ut-pex = false` / `bt-ut-pex = false` sends
+nothing and ignores received messages. Pieces track availability (a peer unchoking adds, leaving
+drops); `claim_next` picks the free piece the fewest peers advertise, the cursor ring breaking ties,
+with B-31 head/tail priority still first and B-29 SKIP unchanged. Endgame (≤4 pieces left and more
+than one peer) allows a CLAIMED piece to be claimed again and the loser sends CANCEL for its
+outstanding blocks as soon as the piece reads DONE. 8 pex unit tests, 8 scheduler/handshake unit
+tests and 31 suite checks (a pex-only peer serving the payload byte-exact, handshake/pex emission,
+`--no-ut-pex` and the config key, bad config exit 2).
+
+MSE/PE remains blocked: `std.crypto` exposes no RC4 and no DH/modpow primitive (only X25519, SHA-1
+and AEADs), and the TLS 1.3-only stack cannot stand in for a raw obfuscation layer; it would need RC4
+and a 768-bit modexp written from scratch.
 
 ### B-14 — DHT: real routing table and iterative `find_node` (P1, M) — DONE
 
