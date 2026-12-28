@@ -144,6 +144,16 @@ phase lands with tests that prove the behaviour end to end.
   `{id,bytes,speed}` (~500 ms); the human line appends `#0=…/s` only when 2+ connections moved, and
   the `--log` record gains a `workers` array with 2+ rows, keeping the B-25 shape otherwise. 14
   checks (527 total).
+- B-31: priority pieces for streaming — `--bt-prioritize-piece=<head[=SIZE],tail[=SIZE]>` (bare
+  keyword = 1M, K/M 1024-based, either order; converted to piece indexes with ceil and a cap, head
+  wins overlaps) and `--stream-piece-selector=default|head` (other selectors refused), both config
+  keys. `claim_next` asks for head then tail pieces before the per-peer cursor ring, passing over
+  DONE/CLAIMED/B-29-SKIP pieces so completion accounting is unchanged. Tests use a seeder request
+  log: head=64K requests pieces 0-3 before the middle, head+tail gives 0-3,30,31 then the middle,
+  tail gives 28-31, resume never re-requests pre-verified head pieces, --select-file never requests
+  SKIPped pieces, the flagless order is unchanged and nine invalid values exit 2; 8 unit tests (580
+  total). Documented caveats: priority is payload-wide rather than per-file, and with the default
+  cursor `head=` alone matches the ascending default on a single peer.
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

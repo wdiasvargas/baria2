@@ -293,10 +293,20 @@ proves a small ratio exits after ~49 KiB (5 s vs a 30 min seed-time), ratio=0 ke
 stop-timeout=1 ends 1.35 s after a real download with no leecher, the config keys apply and six
 invalid values exit 2.
 
-### B-31 — Priority pieces for streaming (P2, M)
-`--bt-prioritize-piece` and `--stream-piece-selector=head`. Fetching the first and last pieces first
-makes a file playable while it is still arriving, which matters here because the same machine serves
-media through Jellyfin. Follows naturally from the piece scheduler in B-03.
+### B-31 — Priority pieces for streaming (P2, M) — DONE
+
+`src/priority.blood` parses aria2's grammar for `--bt-prioritize-piece=<head[=SIZE],tail[=SIZE]>`
+(bare keyword = 1M, K/M 1024-based, either order, at least one keyword) and converts the byte counts
+to piece indexes with `ceil(bytes/piece_length)`, capped, with head winning overlaps. `claim_next`
+asks for that head-then-tail list before the per-peer cursor ring, passing over DONE/CLAIMED and
+B-29 SKIP pieces, so completion, `need` accounting and end-of-download checks are unchanged.
+`--stream-piece-selector=default|head` picks the lowest free piece instead of the cursor ring;
+other aria2 selectors are refused with exit 2. Both have config keys and `--help` text. Tests use a
+seeder request log: head=64K requests 0-3 before the middle, head+tail gives 0-3,30,31 then the
+middle, tail gives 28-31, resume never re-requests pre-verified head pieces, `--select-file` never
+requests SKIPped pieces, the flagless order is unchanged, nine invalid values exit 2; 8 unit tests.
+Documented caveats: priority is payload-wide rather than per-file, and with the default cursor
+`head=` alone reproduces the ascending default on a single peer.
 
 ### B-32 — IPv6 (P2, M) — PARTIAL (HTTP/DNS done; DHT6 flags pending)
 
