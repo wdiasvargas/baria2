@@ -58,11 +58,20 @@ pub fn policy_from(cfg: baria2.cli.Config) -> Result<baria2.net.TlsPolicy, ()> n
         .Some(path) => {
             let loaded: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(path)?) } catch { _ => .Err(()) }
             match loaded {
-                .Ok(bytes) => .Ok(baria2.net.TlsPolicy { ca_pem: Option.Some(bytes), socks: proxy }),
+                .Ok(bytes) => .Ok(baria2.net.TlsPolicy { ca_pem: Option.Some(bytes), socks: proxy, read_ms: cfg.timeout * 1000, connect_ms: cfg.connect_timeout * 1000 }),
                 .Err(_) => .Err(()),
             }
         }
-        .None => .Ok(baria2.net.TlsPolicy { ca_pem: Option<Vec<u8>>.None, socks: proxy }),
+        .None => .Ok(baria2.net.TlsPolicy { ca_pem: Option<Vec<u8>>.None, socks: proxy, read_ms: cfg.timeout * 1000, connect_ms: cfg.connect_timeout * 1000 }),
+    }
+}
+
+/// B-23: the retry, timeout and slow-transfer knobs, resolved once and shared by every attempt.
+pub fn retry_from(cfg: baria2.cli.Config) -> baria2.worker.Retry {
+    baria2.worker.Retry {
+        max_tries: cfg.max_tries,
+        retry_wait_ms: cfg.retry_wait * 1000,
+        lowest_speed: cfg.lowest_speed_limit,
     }
 }
 
@@ -291,7 +300,8 @@ fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limi
     let creds = baria2.auth.for_url(cfg.clone(), u.host.clone())
     let headers = cfg.headers.clone()
     let ua = effective_ua(cfg.clone())
-    let meta = baria2.worker.probe(u.clone(), headers.clone(), ua.clone(), policy.clone(), creds.clone())?
+    let retry = retry_from(cfg)
+    let meta = baria2.worker.probe(u.clone(), headers.clone(), ua.clone(), policy.clone(), creds.clone(), retry.clone())?
     let name = baria2.worker.output_name(u.clone(), cfg.out.clone())
     let target = std.path.join(cfg.dir, name)
     let p = Paths { target: target.clone(), part: "${target}.part".clone(), state: "${target}.baria2".clone() }
@@ -302,10 +312,10 @@ fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limi
     }
     let saved = resume_state(p, cfg.resume, meta.total, meta.etag.clone(), meta.last_modified.clone())
     if meta.ranges && have_length && total > 0 {
-        segmented(u, p, meta, total, saved, cfg, policy, limits, creds.clone())?
+        segmented(u, p, meta, total, saved, cfg, policy, limits, creds.clone(), retry)?
         return ()
     }
-    streamed(u, p, meta, total, have_length, saved, cfg, policy, limits, creds)?
+    streamed(u, p, meta, total, have_length, saved, cfg, policy, limits, creds, retry)?
 }
 
 fn describe(meta: baria2.worker.Meta) -> str {
@@ -375,6 +385,7 @@ fn segmented(
     policy: baria2.net.TlsPolicy,
     limits: baria2.limit.Limits,
     creds: Option<baria2.auth.Credentials>,
+    retry: baria2.worker.Retry,
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { baria2.worker.Failure } {
     // Many small work units over a fixed pool (B-03): a connection that ends a unit takes
     // the next one from the queue, so a fast connection does more of the file and a
@@ -429,7 +440,8 @@ fn segmented(
                 let h = headers.clone()
                 let uas = ua.clone()
                 let creds_task = creds.clone()
-                bridge(part, url, counters, segs, q, nseg, errs, tls, limits, h, uas, creds_task)
+                let rt = retry.clone()
+                bridge(part, url, counters, segs, q, nseg, errs, tls, limits, h, uas, creds_task, rt)
             })
             k += 1
         }
@@ -539,6 +551,7 @@ fn streamed(
     policy: baria2.net.TlsPolicy,
     limits: baria2.limit.Limits,
     creds: Option<baria2.auth.Credentials>,
+    retry: baria2.worker.Retry,
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { baria2.worker.Failure } {
     let part_bytes = size_of(p.part) ?? { 0 }
     let start_at = if saved.is_some() { part_bytes } else { 0 }
@@ -558,7 +571,8 @@ fn streamed(
             let tls = policy.clone()
             let d1 = baria2.limit.take(limits.dl_overall)
             let d2 = baria2.limit.take(limits.dl_local)
-            let r = baria2.worker.download_stream(part, url, start_at, meta.total, counters, tls, d1, d2, headers.clone(), ua.clone(), creds.clone())
+            let rt = retry.clone()
+            let r = baria2.worker.download_stream(part, url, start_at, meta.total, counters, tls, d1, d2, headers.clone(), ua.clone(), creds.clone(), rt)
             match r {
                 .Ok(_) => baria2.progress.finish_segment(counters)
                 .Err(f) => {
@@ -656,6 +670,7 @@ fn bridge(
     headers: Vec<(str, str)>,
     ua: str,
     creds: Option<baria2.auth.Credentials>,
+    retry: baria2.worker.Retry,
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let conn: Option<http.Socket> = Option.None
     while true {
@@ -668,7 +683,7 @@ fn bridge(
         let seg = segment_at(segs, idx) ?? { break }
         let d1 = baria2.limit.take(limits.dl_overall)
         let d2 = baria2.limit.take(limits.dl_local)
-        let out = baria2.worker.download_segment(part, u, seg, counters, segs, policy.clone(), d1, d2, headers.clone(), ua.clone(), creds.clone(), move conn)
+        let out = baria2.worker.download_segment(part, u, seg, counters, segs, policy.clone(), d1, d2, headers.clone(), ua.clone(), creds.clone(), retry.clone(), move conn)
         conn = out.reuse
         match out.outcome {
             .Ok(_) => {}

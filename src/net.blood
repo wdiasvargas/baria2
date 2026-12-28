@@ -6,16 +6,28 @@ const NOFIND: u64 = 18446744073709551615
 const NO_DEADLINE: u64 = 18446744073709551615
 /// Per-read timeout: a stalled peer or tracker must fail, not hang.
 // Drop a silent connection after 15 s of no data and retry the remaining range on a
-// fresh connection; a 45 s stall ties up the whole download (B-04).
-const READ_TIMEOUT_MS: u64 = 15000
+// fresh connection; a 45 s stall ties up the whole download (B-04). `--timeout` replaces
+// the number, 0 turns the deadline off (B-23).
+pub const READ_TIMEOUT_MS: u64 = 15000
+/// Connect budget for one address (B-23). aria2's default is 60 s; before that a blackholed
+/// port waited for the OS to give up, which is measured in minutes.
+pub const CONNECT_TIMEOUT_MS: u64 = 60000
+
+/// `Some(budget)` for one connect attempt, `None` for "wait for the OS". `Net.connect` reads
+/// the timespec as a relative budget, so 0 has to stay `None` and every millisecond has to
+/// survive the conversion.
+fn connect_budget(ms: u64) -> Option<std.os.Timespec> {
+    if ms == 0 { return Option.None }
+    .Some(std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: ((ms % 1000) * 1000000).to_i64() })
+}
 
 /// Resolves `host` (IP literal or DNS name) and returns the first address that connects.
 /// TCP_NODELAY and SIGPIPE suppression are applied by `std.sys.Net.connect`.
-pub fn dial(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.sys.DnsError } {
+pub fn dial(host: str, port: u16, connect_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.sys.DnsError } {
     let as_ip = try { std.sys.IpAddr.parse(host)? }
     match as_ip {
         .Ok(ip) => {
-            return std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), Option<std.os.Timespec>.None)?
+            return std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), connect_budget(connect_ms))?
         }
         .Err(_) => {}
     }
@@ -25,7 +37,7 @@ pub fn dial(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns 
     let i: u64 = 0
     let last_err: Option<std.sys.IoError> = Option.None
     while i < addrs.len() {
-        let attempt = try { std.sys.Net.connect(addrs[i], Option<std.os.Timespec>.None)? }
+        let attempt = try { std.sys.Net.connect(addrs[i], connect_budget(connect_ms))? }
         match attempt {
             .Ok(fd) => return fd,
             .Err(e) => { last_err = Option.Some(e) }
@@ -47,10 +59,19 @@ pub struct Reader {
     pub sock: http.Socket,
     buf: std.bytes.Bytes,
     pos: u64,
+    /// Per-read deadline in milliseconds (B-23: `--timeout`, 0 = none). Every fill and body
+    /// read on this reader uses it, so one knob bounds the whole HTTP path.
+    timeout_ms: u64 = READ_TIMEOUT_MS,
 }
 
-pub fn reader(move sock: http.Socket) -> Reader {
-    Reader { sock, buf: std.bytes.Bytes.with_capacity(65536), pos: 0 }
+pub fn reader(move sock: http.Socket, read_ms: u64) -> Reader {
+    Reader { sock, buf: std.bytes.Bytes.with_capacity(65536), pos: 0, timeout_ms: read_ms }
+}
+
+/// Absolute deadline for one read: `NO_DEADLINE` (u64.MAX) when the read timeout is off.
+fn read_deadline(read_ms: u64) -> u64 needs { std.sys.Clock } {
+    if read_ms == 0 { return NO_DEADLINE }
+    http.read_deadline(std.sys.Clock.now(), read_ms)
 }
 
 fn pending(r: Reader) -> u64 {
@@ -78,7 +99,7 @@ pub fn fill(mut r: Reader) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clo
     r.pos = 0
     r.buf.clear()
     // A stalled peer must not wedge the download forever.
-    let deadline = http.read_deadline(std.sys.Clock.now(), READ_TIMEOUT_MS)
+    let deadline = read_deadline(r.timeout_ms)
     let step: Result<u64, std.sys.IoError> = try { .Ok(http.Socket.read(mut r.sock, mut r.buf, 65536, deadline)?) } catch {
         std.sys.IoError { .. } => .Err(eof("socket read failed")),
         _ => .Err(eof("TLS read failed")),
@@ -183,7 +204,7 @@ pub fn read_into(mut r: Reader, mut out: std.bytes.Bytes, max: u64) -> u64 needs
         r.pos += take
         return take
     }
-    let deadline = http.read_deadline(std.sys.Clock.now(), READ_TIMEOUT_MS)
+    let deadline = read_deadline(r.timeout_ms)
     let step: Result<u64, std.sys.IoError> = try { .Ok(http.Socket.read(mut r.sock, mut out, max, deadline)?) } catch {
         std.sys.IoError { .. } => .Err(eof("socket read failed")),
         _ => .Err(eof("TLS read failed")),
@@ -234,12 +255,18 @@ pub fn close_optional(move c: Option<http.Socket>) needs { std.sys.Net, std.sys.
     }
 }
 
-/// How TLS validates the peer. `ca_pem` replaces the system anchors, which is how a private
-/// CA — or a test server's self-signed certificate — gets trusted.
+/// How TLS validates the peer, plus the transport budgets that go with it. `ca_pem` replaces the
+/// system anchors, which is how a private CA — or a test server's self-signed certificate — gets
+/// trusted; the two millisecond budgets come from `--timeout` and `--connect-timeout` (B-23), and
+/// 0 means "no deadline".
 pub struct TlsPolicy {
     pub ca_pem: Option<Vec<u8>>,
     /// When set, every outbound connection goes through this SOCKS5 proxy.
     pub socks: Option<baria2.socks.Proxy>,
+    /// Per-read (idle) deadline; 0 = wait without one.
+    pub read_ms: u64 = READ_TIMEOUT_MS,
+    /// Per-connect-attempt budget; 0 = let the OS decide.
+    pub connect_ms: u64 = CONNECT_TIMEOUT_MS,
 }
 
 pub enum OpenError {
@@ -256,13 +283,13 @@ pub fn open(u: baria2.url.Url, policy: TlsPolicy) -> Result<http.Socket, OpenErr
     let dialed: Result<std.os.Fd, OpenError> = match policy.socks {
         .Some(proxy) => {
             // The hostname goes to the proxy unresolved: that is what makes .onion reachable.
-            match baria2.socks.connect(proxy, u.host.clone(), u.port) {
+            match baria2.socks.connect(proxy, u.host.clone(), u.port, policy.connect_ms) {
                 .Ok(fd) => .Ok(fd),
                 .Err(_) => .Err(OpenError.Transport)
             }
         }
         .None => {
-            let direct: Result<std.os.Fd, OpenError> = try { .Ok(dial(u.host.clone(), u.port)?) } catch {
+            let direct: Result<std.os.Fd, OpenError> = try { .Ok(dial(u.host.clone(), u.port, policy.connect_ms)?) } catch {
                 std.sys.IoError { .. } => .Err(OpenError.Transport),
                 _ => .Err(OpenError.Dns),
             }

@@ -26,6 +26,14 @@ exercise the fallback paths a downloader needs:
                   every other connection runs at full speed; /stats reports how many bytes
                   that connection served (B-03: a slow connection must not cap a pool that
                   can pull from a longer queue)
+  /retry/<k>/...  like /file.bin but without ranges: the first k GETs are dropped before the
+                  response head, so a client's attempt budget is countable server-side
+                  (B-23: --max-tries / --retry-wait)
+  /retryr/<k>/... same, but Range-capable (206), to count attempts on the segment path
+  /silent/...     accepts the connection and never answers, so only a read timeout can end it
+                  (B-23: --timeout)
+  /trickle.bin    the body in 4 KiB pieces every 400 ms (~10 KiB/s), to trip
+                  --lowest-speed-limit (B-23)
   /stats          ?path=/file.bin -> {"path", "connections", "requests", "bytes", "slow_bytes"}
                   from the server's side; `&reset=1` zeroes that path first. Connections are
                   counted by (path, client port), so reuse shows up as fewer connections than
@@ -41,6 +49,7 @@ import json
 import os
 import socket
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -50,6 +59,7 @@ ARGS = None
 BODY = b""
 ETAG = ""
 FLAKY = {"n": 0}
+RETRY_HITS = {}            # B-23: path -> GETs seen, for /retry/<k>/...
 LAST_MODIFIED = "Wed, 01 Jan 2025 00:00:00 GMT"
 STATS = {}                 # path -> {"conns": set(port), "reqs": int, "bytes": int, "slow_bytes": int}
 STATS_LOCK = threading.Lock()
@@ -310,6 +320,67 @@ class Handler(BaseHTTPRequestHandler):
             self._digest_challenge(st["nonce"], forced_stale and st["saw"], alg)
             return False
 
+    def _retry_route(self, path, head_only, ranges):
+        """B-23: the first `/retry/<k>/...` (or `/retryr/<k>/...`) GETs are dropped, then it serves.
+
+        Counted per path and per GET, so the probe HEAD does not consume a failure. A clean FIN
+        before the head can read as an empty reply, so the drop is a reset, which is what a
+        mirror dying at request time really produces.
+        """
+        parts = path.strip("/").split("/")
+        try:
+            fails = int(parts[1])
+        except (IndexError, ValueError):
+            fails = 0
+        if not head_only:
+            with _auth_lock:
+                seen = RETRY_HITS.get(path, 0)
+                RETRY_HITS[path] = seen + 1
+            if seen < fails:
+                self.close_connection = True
+                try:
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.connection.close()
+                except OSError:
+                    pass
+                return
+        if ranges:
+            rng = self._parse_range()
+            extra = {"Accept-Ranges": "bytes"}
+            if rng is None:
+                self._send_body(0, len(BODY) - 1, 200, extra)
+            else:
+                self._send_body(rng[0], rng[1], 206, extra)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(BODY)))
+        self.send_header("ETag", ETAG)
+        self.end_headers()
+        if head_only:
+            return
+        self.wfile.write(BODY)
+        stats_bytes(path, len(BODY))
+
+    def _trickle(self, head_only):
+        """B-23: a body that arrives, but far below any sane --lowest-speed-limit."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(BODY)))
+        self.send_header("ETag", ETAG)
+        self.end_headers()
+        if head_only:
+            return
+        step = 4096
+        for off in range(0, len(BODY), step):
+            try:
+                self.wfile.write(BODY[off:off + step])
+                self.wfile.flush()
+            except OSError:
+                return
+            stats_bytes(self.path, len(BODY[off:off + step]))
+            time.sleep(0.4)
+
     def _handle(self, head_only):
         self.log_headers()
         query = self.path.split("?", 1)[1] if "?" in self.path else ""
@@ -331,6 +402,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
             return
         stats_note(path, self.client_address[1])
+        if path.startswith("/silent/"):
+            # B-23: an answer that never comes. Only the client's read timeout ends this.
+            time.sleep(60)
+            return
+        if path.startswith("/retry/"):
+            self._retry_route(path, head_only, False)
+            return
+        if path.startswith("/retryr/"):
+            self._retry_route(path, head_only, True)
+            return
+        if path == "/trickle.bin":
+            self._trickle(head_only)
+            return
         self.force_close = path.startswith("/close/")
         # B-03: the first connection to request a range on an /uneven* path serves it
         # slowly; every other connection of the same path runs at full speed.
