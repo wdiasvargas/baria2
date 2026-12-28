@@ -913,14 +913,18 @@ $BIN -q -d "$WORK/ck8" --checksum=sha-1="000000000000000000000000000000000000000
 expect_code "B-21: a wrong sha-1 still exits 32" 32 $?
 
 say "== chunked upload =="
-python3 tests/upload_server.py --port 49360 --header-log "$WORK/uhdr.log" > "$WORK/up.log" 2>&1 &
+# A port in the Linux ephemeral range can already belong to an outbound connection on a CI
+# runner: binding it fails, every upload then dies with "cannot connect", and only that job goes
+# red. Ask the kernel for a free one and wait until it answers.
+UP_PORT=$(free_port)
+python3 tests/upload_server.py --port "$UP_PORT" --header-log "$WORK/uhdr.log" > "$WORK/up.log" 2>&1 &
 UPJOB=$!
-for _ in $(seq 1 30); do grep -q "upload server" "$WORK/up.log" 2>/dev/null && break; sleep 0.2; done
-UPURL="http://127.0.0.1:49360/upload"
+wait_port "$UP_PORT"
+UPURL="http://127.0.0.1:$UP_PORT/upload"
 head -c 524288 /dev/urandom > "$WORK/up.bin"
 UP_SHA=$(shasum -a 256 "$WORK/up.txt.tmp" 2>/dev/null | cut -d' ' -f1)
 UP_SHA=$(python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$WORK/up.bin")
-up_json() { curl -s "http://127.0.0.1:49360/status?session=$1"; }
+up_json() { curl -s "http://127.0.0.1:$UP_PORT/status?session=$1"; }
 up_field() { up_json "$1" | python3 -c "import json,sys;print(json.load(sys.stdin)['$2'])"; }
 
 $BIN -q --upload="$UPURL" --file="$WORK/up.bin" --chunk-size=128K --upload-session=basic
@@ -1012,7 +1016,7 @@ $BIN -q --upload="$UPURL?corrupt=1" --file="$WORK/up.bin" --chunk-size=128K --up
 expect_code "a wrong server digest is exit 32" 32 $?
 
 say "== S3 multipart upload (B-11) =="
-up_s3_json() { curl -s "http://127.0.0.1:49360/status?key=$1"; }
+up_s3_json() { curl -s "http://127.0.0.1:$UP_PORT/status?key=$1"; }
 up_s3_field() { up_s3_json "$1" | python3 -c "import json,sys;print(json.load(sys.stdin)['$2'])"; }
 
 $BIN -q --upload="$UPURL/s3obj1" --file="$WORK/up.bin" --chunk-size=128K --upload-style=s3 --upload-concurrency=2
@@ -2620,7 +2624,7 @@ expect_code "B-28c: a bad config value is a usage error" 2 $?
 stop_seed
 
 say "== seeding =="
-start_seed "$TOR/sw.bin" "$TOR/sw.torrent" --size 393216 --piece 32768 --tracker-port 49360 --peer-port 49361
+start_seed "$TOR/sw.bin" "$TOR/sw.torrent" --size 393216 --piece 32768 --tracker-port "$(free_port)" --peer-port "$(free_port)"
 SW_SRC=$(shasum -a 256 "$TOR/sw.bin" | cut -d' ' -f1)
 
 # Download with an open seed window, then pull the payload back out of baria2 itself.
