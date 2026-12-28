@@ -1002,10 +1002,36 @@ done
 say "== BitTorrent =="
 # Local seeder + HTTP tracker: deterministic swarm, no internet needed.
 TOR=$WORK/tor; mkdir -p "$TOR"
+wait_port() { # A seeder may print "seed:" before the OS has finished binding; wait for accept.
+  python3 - "$1" <<'PY' >/dev/null 2>&1
+import socket, sys, time
+port = int(sys.argv[1])
+for _ in range(100):
+    try:
+        socket.create_connection(("127.0.0.1", port), 0.2).close()
+        sys.exit(0)
+    except OSError:
+        time.sleep(0.1)
+sys.exit(1)
+PY
+}
 start_seed() { # payload torrent extra...
-  python3 tests/torrent_seed.py --payload "$1" --torrent "$2" "${@:3}" >"$WORK/seed.log" 2>&1 &
+  local payload="$1" torrent="$2"
+  shift 2
+  local tp="" pp=""
+  local i=0
+  while [ $i -lt $# ]; do
+    case "${@:$((i+1)):1}" in
+      --tracker-port) tp="${@:$((i+2)):1}" ;;
+      --peer-port) pp="${@:$((i+2)):1}" ;;
+    esac
+    i=$((i+1))
+  done
+  python3 tests/torrent_seed.py --payload "$payload" --torrent "$torrent" "$@" >"$WORK/seed.log" 2>&1 &
   SEED_PID=$!
   for _ in $(seq 1 50); do grep -q "seed:" "$WORK/seed.log" 2>/dev/null && break; sleep 0.1; done
+  [ -n "$tp" ] && wait_port "$tp"
+  [ -n "$pp" ] && wait_port "$pp"
 }
 stop_seed() { kill "$SEED_PID" 2>/dev/null; wait "$SEED_PID" 2>/dev/null; }
 
