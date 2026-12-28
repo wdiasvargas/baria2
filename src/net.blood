@@ -261,8 +261,9 @@ pub fn close_optional(move c: Option<http.Socket>) needs { std.sys.Net, std.sys.
 /// 0 means "no deadline".
 pub struct TlsPolicy {
     pub ca_pem: Option<Vec<u8>>,
-    /// When set, every outbound connection goes through this SOCKS5 proxy.
-    pub socks: Option<baria2.socks.Proxy>,
+    /// B-34: which proxy (if any) a request tunnels through. The decision is made per request
+    /// from the target host and scheme, so a redirect re-evaluates it.
+    pub proxies: baria2.proxy.Rules,
     /// Per-read (idle) deadline; 0 = wait without one.
     pub read_ms: u64 = READ_TIMEOUT_MS,
     /// Per-connect-attempt budget; 0 = let the OS decide.
@@ -280,7 +281,10 @@ pub enum OpenError {
 /// Dials `u` and, for `https`, completes a TLS 1.3 handshake, returning a buffered socket
 /// that the HTTP layer drives exactly like a plain one.
 pub fn open(u: baria2.url.Url, policy: TlsPolicy) -> Result<http.Socket, OpenError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
-    let dialed: Result<std.os.Fd, OpenError> = match policy.socks {
+    // B-34: the proxy is chosen per request, from this request's host and scheme, so every
+    // redirect hop is judged on its own target instead of inheriting the first URL's transport.
+    let route = baria2.proxy.select(policy.proxies, u.host.clone(), u.secure)
+    let dialed: Result<std.os.Fd, OpenError> = match route {
         .Some(proxy) => {
             // The hostname goes to the proxy unresolved: that is what makes .onion reachable.
             match baria2.socks.connect(proxy, u.host.clone(), u.port, policy.connect_ms) {

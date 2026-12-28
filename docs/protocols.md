@@ -99,7 +99,7 @@ to the caller's address). Announcements are held in memory for 30 minutes. Anyth
 ## Chunked upload
 
 `--upload` posts each chunk as `multipart/form-data` over the same HTTP/1.1 client the downloader
-uses (so TLS, redirects and `--socks` all apply). The server contract is six fields:
+uses (so TLS, redirects and the proxy settings all apply). The server contract is six fields:
 
 | field | meaning |
 |---|---|

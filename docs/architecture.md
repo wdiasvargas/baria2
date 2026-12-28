@@ -28,6 +28,7 @@ torrent path can reuse the same transport, progress and exit-code rules.
 | `cli.blood` | `Config`, flag parsing (`--flag=v`, `--flag v`, `-x8`), clamping, usage text |
 | `url.blood` | `scheme://host[:port]/path` parsing, percent-decoding |
 | `net.blood` | DNS, TCP dial with retry, buffered reader, `net.open` (plain or TLS) |
+| `proxy.blood` | Per-request proxy selection (scheme, `--all-proxy`, `--socks`) and `--proxy-bypass` matching |
 | `http.blood` | HTTP/1.1: request building, header parsing, chunked decode, redirects |
 | `segment.blood` | Split planning (`-s`, `--min-split-size`), `.baria2` control file |
 | `worker.blood` | One HTTP segment/stream downloader, `pwrite` at the right offset |
@@ -54,6 +55,12 @@ torrent path can reuse the same transport, progress and exit-code rules.
 **One transport type.** `net.open` returns an `http.Socket` whether the connection is plain
 or TLS, so the HTTP parser, the range engine, the tracker client and the peer wire never
 branch on transport. `--ca-certificate` only changes how the trust store is built.
+
+**The proxy is chosen per request.** `net.open` asks `baria2.proxy.select` which transport
+*this* URL needs — the proxy naming its scheme, then `--all-proxy`, then `--socks`, minus any
+host in `--proxy-bypass` — so a redirect is judged on its own host and scheme instead of
+inheriting the tunnel the first URL happened to use. `.onion` hosts ignore the bypass list:
+there is no direct route to one.
 
 **Spans instead of re-encoding.** `info_hash` is the SHA-1 of the *published* bytes of the
 `info` dictionary. The bencode decoder therefore records `(start, len)` for every value and

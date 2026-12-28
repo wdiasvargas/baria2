@@ -1,0 +1,265 @@
+namespace baria2.proxy
+
+// B-34: which proxy (if any) a single request uses. The vocabulary is aria2's — `--all-proxy`
+// for everything, `--http-proxy`/`--https-proxy` for one scheme, `--proxy-bypass` for the hosts
+// that must be reached directly and `--no-proxy` to turn every configured proxy off — so a
+// command line that works with aria2c keeps its meaning here.
+//
+// This build tunnels TCP through SOCKS5 only (the same transport `--socks` uses), so every
+// proxy value is a SOCKS5 endpoint: `host:port` or `socks5://host:port`. HTTP CONNECT proxies
+// are not implemented; `http://host:port` is refused as a usage error instead of being mangled
+// into a hostname that could never connect.
+
+const NOFIND: u64 = 18446744073709551615
+
+/// One entry of `--proxy-bypass`.
+pub enum Rule {
+    /// A literal hostname, compared case-insensitively: `files.example.com`.
+    Host {
+        name: str,
+    },
+    /// `.example.com`: the domain itself and every name under it.
+    Domain {
+        suffix: str,
+    },
+    /// An IPv4 literal (`10.0.0.7`) or a CIDR block (`10.0.0.0/8`).
+    Net {
+        base: u32,
+        bits: u8,
+    },
+}
+
+/// The whole proxy configuration, resolved once per run and read per request.
+pub struct Rules {
+    /// `--no-proxy`: connect directly, whatever else is configured.
+    pub disabled: bool,
+    /// `--all-proxy`: the proxy for any request no scheme-specific one covers.
+    pub all: Option<baria2.socks.Proxy>,
+    /// `--http-proxy` / `--https-proxy`.
+    pub http: Option<baria2.socks.Proxy>,
+    pub https: Option<baria2.socks.Proxy>,
+    /// The legacy `--socks`, used only when nothing else names the request.
+    pub fallback: Option<baria2.socks.Proxy>,
+    /// `--proxy-bypass`.
+    pub bypass: Vec<Rule>,
+}
+
+/// The transport one request uses: `Some(proxy)` to tunnel, `None` to dial directly.
+///
+/// Precedence is aria2's: the proxy that names the URL's scheme, then `--all-proxy`, then the
+/// legacy `--socks`. A host in `--proxy-bypass`, or `--no-proxy`, goes direct.
+pub fn select(rules: Rules, host: str, secure: bool) -> Option<baria2.socks.Proxy> {
+    if rules.disabled { return Option.None }
+    // A bypass entry for an .onion name is ignored on purpose: those hosts only exist behind the
+    // proxy, so a direct connection could never work and quietly dropping the proxy would be
+    // the leak `--proxy-bypass` is most likely to cause by accident.
+    if !is_onion(host) && bypassed(rules.bypass, host) { return Option.None }
+    let specific = if secure { rules.https.clone() } else { rules.http.clone() }
+    match specific {
+        .Some(p) => return Option.Some(p),
+        .None => {}
+    }
+    match rules.all.clone() {
+        .Some(p) => return Option.Some(p),
+        .None => {}
+    }
+    rules.fallback.clone()
+}
+
+/// True when `host` appears in `--proxy-bypass`.
+pub fn bypassed(bypass: Vec<Rule>, host: str) -> bool {
+    let h = lower(host.trim())
+    if h.len() == 0 { return false }
+    let ip = parse_ipv4(h)
+    let i: u64 = 0
+    while i < bypass.len() {
+        let rule = bypass[i].clone()
+        match rule {
+            .Host { name } => {
+                if h == name { return true }
+            }
+            .Domain { suffix } => {
+                if h.ends_with(suffix) { return true }
+                // `.example.com` covers `example.com` itself as well as its subdomains.
+                if suffix.len() > 1 && h == suffix[1..].clone() { return true }
+            }
+            .Net { base, bits } => {
+                match ip {
+                    .Some(v) => {
+                        if in_net(v, base, bits) { return true }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// `host:port`, `socks5://host:port` — the only scheme this build speaks. Anything else is a
+/// usage error so a mistyped value cannot turn into a silent direct connection.
+pub fn parse_proxy(text: str) -> Result<baria2.socks.Proxy, str> {
+    let t = text.trim()
+    if t.len() == 0 { return .Err("expected host:port") }
+    let sep = t.find("://") ?? NOFIND
+    if sep != NOFIND {
+        let scheme = lower(t[0..sep].clone())
+        if scheme != "socks5" && scheme != "socks" {
+            return .Err("this build only speaks SOCKS5 proxies, not '${scheme}://'")
+        }
+    }
+    match baria2.socks.parse_spec(t) {
+        .Some(p) => .Ok(p),
+        .None => .Err("expected host:port"),
+    }
+}
+
+/// A `--proxy-bypass` value: hosts, `.domains` and IPv4 literals or CIDR blocks, separated by
+/// commas and/or spaces. An entry that is not one of those is an error, never a silent no-op.
+pub fn parse_bypass(text: str) -> Result<Vec<Rule>, str> {
+    let rules: Vec<Rule> = Vec.new()
+    let flat = text.replace(",", " ").replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    let words = flat.split(" ")
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i].clone().trim()
+        i += 1
+        if token.len() == 0 { continue }
+        let slash = token.find("/") ?? NOFIND
+        if slash != NOFIND {
+            let server = token[0..slash].clone()
+            let width = token[slash + 1..].clone()
+            let base = match parse_ipv4(server) {
+                .Some(v) => v,
+                .None => return .Err("'${token}' is not an IPv4 address or CIDR block"),
+            }
+            let bits = match parse_bits(width) {
+                .Some(v) => v,
+                .None => return .Err("'${token}' has a CIDR width outside 0-32"),
+            }
+            rules.push(Rule.Net { base, bits })
+            continue
+        }
+        let lowered = lower(token)
+        match parse_ipv4(token) {
+            .Some(v) => {
+                rules.push(Rule.Net { base: v, bits: 32u8 })
+                continue
+            }
+            .None => {}
+        }
+        // A token made only of digits and dots was meant to be an address; treating it as a
+        // hostname would turn a typo into a rule that never matches anything.
+        if numeric_like(token) {
+            return .Err("'${token}' is not an IPv4 address or CIDR block")
+        }
+        if lowered.starts_with(".") {
+            if lowered.len() < 3 {
+                return .Err("'${token}' is not a domain such as .example.com")
+            }
+            rules.push(Rule.Domain { suffix: lowered })
+        } else {
+            rules.push(Rule.Host { name: lowered })
+        }
+    }
+    if rules.len() == 0 {
+        return .Err("the bypass list is empty")
+    }
+    .Ok(rules)
+}
+
+/// True when the URL text names an `.onion` host (the authority only, so a `.onion` file name in
+/// the path does not count).
+pub fn onion_url(text: str) -> bool {
+    let start = text.find("://") ?? NOFIND
+    let body = if start == NOFIND { text.clone() } else { text[start + 3..].clone() }
+    let slash = body.find("/") ?? body.len()
+    let colon = body[0..slash].find(":") ?? NOFIND
+    let host = if colon == NOFIND { body[0..slash].clone() } else { body[0..colon].clone() }
+    is_onion(host)
+}
+
+pub fn is_onion(host: str) -> bool {
+    let h = lower(host.trim())
+    // Tolerate a `:port` suffix so a Host: header or an authority string can be passed in.
+    let colon = h.find(":") ?? NOFIND
+    let name = if colon == NOFIND { h.clone() } else { h[0..colon].clone() }
+    if name.len() < 7 { return false }
+    name.ends_with(".onion")
+}
+
+fn in_net(ip: u32, base: u32, bits: u8) -> bool {
+    let width = bits.to_u64()
+    if width == 0 { return true }
+    if width >= 32 { return ip == base }
+    let shift = 32 - width
+    (ip.to_u64() >> shift) == (base.to_u64() >> shift)
+}
+
+/// `a.b.c.d` -> the address as a u32, or None when it is not four decimal octets in 0-255.
+fn parse_ipv4(text: str) -> Option<u32> {
+    let parts = text.trim().split(".")
+    if parts.len() != 4 { return Option.None }
+    let acc: u32 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let part = parts[i].clone()
+        if part.len() == 0 || part.len() > 3 { return Option.None }
+        let j: u64 = 0
+        while j < part.len() {
+            let c = part.byte(j)
+            if c < 48 || c > 57 { return Option.None }
+            j += 1
+        }
+        let n = std.num.parse_u64(part) ?? { return Option.None }
+        if n > 255 { return Option.None }
+        acc = acc * 256u32 + n.to_u32()
+        i += 1
+    }
+    Option.Some(acc)
+}
+
+/// True when every byte is a digit or a dot: an attempted address, not a hostname.
+fn numeric_like(text: str) -> bool {
+    if text.len() == 0 { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c != 46 && (c < 48 || c > 57) { return false }
+        i += 1
+    }
+    true
+}
+
+fn parse_bits(text: str) -> Option<u8> {
+    let t = text.trim()
+    if t.len() == 0 || t.len() > 2 { return Option.None }
+    let j: u64 = 0
+    while j < t.len() {
+        let c = t.byte(j)
+        if c < 48 || c > 57 { return Option.None }
+        j += 1
+    }
+    let n = std.num.parse_u64(t) ?? { return Option.None }
+    if n > 32 { return Option.None }
+    Option.Some(n.to_u8())
+}
+
+/// ASCII-only lowercasing: hostnames are compared case-insensitively, and the language has no
+/// `to_lower` on str yet.
+fn lower(text: str) -> str {
+    if text.len() == 0 { return "" }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c >= 65 && c <= 90 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str() ?? { text.clone() }
+}

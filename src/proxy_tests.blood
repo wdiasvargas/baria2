@@ -1,0 +1,188 @@
+namespace baria2.proxy
+
+/// Parses a list the suite expects to be valid; a rejected one fails the test instead of
+/// silently yielding an empty rule set.
+fn rules_of(text: str) -> Vec<Rule> {
+    match parse_bypass(text) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            let empty: Vec<Rule> = Vec.new()
+            empty
+        }
+    }
+}
+
+/// A proxy spec the suite expects to be valid.
+fn proxy_of(text: str) -> baria2.socks.Proxy {
+    match parse_proxy(text) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            baria2.socks.Proxy { host: "127.0.0.1".clone(), port: 1, user: Option.None, pass: Option.None }
+        }
+    }
+}
+
+/// A bypass list mixes the three forms aria2 documents, separated by commas and spaces.
+test "bypass list parses hosts, domains and networks" {
+    let rules = rules_of("localhost, .lan, 10.0.0.0/8 192.168.1.5")
+    assert rules.len() == 4
+    assert bypassed(rules.clone(), "localhost")
+    assert bypassed(rules.clone(), "LOCALHOST")
+    assert bypassed(rules.clone(), "printer.lan")
+    assert bypassed(rules.clone(), "lan")
+    assert bypassed(rules.clone(), "10.4.5.6")
+    assert bypassed(rules.clone(), "192.168.1.5")
+    assert !bypassed(rules.clone(), "192.168.1.6")
+    assert !bypassed(rules.clone(), "notlan")
+    assert !bypassed(rules.clone(), "files.example.com")
+}
+
+/// A CIDR block covers exactly its range: the edges in, one address outside out.
+test "a CIDR block matches only its own range" {
+    let rules = rules_of("192.168.0.0/16")
+    assert bypassed(rules.clone(), "192.168.0.1")
+    assert bypassed(rules.clone(), "192.168.255.255")
+    assert !bypassed(rules.clone(), "192.169.0.1")
+    assert !bypassed(rules.clone(), "192.167.255.255")
+    // a /0 is every address, and a bare literal is a /32
+    let all = rules_of("0.0.0.0/0")
+    assert bypassed(all.clone(), "203.0.113.9")
+    let one = rules_of("203.0.113.9")
+    assert bypassed(one.clone(), "203.0.113.9")
+    assert !bypassed(one.clone(), "203.0.113.10")
+}
+
+/// Garbage in the list is an error (exit 2), never a silently ignored entry.
+test "an unusable bypass list is rejected" {
+    assert parse_bypass("").is_err()
+    assert parse_bypass("   ").is_err()
+    assert parse_bypass(",,,").is_err()
+    assert parse_bypass("10.0.0.0/33").is_err()
+    assert parse_bypass("10.0.0.0/").is_err()
+    assert parse_bypass("10.0.0.0/8/8").is_err()
+    assert parse_bypass("10.0.0.300/8").is_err()
+    assert parse_bypass("10.0.0/8").is_err()
+    assert parse_bypass("10.0.0.0.0").is_err()
+    assert parse_bypass(".").is_err()
+}
+
+/// The proxy for the URL's scheme wins over --all-proxy, which wins over --socks.
+test "selection prefers the scheme, then all-proxy, then socks" {
+    let rules = Rules {
+        disabled: false,
+        all: Option.Some(proxy_of("127.0.0.1:1080")),
+        http: Option.Some(proxy_of("127.0.0.1:8080")),
+        https: Option.Some(proxy_of("127.0.0.1:8443")),
+        fallback: Option.Some(proxy_of("127.0.0.1:9050")),
+        bypass: Vec.new(),
+    }
+    match select(rules.clone(), "example.com", false) {
+        .Some(p) => assert p.port == 8080,
+        .None => assert false,
+    }
+    match select(rules.clone(), "example.com", true) {
+        .Some(p) => assert p.port == 8443,
+        .None => assert false,
+    }
+    // no scheme-specific proxy: --all-proxy answers for both schemes
+    let all_only = Rules {
+        disabled: false,
+        all: Option.Some(proxy_of("127.0.0.1:1080")),
+        http: Option.None,
+        https: Option.None,
+        fallback: Option.Some(proxy_of("127.0.0.1:9050")),
+        bypass: Vec.new(),
+    }
+    match select(all_only.clone(), "example.com", false) {
+        .Some(p) => assert p.port == 1080,
+        .None => assert false,
+    }
+    match select(all_only.clone(), "example.com", true) {
+        .Some(p) => assert p.port == 1080,
+        .None => assert false,
+    }
+    // only --socks: the legacy flag keeps working, for both schemes
+    let legacy = Rules {
+        disabled: false,
+        all: Option.None,
+        http: Option.None,
+        https: Option.None,
+        fallback: Option.Some(proxy_of("127.0.0.1:9050")),
+        bypass: Vec.new(),
+    }
+    match select(legacy.clone(), "example.com", false) {
+        .Some(p) => assert p.port == 9050,
+        .None => assert false,
+    }
+    match select(legacy.clone(), "example.com", true) {
+        .Some(p) => assert p.port == 9050,
+        .None => assert false,
+    }
+    // nothing configured: direct
+    let bare = Rules {
+        disabled: false,
+        all: Option.None,
+        http: Option.None,
+        https: Option.None,
+        fallback: Option.None,
+        bypass: Vec.new(),
+    }
+    assert select(bare.clone(), "example.com", false).is_none()
+    assert select(bare.clone(), "example.com", true).is_none()
+}
+
+/// A bypassed host is dialled directly, and --no-proxy overrides everything.
+test "bypass and --no-proxy connect directly" {
+    let rules = Rules {
+        disabled: false,
+        all: Option.Some(proxy_of("127.0.0.1:1080")),
+        http: Option.Some(proxy_of("127.0.0.1:8080")),
+        https: Option.Some(proxy_of("127.0.0.1:8443")),
+        fallback: Option.None,
+        bypass: rules_of("localhost,10.0.0.0/8"),
+    }
+    assert select(rules.clone(), "localhost", false).is_none()
+    assert select(rules.clone(), "10.1.2.3", true).is_none()
+    assert select(rules.clone(), "example.com", false).is_some()
+    let off = Rules { disabled: true, ..rules.clone() }
+    assert select(off.clone(), "example.com", false).is_none()
+    assert select(off.clone(), "localhost", true).is_none()
+}
+
+/// An .onion name always goes through a proxy: a bypass entry naming it is ignored, because a
+/// direct connection could never work and dropping the proxy would be a leak.
+test "an .onion host ignores the bypass list" {
+    let rules = Rules {
+        disabled: false,
+        all: Option.Some(proxy_of("127.0.0.1:9050")),
+        http: Option.None,
+        https: Option.None,
+        fallback: Option.None,
+        bypass: rules_of(".onion,duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"),
+    }
+    assert select(rules.clone(), "abcdef.onion", false).is_some()
+    assert select(rules.clone(), "abc.def.onion", true).is_some()
+    assert is_onion("abcdef.onion")
+    assert is_onion("abcdef.onion:8080")
+    assert !is_onion("onion.example.com")
+    assert onion_url("http://abcdef.onion/file.bin")
+    assert !onion_url("http://example.com/abcdef.onion")
+    // a URL with no scheme still reports its authority
+    assert onion_url("abcdef.onion/x")
+}
+
+/// A proxy value is host:port or socks5://host:port; anything else is a usage error.
+test "proxy specs are validated" {
+    assert proxy_of("127.0.0.1:9050").port == 9050
+    assert proxy_of("socks5://proxy.lan:1080").port == 1080
+    assert parse_proxy("").is_err()
+    assert parse_proxy("   ").is_err()
+    assert parse_proxy("nonsense").is_err()
+    assert parse_proxy(":9050").is_err()
+    assert parse_proxy("127.0.0.1:0").is_err()
+    assert parse_proxy("127.0.0.1:70000").is_err()
+    // the transport is SOCKS5 in this build, so an HTTP proxy is refused, not mangled
+    assert parse_proxy("http://127.0.0.1:3128").is_err()
+}

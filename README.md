@@ -181,7 +181,11 @@ baria2 --upload=http://10.0.0.5:9000/bucket/big.iso --file=big.iso \
 | `--upload-session=<ID>` | derived | resume a specific server-side session |
 | `--upload-style=<custom\|s3>` | custom | upload protocol: baria2's field contract, or S3/OpenStack multipart |
 | `--socks=<HOST:PORT>` | off | tunnel HTTP(S) through a SOCKS5 proxy |
-| `--socks-user=<USER>` / `--socks-password=<PASS>` | none | SOCKS5 username/password (RFC 1929) |
+| `--socks-user=<USER>` / `--socks-password=<PASS>` | none | SOCKS5 username/password (RFC 1929); also applies to the proxies below |
+| `--all-proxy=<HOST:PORT>` | off | tunnel every request through this proxy (SOCKS5) |
+| `--http-proxy=<HOST:PORT>` / `--https-proxy=<HOST:PORT>` | off | proxy for one scheme; wins over `--all-proxy` |
+| `--proxy-bypass=<LIST>` | off | hosts to reach directly: names, `.domains`, IPv4 literals/CIDR blocks |
+| `--no-proxy[=true\|false]` | false | ignore every configured proxy |
 || `--http-user=<USER>` / `--http-passwd=<PASS>` | none | HTTP credentials (Basic/Digest); override `.netrc` |
 || `--no-netrc` | off | do not read `$NETRC` / `~/.netrc` |
 | `-q, --quiet` | off | no progress output |
@@ -214,6 +218,9 @@ off).
 | `max-upload-limit` | `--max-upload-limit` |
 | `user-agent` | `--user-agent` |
 | `socks` | `--socks` |
+| `all-proxy` / `http-proxy` / `https-proxy` | `--all-proxy` / `--http-proxy` / `--https-proxy` |
+| `proxy-bypass` | `--proxy-bypass` |
+| `no-proxy` | `--no-proxy` |
 | `log` | `--log` |
 | `summary-interval` | `--summary-interval` |
 
@@ -373,6 +380,42 @@ possible and what stops DNS from leaking to the local resolver. TLS still runs e
 of the tunnel, verified by SNI and SAN as usual. A dead proxy is a hard error (exit 6), never a
 silent fallback to a direct connection.
 
+### Per-scheme proxies and bypass (aria2's names)
+
+`--socks` is one switch for the whole run; `--all-proxy`, `--http-proxy`, `--https-proxy`,
+`--proxy-bypass` and `--no-proxy` are the aria2-compatible selection on top of it:
+
+| Setting | Applies to |
+|---|---|
+| `--http-proxy=HOST:PORT` | every `http://` request (whichever host, except the bypassed) |
+| `--https-proxy=HOST:PORT` | every `https://` request |
+| `--all-proxy=HOST:PORT` | any request no scheme-specific proxy covers |
+| `--socks=HOST:PORT` | the same requests `--all-proxy` covers, when `--all-proxy` is unset |
+| `--proxy-bypass=LIST` | hosts that are dialled directly instead |
+| `--no-proxy` | everything is dialled directly; the configured proxies are ignored |
+
+Precedence for one request is: the proxy naming its scheme, then `--all-proxy`, then `--socks`.
+The decision is made per request from that request's host and scheme, so a redirect to another
+scheme or another host is judged again — `https://` at the end of a redirect chain uses
+`--https-proxy`, not the `--http-proxy` that started it.
+
+Every proxy in this build is a **SOCKS5** endpoint (`host:port` or `socks5://host:port`): the
+HTTP CONNECT proxy protocol is not implemented, and `--http-proxy=http://…` is rejected with
+exit 2 rather than mangled into a hostname. `--socks-user`/`--socks-password` apply to all of
+them; aria2's per-proxy credentials are not implemented.
+
+`--proxy-bypass` takes comma- or space-separated entries in three forms: an exact hostname
+(`localhost`, `files.example.com`), a domain with a leading dot (`.example.com`, which also
+covers `example.com` itself and everything under it) and an IPv4 literal or CIDR block
+(`10.0.0.7`, `10.0.0.0/8`, `192.168.0.0/16`). A malformed entry — a bad width, a numeric token
+that is not an address, an empty list — exits 2, so a typo cannot silently disable a bypass.
+
+`.onion` names are the exception to bypassing: they only exist inside a proxy, so a bypass entry
+that names one is **ignored** and the request still goes through the proxy. `--no-proxy` with an
+`.onion` URL is refused with exit 2 instead of failing at DNS, because there is no route to it
+in the first place. A torrent over any configured proxy is refused (exit 2) for the reason in
+B-15: DHT, UDP trackers and peer connections never pass through a TCP proxy.
+
 Rate limits are token buckets (aria2's four flags, values like `5M` or `800K`, 1024-based).
 Each bucket starts full, so the first second runs at twice the nominal rate before settling —
 the same burst behaviour aria2 has, and the reason a test asserts a lower bound on elapsed
@@ -459,7 +502,7 @@ missing.
   it learned this run, and stores announcements in memory only (30-minute TTL). The saved node
   table is capped at 200 entries.
 - Choking is a fixed slot count (`--max-uploads`), not tit-for-tat.
-- No HTTP proxy support and no credential handling.
+- No HTTP CONNECT proxy support (only SOCKS5) and no per-proxy credentials.
 - `md5` verification reads the file whole in this build (sha-1 and sha-256 stream in 1 MiB
   chunks), so it is refused above 512 MiB.
 - Real-swarm behaviour depends on peers actually being reachable; a lookup can return dozens

@@ -56,9 +56,11 @@ pub struct Meta {
 }
 
 /// Opens the socket for one request, honouring the transport policy: through a proxy the
-/// hostname is handed to the proxy unresolved, which is what makes .onion hosts reachable.
+/// hostname is handed to the proxy unresolved, which is what makes .onion hosts reachable. The
+/// proxy itself is chosen per request (B-34), so a bypassed host dials directly.
 pub fn open_conn(u: baria2.url.Url, policy: baria2.net.TlsPolicy) -> Result<std.os.Fd, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
-    match policy.socks {
+    let route = baria2.proxy.select(policy.proxies, u.host.clone(), u.secure)
+    match route {
         .Some(proxy) => {
             match baria2.socks.connect(proxy, u.host.clone(), u.port, policy.connect_ms) {
                 .Ok(fd) => .Ok(fd),
