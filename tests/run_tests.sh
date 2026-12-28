@@ -1380,6 +1380,136 @@ for bad_b28 in "--bt-metadata-only=yes" "--bt-metadata-only=2" "--bt-save-metada
 done
 stop_seed
 
+say "== magnet metadata cache (B-28 load) =="
+# --bt-load-saved-metadata makes a cached <infohash>.torrent the metainfo, so a later magnet
+# skips the ut_metadata walk (and the tracker/DHT round trip that only feeds it). The magnets
+# below name a dead tracker and a closed DHT port: with the flag the saved file's announce list
+# is the only way to reach the peer, without it there is nothing to download from at all.
+LC_TP=$(free_port); LC_PP=$(free_port); LC_DEAD=$(free_port); LC_LP=$(free_port)
+start_seed "$TOR/lc.bin" "$TOR/lc.torrent" --size 524288 --piece 16384 --tracker-port "$LC_TP" --peer-port "$LC_PP"
+LC_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)
+LC_SRC=$(shasum -a 256 "$TOR/lc.bin" | cut -d' ' -f1)
+LC_TR="magnet:?xt=urn:btih:${LC_HASH}&dn=lc.bin&tr=http://127.0.0.1:${LC_TP}/announce"
+LC_COLD="magnet:?xt=urn:btih:${LC_HASH}&dn=lc.bin&tr=http://127.0.0.1:${LC_DEAD}/announce"
+
+# The cache is exactly the file --bt-metadata-only writes; the load path consumes it.
+$BIN -q -d "$TOR/lccache" --bt-metadata-only=true "$LC_TR"
+expect_code "B-28c: --bt-metadata-only seeds the cache" 0 $?
+if [ -f "$TOR/lccache/${LC_HASH}.torrent" ]; then
+  ok "B-28c: the cache holds <infohash>.torrent"
+else
+  bad "B-28c: no cached metainfo to load"
+fi
+
+# Loaded from --dir: the metadata walk never runs, and the payload still arrives byte-exact.
+mkdir -p "$TOR/lcload"
+cp "$TOR/lccache/${LC_HASH}.torrent" "$TOR/lcload/"
+$BIN -d "$TOR/lcload" --bt-load-saved-metadata=true --no-default-trackers --no-dht-announce \
+  --dht-bootstrap "127.0.0.1:${LC_DEAD}" --listen-port "$LC_LP" "$LC_COLD" >"$WORK/lcload.log" 2>&1
+expect_code "B-28c: a cached .torrent starts a magnet whose tracker and DHT are dead" 0 $?
+if grep -q "metadata loaded from" "$WORK/lcload.log"; then
+  ok "B-28c: the run reports the cached metainfo"
+else
+  bad "B-28c: the cached metainfo was not used"
+fi
+if [ -f "$TOR/lcload/lc.bin" ] && [ "$(shasum -a 256 "$TOR/lcload/lc.bin" | cut -d' ' -f1)" = "$LC_SRC" ]; then
+  ok "B-28c: the payload from the cached metainfo is byte-exact"
+else
+  bad "B-28c: the payload from the cached metainfo differs"
+fi
+
+# Flag off, same cache on disk: today's behaviour, no peer and no metadata, exit 7.
+$BIN -q -d "$TOR/lcnoflag" --no-default-trackers --no-dht-announce \
+  --dht-bootstrap "127.0.0.1:${LC_DEAD}" --listen-port "$LC_LP" "$LC_COLD" >/dev/null 2>&1
+expect_code "B-28c: without the flag a tracker-less magnet still fails on discovery" 7 $?
+
+# An explicit =false is the same as leaving it out.
+$BIN -q -d "$TOR/lcfalse" --bt-load-saved-metadata=false --no-default-trackers --no-dht-announce \
+  --listen-port "$LC_LP" "$LC_TR"
+expect_code "B-28c: --bt-load-saved-metadata=false keeps the network path" 0 $?
+if [ -f "$TOR/lcfalse/lc.bin" ] && [ "$(shasum -a 256 "$TOR/lcfalse/lc.bin" | cut -d' ' -f1)" = "$LC_SRC" ]; then
+  ok "B-28c: the flag off downloads through ut_metadata as before"
+else
+  bad "B-28c: the flag off changed the download"
+fi
+if [ ! -e "$TOR/lcfalse/${LC_HASH}.torrent" ]; then
+  ok "B-28c: loading never writes a .torrent of its own"
+else
+  bad "B-28c: the load path wrote a .torrent"
+fi
+
+# The second place searched: ~/.cache/baria2/<infohash>.torrent.
+mkdir -p "$TOR/lchome/.cache/baria2"
+cp "$TOR/lccache/${LC_HASH}.torrent" "$TOR/lchome/.cache/baria2/"
+HOME="$TOR/lchome" $BIN -d "$TOR/lchomeout" --bt-load-saved-metadata=true --no-default-trackers \
+  --no-dht-announce --dht-bootstrap "127.0.0.1:${LC_DEAD}" --listen-port "$LC_LP" "$LC_COLD" \
+  >"$WORK/lchome.log" 2>&1
+expect_code "B-28c: the home cache directory is searched too" 0 $?
+if grep -q "lchome/.cache/baria2" "$WORK/lchome.log"; then
+  ok "B-28c: the metainfo came from ~/.cache/baria2"
+else
+  bad "B-28c: the home cache was not used"
+fi
+if [ -f "$TOR/lchomeout/lc.bin" ] && [ "$(shasum -a 256 "$TOR/lchomeout/lc.bin" | cut -d' ' -f1)" = "$LC_SRC" ]; then
+  ok "B-28c: the payload from the home cache is byte-exact"
+else
+  bad "B-28c: the payload from the home cache differs"
+fi
+
+# A damaged cache is a miss, not a failure: the network path runs to completion.
+mkdir -p "$TOR/lcbad"
+printf 'd4:infoi1e' > "$TOR/lcbad/${LC_HASH}.torrent"
+$BIN -d "$TOR/lcbad" --bt-load-saved-metadata=true --no-default-trackers --no-dht-announce \
+  --listen-port "$LC_LP" "$LC_TR" >"$WORK/lcbad.log" 2>&1
+expect_code "B-28c: a corrupted cached .torrent falls back to the network" 0 $?
+if grep -q "metadata loaded from" "$WORK/lcbad.log"; then
+  bad "B-28c: a corrupted cache was accepted"
+else
+  ok "B-28c: a corrupted cache is treated as absent"
+fi
+if [ -f "$TOR/lcbad/lc.bin" ] && [ "$(shasum -a 256 "$TOR/lcbad/lc.bin" | cut -d' ' -f1)" = "$LC_SRC" ]; then
+  ok "B-28c: the fallback download is byte-exact"
+else
+  bad "B-28c: the fallback download differs"
+fi
+
+# A valid .torrent for a different infohash is a miss too: the hash decides, not the name.
+mkdir -p "$TOR/lcmis"
+cp "$TOR/single.torrent" "$TOR/lcmis/${LC_HASH}.torrent"
+$BIN -d "$TOR/lcmis" --bt-load-saved-metadata=true --no-default-trackers --no-dht-announce \
+  --listen-port "$LC_LP" "$LC_TR" >"$WORK/lcmis.log" 2>&1
+expect_code "B-28c: a cached .torrent with another infohash falls back" 0 $?
+if [ -f "$TOR/lcmis/lc.bin" ] && [ "$(shasum -a 256 "$TOR/lcmis/lc.bin" | cut -d' ' -f1)" = "$LC_SRC" ]; then
+  ok "B-28c: a mismatched cache is ignored and the right torrent arrives"
+else
+  bad "B-28c: a mismatched cache was used"
+fi
+
+# The config file sets it the way ~/.baria2.toml sets every other boolean.
+mkdir -p "$TOR/lccfg/.cache/baria2"
+cp "$TOR/lccache/${LC_HASH}.torrent" "$TOR/lccfg/.cache/baria2/"
+printf 'bt-load-saved-metadata = true\n' > "$TOR/lccfg/.baria2.toml"
+HOME="$TOR/lccfg" $BIN -d "$TOR/lccfgout" --no-default-trackers --no-dht-announce \
+  --dht-bootstrap "127.0.0.1:${LC_DEAD}" --listen-port "$LC_LP" "$LC_COLD" >"$WORK/lccfg.log" 2>&1
+expect_code "B-28c: bt-load-saved-metadata in the config file is honored" 0 $?
+if grep -q "metadata loaded from" "$WORK/lccfg.log"; then
+  ok "B-28c: the config key enables the cached metainfo"
+else
+  bad "B-28c: the config key was ignored"
+fi
+
+# aria2-style boolean: a typo, a missing value or a bad config value is a usage error.
+for bad_lc in "--bt-load-saved-metadata=yes" "--bt-load-saved-metadata=1"; do
+  $BIN -q -d "$TOR/lcbadflag" "$bad_lc" "$LC_TR" >/dev/null 2>&1
+  expect_code "B-28c: ${bad_lc} is a usage error" 2 $?
+done
+$BIN -q "$LC_TR" --bt-load-saved-metadata >/dev/null 2>&1
+expect_code "B-28c: --bt-load-saved-metadata without a value is a usage error" 2 $?
+printf 'bt-load-saved-metadata = maybe\n' > "$TOR/lccfg/.baria2.toml"
+HOME="$TOR/lccfg" $BIN -q -d "$TOR/lccfgout" "$LC_TR" >/dev/null 2>&1
+expect_code "B-28c: a bad config value is a usage error" 2 $?
+stop_seed
+
 say "== seeding =="
 start_seed "$TOR/sw.bin" "$TOR/sw.torrent" --size 393216 --piece 32768 --tracker-port 49360 --peer-port 49361
 SW_SRC=$(shasum -a 256 "$TOR/sw.bin" | cut -d' ' -f1)

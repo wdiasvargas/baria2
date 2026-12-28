@@ -632,6 +632,31 @@ pub fn run_magnet(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolic
     }
 
     let peer_id = make_peer_id()
+    // B-28: a `.torrent` cached by an earlier run already holds the info dictionary, so the
+    // ut_metadata walk — and the tracker/DHT round trip that only feeds it — can be skipped.
+    // A miss, an unreadable file or one whose infohash does not match just falls through to
+    // the network path below; a broken cache never fails the download.
+    if cfg.bt_load_saved_metadata {
+        let hit = load_saved_metadata(link.info_hash, cfg.dir.clone())
+        match hit {
+            .Some(found) => {
+                let (meta, path) = found
+                if !cfg.quiet {
+                    std.sys.Stdio.eprintln("baria2: metadata loaded from ${path}")
+                }
+                // The cache carries the announce list; the link's own trackers still count.
+                meta.trackers = baria2.trackers.merge(meta.trackers.clone(), link.trackers.clone())
+                if cfg.bt_metadata_only {
+                    if !cfg.quiet {
+                        std.sys.Stdio.eprintln("baria2: metadata only: ${meta.info.files.len()} file(s), ${baria2.progress.scale(meta.info.total_length)} — nothing else requested")
+                    }
+                    return 0u16
+                }
+                return run_meta(move meta, cfg, policy)
+            }
+            .None => {}
+        }
+    }
     let peers: Vec<baria2.tracker.Peer> = Vec.new()
     if link.trackers.len() > 0 {
         let found = baria2.tracker.discover(link.trackers.clone(), link.info_hash, peer_id, cfg.listen_port, link.length ?? 0, policy.clone())
@@ -708,6 +733,43 @@ pub fn run_magnet(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolic
         return 0u16
     }
     run_meta(meta, cfg, policy)
+}
+
+/// A `.torrent` an earlier run cached for this magnet: `<dir>/<infohash>.torrent` first, then
+/// `~/.cache/baria2/<infohash>.torrent`. A missing, unreadable or damaged file — and one whose
+/// infohash is not the link's — counts as absent, so the caller keeps the network path.
+fn load_saved_metadata(info_hash: [u8; 20], dir: str) -> Option<(baria2.torrent.Meta, str)> needs { std.sys.Fs, std.sys.Env } {
+    let name = "${baria2.torrent.hex_hash(info_hash)}.torrent"
+    let paths: Vec<str> = Vec.new()
+    paths.push(std.path.join(dir, name.clone()))
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(home) => paths.push(std.path.join("${home}/.cache/baria2", name.clone())),
+        .None => {}
+    }
+    let i: u64 = 0
+    while i < paths.len() {
+        let path = paths[i].clone()
+        i += 1
+        let read: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(path.clone())?) } catch { _ => .Err(()) }
+        let bytes = match read {
+            .Ok(b) => b,
+            .Err(_) => continue,
+        }
+        let parsed = baria2.torrent.parse(move bytes)
+        let meta = match parsed {
+            .Ok(m) => m,
+            .Err(_) => continue,
+        }
+        let same = true
+        let j: u64 = 0
+        while j < 20 {
+            if meta.info_hash[j] != info_hash[j] { same = false }
+            j += 1
+        }
+        if !same { continue }
+        return Option.Some((meta, path))
+    }
+    Option.None
 }
 
 /// Writes a magnet's metainfo as a `.torrent`: `<infohash>.torrent` under `dir`, or `out`
