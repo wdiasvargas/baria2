@@ -41,6 +41,10 @@ phase lands with tests that prove the behaviour end to end.
   connection pool pulls from the shared queue, so a throttled connection only holds its own unit.
   `-s 1` keeps its one-request meaning; a unit completed by an earlier run now counts as finished
   instead of being silently skipped. 14 new suite cases (206 total).
+- B-29: `--select-file=<1,3-5|all>` selects files inside a multi-file torrent. Unselected pieces
+  are marked SKIP (never requested, verified, reported or advertised while seeding), progress and
+  resume use the selected bytes, and selection works for magnet/ut_metadata downloads too. 19 new
+  suite cases (214 total).
 
 ## [0.17.0] - 2026-12-27
 

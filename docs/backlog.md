@@ -192,10 +192,15 @@ that uses them as the whole job, which is what a scheduled integrity sweep wants
 from a magnet and stop — useful for triage (what is in this swarm?) and for caching metadata so a
 later run does not repeat the DHT walk.
 
-### B-29 — Selecting files inside a torrent (P1, M)
-`--select-file`. The engine already reads across a multi-file torrent, but every file is fetched;
-there is no way to ask for two episodes out of fifty. On a 100 GiB torrent that is the difference
-between usable and not.
+### B-29 — Selecting files inside a torrent (P1, M) — DONE
+
+`--select-file=<1,3-5|all>` parses aria2-style 1-based indexes, comma lists and ranges and maps the
+selected files to pieces/bytes. Unselected pieces get a SKIP state so they are never requested,
+verified, counted or advertised while seeding; `write_piece`/`prepare_dirs` skip unselected files,
+progress and completion use the selected bytes, and `verify_existing` resumes against the same
+selection. Magnet/ut_metadata selection and single-file torrents work; malformed or out-of-range
+indexes exit 2 before any network I/O. The three-file fixture covers file-2-only (12/32 pieces),
+`1,3`, `2-3`, `all`, magnet selection and the invalid cases.
 
 ### B-30 — Seeding policy (P2, S)
 `--seed-ratio` and `--bt-stop-timeout`: stop after a share ratio, or when the swarm stalls. Today
