@@ -71,7 +71,8 @@ fn read_n(mut w: Wire, n: u64, deadline: u64) -> Result<std.bytes.Bytes, WireErr
 
 /// Dials a peer and performs the 68-byte BitTorrent handshake.
 pub fn connect(host: str, port: u16, info_hash: [u8; 20], peer_id: [u8; 20]) -> Result<Wire, WireError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots } {
-    let dialed: Result<std.os.Fd, ()> = try { .Ok(baria2.net.dial(host, port)?) } catch { _ => .Err(()) }
+    // BitTorrent peers keep an unbounded connect: `--connect-timeout` is an HTTP knob (B-23).
+    let dialed: Result<std.os.Fd, ()> = try { .Ok(baria2.net.dial(host, port, 0)?) } catch { _ => .Err(()) }
     let fd = match dialed {
         .Ok(f) => f,
         .Err(_) => return .Err(bad("cannot connect to ${host}:${port}")),

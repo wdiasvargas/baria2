@@ -216,6 +216,8 @@ pub fn post_chunk(plan: Plan, index: u64, move body: Vec<u8>, policy: baria2.net
     for h in plan.headers.clone() { extra.push((h.0.clone(), h.1.clone())) }
     extra.push(("Content-Type".clone(), "multipart/form-data; boundary=----baria2Boundary7f3a".clone()))
     extra.push(("User-Agent".clone(), plan.ua.clone()))
+    // B-23: the reply head and body reads honour --timeout like every other HTTP read.
+    let read_ms = policy.read_ms
     let head = baria2.http.request_head_length("POST", baria2.url.request_target(u.clone()), baria2.url.host_header(u.clone()), extra, body.len())
     let sock = match move hint {
         .Some(s) => s,
@@ -244,7 +246,7 @@ pub fn post_chunk(plan: Plan, index: u64, move body: Vec<u8>, policy: baria2.net
         }
     }
 
-    let r = baria2.net.reader(move sock)
+    let r = baria2.net.reader(move sock, read_ms)
     let read = try { baria2.net.read_head_bytes(mut r, 65536)? }
     let raw = match read {
         .Ok(b) => b,
@@ -525,6 +527,8 @@ fn send_body(plan: Plan, method: str, query: Option<str>, ctype: Option<str>, mo
         .None => {}
     }
     extra.push(("User-Agent".clone(), plan.ua.clone()))
+    // B-23: the reply head and body reads honour --timeout like every other HTTP read.
+    let read_ms = policy.read_ms
     let head = baria2.http.request_head_length(method.clone(), target.clone(), baria2.url.host_header(u.clone()), extra, body.len())
     let sock = match move hint {
         .Some(s) => s,
@@ -553,7 +557,7 @@ fn send_body(plan: Plan, method: str, query: Option<str>, ctype: Option<str>, mo
         }
     }
 
-    let r = baria2.net.reader(move sock)
+    let r = baria2.net.reader(move sock, read_ms)
     let read = try { baria2.net.read_head_bytes(mut r, 65536)? }
     let raw = match read {
         .Ok(b) => b,

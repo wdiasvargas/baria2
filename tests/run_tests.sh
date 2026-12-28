@@ -818,6 +818,187 @@ else
   say "  skip B-05 backoff unit tests: no blood toolchain at $BLOOD_BIN"
 fi
 
+say "== retry and timeout knobs (B-23) =="
+# Every knob is checked against a server behaviour that only it can fix: countable dropped
+# bodies (/retry/<k>/...), an answer that never comes (/silent/...), a trickle, and a blackholed
+# connect. The two pure decisions live in unit tests, like B-05's delay ladder.
+if [ -x "$BLOOD_BIN" ]; then
+  for b23_case in "baria2.backoff.retry wait sits on top of the jittered window" "baria2.worker.lowest speed only trips on a full window below the limit"; do
+    if "$BLOOD_BIN" test "$b23_case" --engine native > "$WORK/b23-unit.log" 2>&1; then
+      ok "B-23: ${b23_case#baria2.*.}"
+    else
+      bad "B-23: ${b23_case#baria2.*.}"
+      tail -n 4 "$WORK/b23-unit.log" | sed 's/^/       /'
+    fi
+  done
+else
+  say "  skip B-23 unit tests: no blood toolchain at $BLOOD_BIN"
+fi
+
+# --max-tries: the server drops the body of the first two GETs, so three attempts must finish it.
+stats_reset /retry/2/file.bin
+$BIN -q --max-tries=3 -d "$WORK/b23a" -o f.bin "$BASE/retry/2/file.bin"
+expect_code "B-23: --max-tries=3 rides out two dropped bodies" 0 $?
+cmp_hash "B-23: content after the retries is byte-exact" "$WORK/b23a/f.bin"
+R2=$(stats_field /retry/2/file.bin requests)
+if [ "$R2" -eq 4 ]; then
+  ok "B-23: 1 probe HEAD + 3 attempts = $R2 requests"
+else
+  bad "B-23: --max-tries=3 made $R2 requests (wanted 4)"
+fi
+
+# The same server, two attempts: the download has to give up instead of retrying forever.
+stats_reset /retry/9/file.bin
+$BIN -q --max-tries=2 -d "$WORK/b23b" -o f.bin "$BASE/retry/9/file.bin" >/dev/null 2>&1
+expect_code "B-23: --max-tries=2 gives up on a path that never recovers (7)" 7 $?
+R9=$(stats_field /retry/9/file.bin requests)
+if [ "$R9" -eq 3 ]; then
+  ok "B-23: exactly 2 attempts ($R9 requests with the probe)"
+else
+  bad "B-23: --max-tries=2 made $R9 requests (wanted 3)"
+fi
+
+# The segment path shares the same budget: /retryr/... is Range-capable, so this is
+# download_segment's own attempt loop, not the single-connection one.
+stats_reset /retryr/9/file.bin
+$BIN -q -x 1 -s 1 --max-tries=1 -d "$WORK/b23j" -o f.bin "$BASE/retryr/9/file.bin" >/dev/null 2>&1
+expect_code "B-23: a segment gets one attempt with --max-tries=1 (7)" 7 $?
+RR=$(stats_field /retryr/9/file.bin requests)
+if [ "$RR" -eq 2 ]; then
+  ok "B-23: the segment path made 1 attempt ($RR requests with the probe)"
+else
+  bad "B-23: the segment path made $RR requests (wanted 2)"
+fi
+stats_reset /retryr/2/file.bin
+$BIN -q -x 1 -s 1 --max-tries=3 -d "$WORK/b23k" -o f.bin "$BASE/retryr/2/file.bin"
+expect_code "B-23: --max-tries=3 recovers a segment" 0 $?
+cmp_hash "B-23: segmented content after the retries" "$WORK/b23k/f.bin"
+
+# --retry-wait: the same single dropped body, once with a 1 s floor and once without. The
+# jittered ladder alone is under a second, so the difference can only be the flag.
+t0=$(date +%s%N)
+$BIN -q --max-tries=2 --retry-wait=1 -d "$WORK/b23c" -o f.bin "$BASE/retry/1/wait.bin"
+B23_RC=$?
+t1=$(date +%s%N)
+B23_WAITED=$(( (t1 - t0) / 1000000 ))
+expect_code "B-23: --retry-wait=1 retry succeeds" 0 "$B23_RC"
+cmp_hash "B-23: content after --retry-wait" "$WORK/b23c/f.bin"
+if [ "$B23_WAITED" -ge 950 ]; then
+  ok "B-23: --retry-wait=1 waited ${B23_WAITED}ms before the retry"
+else
+  bad "B-23: --retry-wait=1 waited only ${B23_WAITED}ms"
+fi
+t0=$(date +%s%N)
+$BIN -q --max-tries=2 --retry-wait=0 -d "$WORK/b23d" -o f.bin "$BASE/retry/1/nowait.bin"
+B23_RC=$?
+t1=$(date +%s%N)
+B23_NOWAIT=$(( (t1 - t0) / 1000000 ))
+expect_code "B-23: --retry-wait=0 retry succeeds" 0 "$B23_RC"
+if [ "$B23_NOWAIT" -lt 900 ]; then
+  ok "B-23: --retry-wait=0 retried after ${B23_NOWAIT}ms (jitter only)"
+else
+  bad "B-23: --retry-wait=0 took ${B23_NOWAIT}ms, so something else waited"
+fi
+
+# --timeout: /silent/ accepts and never answers. With one attempt the run can only end at the
+# read deadline, so the elapsed time is the flag; 3 s must take about three times as long as 1 s.
+t0=$(date +%s%N)
+$BIN -q --timeout=1 --max-tries=1 -d "$WORK/b23e" -o f.bin "$BASE/silent/a.bin" >/dev/null 2>&1
+B23_RC=$?
+t1=$(date +%s%N)
+B23_1S=$(( (t1 - t0) / 1000000 ))
+expect_code "B-23: --timeout=1 abandons a silent server (7)" 7 "$B23_RC"
+if [ "$B23_1S" -ge 900 ] && [ "$B23_1S" -lt 5000 ]; then
+  ok "B-23: --timeout=1 gave up after ${B23_1S}ms"
+else
+  bad "B-23: --timeout=1 took ${B23_1S}ms"
+fi
+t0=$(date +%s%N)
+$BIN -q --timeout=3 --max-tries=1 -d "$WORK/b23f" -o f.bin "$BASE/silent/b.bin" >/dev/null 2>&1
+B23_RC=$?
+t1=$(date +%s%N)
+B23_3S=$(( (t1 - t0) / 1000000 ))
+expect_code "B-23: --timeout=3 abandons a silent server (7)" 7 "$B23_RC"
+if [ "$B23_3S" -ge 2800 ] && [ "$B23_3S" -lt 9000 ]; then
+  ok "B-23: --timeout=3 gave up after ${B23_3S}ms (the knob, not a constant)"
+else
+  bad "B-23: --timeout=3 took ${B23_3S}ms against ${B23_1S}ms for --timeout=1"
+fi
+
+# The config file carries the same keys: a 1 s timeout there must end the silent download too.
+mkdir -p "$WORK/b23home" "$WORK/b23g"
+printf 'timeout = 1\nmax-tries = 1\n' > "$WORK/b23home/.baria2.toml"
+t0=$(date +%s%N)
+HOME="$WORK/b23home" $BIN -q -d "$WORK/b23g" -o f.bin "$BASE/silent/c.bin" >/dev/null 2>&1
+B23_RC=$?
+t1=$(date +%s%N)
+B23_CFG=$(( (t1 - t0) / 1000000 ))
+expect_code "B-23: config 'timeout'/'max-tries' reach the transport (7)" 7 "$B23_RC"
+if [ "$B23_CFG" -lt 5000 ]; then
+  ok "B-23: config timeout=1 gave up after ${B23_CFG}ms"
+else
+  bad "B-23: config timeout=1 took ${B23_CFG}ms"
+fi
+
+# --lowest-speed-limit: /trickle.bin sends ~10 KiB/s, far under a 100 KiB/s floor.
+t0=$(date +%s%N)
+$BIN --lowest-speed-limit=100K --max-tries=1 -d "$WORK/b23h" -o f.bin "$BASE/trickle.bin" >/dev/null 2>"$WORK/b23-trickle.err"
+B23_RC=$?
+t1=$(date +%s%N)
+B23_SLOW=$(( (t1 - t0) / 1000000 ))
+expect_code "B-23: --lowest-speed-limit aborts a trickling transfer (7)" 7 "$B23_RC"
+if grep -q -- "--lowest-speed-limit=102400" "$WORK/b23-trickle.err"; then
+  ok "B-23: the abort names --lowest-speed-limit and the limit"
+else
+  bad "B-23: the slow-transfer abort said: $(head -n 2 "$WORK/b23-trickle.err" | tr '\n' ' ')"
+fi
+if [ "$B23_SLOW" -lt 6000 ]; then
+  ok "B-23: the trickle was abandoned after ${B23_SLOW}ms"
+else
+  bad "B-23: the trickle held on for ${B23_SLOW}ms"
+fi
+
+# --connect-timeout: an address that neither answers nor refuses. The probe picks one, because
+# a sandbox may refuse everything, in which case there is nothing to bound and the case is skipped.
+B23_BH=$(python3 -c '
+import select, socket
+for host in ("10.255.255.1", "192.0.2.1", "198.51.100.1", "203.0.113.1"):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setblocking(False)
+    try:
+        s.connect_ex((host, 80))
+        ready, _, _ = select.select([], [s], [], 1.0)
+        pending = (not ready) and s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
+    except OSError:
+        pending = False
+    s.close()
+    if pending:
+        print(host)
+        break
+')
+if [ -n "$B23_BH" ]; then
+  t0=$(date +%s%N)
+  $BIN -q --connect-timeout=1 --max-tries=1 -d "$WORK/b23i" -o f.bin "http://$B23_BH/x.bin" >/dev/null 2>&1
+  B23_RC=$?
+  t1=$(date +%s%N)
+  B23_CONN=$(( (t1 - t0) / 1000000 ))
+  expect_code "B-23: --connect-timeout=1 bounds a blackholed connect (6)" 6 "$B23_RC"
+  if [ "$B23_CONN" -ge 900 ] && [ "$B23_CONN" -lt 8000 ]; then
+    ok "B-23: the connect to $B23_BH gave up after ${B23_CONN}ms"
+  else
+    bad "B-23: the connect to $B23_BH took ${B23_CONN}ms"
+  fi
+else
+  say "  skip --connect-timeout: no blackholed address answered the probe"
+fi
+
+# Values that cannot mean anything are a usage error, not a silent clamp.
+for b23_bad in "--max-tries=0" "--max-tries=abc" "--retry-wait=-1" "--timeout=x" \
+               "--connect-timeout=soon" "--lowest-speed-limit=fast"; do
+  $BIN -q "$b23_bad" "$BASE/file.bin" >/dev/null 2>&1
+  expect_code "B-23: ${b23_bad} is a usage error" 2 $?
+done
+
 say "== BitTorrent =="
 # Local seeder + HTTP tracker: deterministic swarm, no internet needed.
 TOR=$WORK/tor; mkdir -p "$TOR"

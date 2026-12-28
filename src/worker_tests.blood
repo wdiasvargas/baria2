@@ -1,0 +1,21 @@
+namespace baria2.worker
+
+/// B-23: `--lowest-speed-limit` is measured, not assumed. A window shorter than a second says
+/// nothing (a slow first read is not a slow transfer), zero disables the check, and the rate is
+/// computed from bytes moved over the window's own length so a jittery read cannot fake it.
+test "lowest speed only trips on a full window below the limit" {
+    // Nothing measured yet: every short window passes, whatever the rate implied.
+    assert !below_lowest_speed(1000000, 0, 0)
+    assert !below_lowest_speed(1000000, 1, 999999999)
+    // A full window that moved nothing is as slow as it gets.
+    assert below_lowest_speed(1000000, 0, 1000000000)
+    // Exactly at the limit is not "below" it.
+    assert !below_lowest_speed(1000, 1000, 1000000000)
+    assert below_lowest_speed(1000, 999, 1000000000)
+    // A trickle: 8 KiB in one second cannot satisfy 100 KiB/s.
+    assert below_lowest_speed(102400, 8192, 1000000000)
+    // The same bytes over a shorter window are fine.
+    assert !below_lowest_speed(102400, 8192, 60000000)
+    // Zero means off, including against a transfer that moved nothing.
+    assert !below_lowest_speed(0, 0, 10000000000)
+}

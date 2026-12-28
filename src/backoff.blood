@@ -41,6 +41,24 @@ pub fn delay_ms(attempt: u64, draw: u64) -> u64 {
 /// Sleeps for the delay of retry number `attempt`, jitter drawn from the OS random source.
 pub fn sleep(attempt: u64) needs { std.sys.Random, std.tasks.Tasks } {
     let ms = delay_ms(attempt, random_u64())
+    sleep_ms(ms)
+}
+
+/// B-23: `--retry-wait` is a floor under the jittered window. A stated base wait is what a caller
+/// asked for, and the jitter still spreads `-x 16` workers over [window / 2, window] on top of it,
+/// so a longer wait never turns back into a synchronised one.
+pub fn wait_ms(base_ms: u64, attempt: u64, draw: u64) -> u64 {
+    base_ms + delay_ms(attempt, draw)
+}
+
+/// `sleep`, plus the configured base wait before retry number `attempt`.
+pub fn sleep_with(base_ms: u64, attempt: u64) needs { std.sys.Random, std.tasks.Tasks } {
+    let ms = wait_ms(base_ms, attempt, random_u64())
+    sleep_ms(ms)
+}
+
+/// One sleep, shared by both ladders. A failing scheduler shortens the wait, never the retries.
+fn sleep_ms(ms: u64) needs { std.tasks.Tasks } {
     let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(ms.to_i64()))?) } catch { _ => .Ok(()) }
 }
 

@@ -20,6 +20,16 @@ pub struct Config {
     pub max_overall_upload: u64,
     pub max_upload: u64,
     pub min_split_size: u64,
+    /// B-23: attempts per download and per segment (`--max-tries`).
+    pub max_tries: u64,
+    /// Base wait before a retry, in seconds; the jittered ladder of B-05 is added on top.
+    pub retry_wait: u64,
+    /// Read/idle timeout for one socket read, in seconds (0 = wait without one).
+    pub timeout: u64,
+    /// Budget for one connect attempt, in seconds (0 = let the OS decide).
+    pub connect_timeout: u64,
+    /// Abort a transfer whose measured rate stays below this many bytes/s (0 = off).
+    pub lowest_speed_limit: u64,
     /// PEM bundle used instead of the system anchors (private CA / self-signed test server).
     pub ca_certificate: Option<str>,
     /// Ceiling on simultaneous BitTorrent peers.
@@ -93,6 +103,16 @@ usage: baria2 [options] <url...>
   -i, --input-file=<FILE>              read URIs from FILE (one per line, TAB-separated
                                        mirrors, indented key=value options; '-' = stdin)
       --min-split-size=<BYTES>         do not split below this size (default: 524288)
+      --max-tries=<N>                  attempts per download and per segment (default: 4,
+                                       1 = no retry)
+      --retry-wait=<SEC>               base wait before a retry; jitter is added on top
+                                       (default: 0)
+      --timeout=<SEC>                  read/idle timeout for one socket read (default: 15,
+                                       0 = wait without one)
+      --connect-timeout=<SEC>          budget for one connect attempt (default: 60,
+                                       0 = let the OS decide)
+      --lowest-speed-limit=<SPEED>     abort a transfer that stays below this rate, e.g. 5K
+                                       or 2M (default: 0 = off)
       --ca-certificate=<FILE>          trust this PEM bundle instead of the system roots
       --max-peers=<N>                  simultaneous BitTorrent peers (default 20)
       --dht-bootstrap=<host:port,...>  DHT entry points (default: public routers)
@@ -154,6 +174,14 @@ pub fn default_config() -> Config {
         max_overall_upload: 0,
         max_upload: 0,
         min_split_size: 524288,
+        // B-23 defaults preserve yesterday's behaviour where there was one: four attempts and
+        // the 15 s read deadline of B-04. The connect budget is aria2's 60 s, because "wait for
+        // the OS" meant minutes on a blackholed port.
+        max_tries: 4,
+        retry_wait: 0,
+        timeout: 15,
+        connect_timeout: 60,
+        lowest_speed_limit: 0,
         ca_certificate: Option<str>.None,
         max_peers: 20,
         dht_bootstrap: Option<str>.None,
@@ -359,6 +387,36 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                         .None => { return .Err(bad_value("--min-split-size", value)) }
                     }
                 }
+                .Some(.MaxTries) => {
+                    match parse_positive(value) {
+                        .Some(n) => cfg.max_tries = std.num.min(100, n),
+                        .None => { return .Err(bad_value("--max-tries", value)) }
+                    }
+                }
+                .Some(.RetryWait) => {
+                    match parse_non_negative(value) {
+                        .Some(n) => cfg.retry_wait = std.num.min(600, n),
+                        .None => { return .Err(bad_value("--retry-wait", value)) }
+                    }
+                }
+                .Some(.Timeout) => {
+                    match parse_non_negative(value) {
+                        .Some(n) => cfg.timeout = std.num.min(600, n),
+                        .None => { return .Err(bad_value("--timeout", value)) }
+                    }
+                }
+                .Some(.ConnectTimeout) => {
+                    match parse_non_negative(value) {
+                        .Some(n) => cfg.connect_timeout = std.num.min(600, n),
+                        .None => { return .Err(bad_value("--connect-timeout", value)) }
+                    }
+                }
+                .Some(.LowestSpeed) => {
+                    match baria2.limit.parse_rate(value) {
+                        .Some(n) => cfg.lowest_speed_limit = n,
+                        .None => { return .Err(bad_value("--lowest-speed-limit", value)) }
+                    }
+                }
                 .Some(.Dir) => cfg.dir = value,
                 .Some(.Out) => cfg.out = Option.Some(value),
                 .Some(.CaCert) => cfg.ca_certificate = Option.Some(value),
@@ -488,6 +546,18 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
             let n = config_int(raw_value, key, line_no, source)?
             if n == 0 { return .Err("baria2: ${source}: line ${line_no}: 'max-concurrent-downloads' must be greater than zero") }
             cfg.max_concurrent = n
+        } else if key == "max-tries" {
+            let n = config_int(raw_value, key, line_no, source)?
+            if n == 0 { return .Err("baria2: ${source}: line ${line_no}: 'max-tries' must be greater than zero") }
+            cfg.max_tries = std.num.min(100, n)
+        } else if key == "retry-wait" {
+            cfg.retry_wait = std.num.min(600, config_int(raw_value, key, line_no, source)?)
+        } else if key == "timeout" {
+            cfg.timeout = std.num.min(600, config_int(raw_value, key, line_no, source)?)
+        } else if key == "connect-timeout" {
+            cfg.connect_timeout = std.num.min(600, config_int(raw_value, key, line_no, source)?)
+        } else if key == "lowest-speed-limit" {
+            cfg.lowest_speed_limit = config_rate(raw_value, key, line_no, source)?
         } else if key == "max-overall-download-limit" {
             cfg.max_overall_download = config_rate(raw_value, key, line_no, source)?
         } else if key == "max-download-limit" {
@@ -518,6 +588,11 @@ pub enum Target {
     OverallUp,
     PerUp,
     MinSplit,
+    MaxTries,
+    RetryWait,
+    Timeout,
+    ConnectTimeout,
+    LowestSpeed,
     Dir,
     Out,
     CaCert,
@@ -557,6 +632,11 @@ fn flag_target(name: str) -> Option<Target> {
         "--max-overall-upload-limit" => .Some(.OverallUp),
         "--max-upload-limit" => .Some(.PerUp),
         "--min-split-size" => .Some(.MinSplit),
+        "--max-tries" => .Some(.MaxTries),
+        "--retry-wait" => .Some(.RetryWait),
+        "--timeout" => .Some(.Timeout),
+        "--connect-timeout" => .Some(.ConnectTimeout),
+        "--lowest-speed-limit" => .Some(.LowestSpeed),
         "--dir" | "-d" => .Some(.Dir),
         "--out" | "-o" => .Some(.Out),
         "--ca-certificate" => .Some(.CaCert),

@@ -125,8 +125,9 @@ fn reply_text(code: u8) -> str {
 }
 
 /// Dials `host:port` through `proxy` and returns the established fd, ready to be wrapped by the
-/// HTTP or TLS layer.
-pub fn connect(p: Proxy, host: str, port: u16) -> Result<std.os.Fd, SocksError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+/// HTTP or TLS layer. `connect_ms` bounds the dial to the proxy (0 = let the OS decide); the
+/// handshake that follows keeps its own, shorter budget.
+pub fn connect(p: Proxy, host: str, port: u16, connect_ms: u64) -> Result<std.os.Fd, SocksError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
     let resolved: Result<std.sys.SocketAddr, ()> = try { .Ok(std.sys.SocketAddr.parse_ip(p.host.clone(), p.port)?) } catch { _ => .Err(()) }
     let address = match resolved {
         .Ok(a) => a,
@@ -145,7 +146,12 @@ pub fn connect(p: Proxy, host: str, port: u16) -> Result<std.os.Fd, SocksError> 
         }
     }
 
-    let dialed: Result<std.os.Fd, ()> = try { .Ok(std.sys.Net.connect(address, Option<std.os.Timespec>.None)?) } catch { _ => .Err(()) }
+    let budget: Option<std.os.Timespec> = if connect_ms == 0 {
+        Option.None
+    } else {
+        Option.Some(std.os.Timespec { sec: (connect_ms / 1000).to_i64(), nsec: ((connect_ms % 1000) * 1000000).to_i64() })
+    }
+    let dialed: Result<std.os.Fd, ()> = try { .Ok(std.sys.Net.connect(address, budget)?) } catch { _ => .Err(()) }
     let fd = match dialed {
         .Ok(f) => f,
         .Err(_) => return .Err(oops("cannot reach the proxy at ${p.host}:${p.port}")),

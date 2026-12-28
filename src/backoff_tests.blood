@@ -60,3 +60,25 @@ test "jitter spreads the draws over the window" {
     assert delay_ms(attempt, huge) >= floor
     assert delay_ms(attempt, huge) <= window
 }
+
+/// B-23: `--retry-wait` is a floor, never a replacement for the jitter. The wait is the base plus
+/// the same [window / 2, window] spread, so a stated base cannot resynchronise the workers.
+test "retry wait sits on top of the jittered window" {
+    assert wait_ms(0, 0, 0) == 0
+    let attempt: u64 = 1
+    while attempt <= 6 {
+        let window = window_ms(attempt)
+        let floor = window / 2
+        let i: u64 = 0
+        while i < 32 {
+            let draw = i * 2654435761 + 7
+            let plain = delay_ms(attempt, draw)
+            let waited = wait_ms(1000, attempt, draw)
+            assert waited >= 1000 + floor
+            assert waited <= 1000 + window
+            assert waited - plain == 1000
+            i += 1
+        }
+        attempt += 1
+    }
+}

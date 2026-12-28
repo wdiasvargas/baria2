@@ -216,8 +216,9 @@ pub fn request_head_length(method: str, target: str, host: str, extra: Vec<(str,
     b.to_str() ?? ""
 }
 
-/// Sends one request on `c` and parses the response head.
-pub fn exchange(move sock: http.Socket, method: str, move u: baria2.url.Url, extra: Vec<(str, str)>) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, HttpError } {
+/// Sends one request on `c` and parses the response head. `read_ms` is the per-read deadline the
+/// response reader will apply (B-23: `--timeout`, 0 = none).
+pub fn exchange(move sock: http.Socket, method: str, move u: baria2.url.Url, extra: Vec<(str, str)>, read_ms: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, HttpError } {
     let req = request_text(method, baria2.url.request_target(u), baria2.url.host_header(u), extra)
 
     let sent: Result<(), std.sys.IoError> = try { .Ok(baria2.net.write_all(mut sock, req)?) } catch { e => .Err(e) }
@@ -229,7 +230,7 @@ pub fn exchange(move sock: http.Socket, method: str, move u: baria2.url.Url, ext
         }
     }
 
-    let r = baria2.net.reader(move sock)
+    let r = baria2.net.reader(move sock, read_ms)
     let read = try { baria2.net.read_head_bytes(mut r, 65536)? }
     let raw = match read {
         .Ok(b) => b,
@@ -304,7 +305,7 @@ pub fn fetch(move u: baria2.url.Url, method: str, extra: Vec<(str, str)>, max_ho
     let reply = loop (target: baria2.url.Url = u, hops: u64 = 0) {
         let base = target.clone()
         let sock = baria2.net.open(target.clone(), policy.clone())?
-        let got = exchange(move sock, method, move target, extra.clone())?
+        let got = exchange(move sock, method, move target, extra.clone(), policy.read_ms)?
         if !is_redirect(get_status(got)) { break got }
         let loc = header(got.head, "location")
         let where_from = got.url.text.clone()

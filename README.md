@@ -115,6 +115,10 @@ baria2 --max-overall-download-limit=5M -d /tmp/dl https://mirror/file.iso
 # verify the result before trusting it
 baria2 --checksum=sha-256=9f86d0…8e55 -d /tmp/dl https://mirror/file.iso
 
+# a flaky or slow mirror: retry more, wait between tries, drop a trickling transfer
+baria2 --max-tries=8 --retry-wait=2 --timeout=30 --connect-timeout=10 \
+  --lowest-speed-limit=10K -d /tmp/dl https://mirror/file.iso
+
 # a batch file: one entry per line, TAB-separated mirrors, indented options
 baria2 -i downloads.txt
 baria2 -i -              # read the list from stdin
@@ -145,6 +149,11 @@ baria2 --upload=http://10.0.0.5:9000/bucket/big.iso --file=big.iso \
 | `--max-overall-upload-limit=<SPEED>` | 0 (off) | cap on total upload throughput |
 | `--max-upload-limit=<SPEED>` | 0 (off) | cap on one torrent's upload |
 | `--min-split-size=<BYTES>` | 524288 | never plan a work unit smaller than this |
+| `--max-tries=<N>` | 4 | attempts per download and per segment (`1` = no retry) |
+| `--retry-wait=<SEC>` | 0 | base wait before a retry; the jittered backoff is added on top |
+| `--timeout=<SEC>` | 15 | read/idle timeout for one socket read (`0` = wait forever) |
+| `--connect-timeout=<SEC>` | 60 | budget for one connect attempt (`0` = let the OS decide) |
+| `--lowest-speed-limit=<SPEED>` | 0 (off) | abort a transfer that stays below this rate, e.g. `5K` |
 | `--ca-certificate=<FILE>` | system roots | trust this PEM bundle instead |
 | `--max-peers=<N>` | 20 | simultaneous BitTorrent peers |
 | `--listen-port=<N>` | 6881 | inbound port for seeding (`0` = any) |
@@ -184,6 +193,11 @@ off).
 | `split` | `-s, --split` |
 | `max-connection-per-server` | `-x, --max-connection-per-server` |
 | `max-concurrent-downloads` | `-j, --max-concurrent-downloads` |
+| `max-tries` | `--max-tries` |
+| `retry-wait` | `--retry-wait` |
+| `timeout` | `--timeout` |
+| `connect-timeout` | `--connect-timeout` |
+| `lowest-speed-limit` | `--lowest-speed-limit` |
 | `max-overall-download-limit` | `--max-overall-download-limit` |
 | `max-download-limit` | `--max-download-limit` |
 | `max-overall-upload-limit` | `--max-overall-upload-limit` |
