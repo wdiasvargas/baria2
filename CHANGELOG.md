@@ -136,6 +136,14 @@ phase lands with tests that prove the behaviour end to end.
   checks (single/segmented `[::1]`, redirect, Host assertion, bad brackets → exit 3, localhost
   AAAA/A fallback) + 5 unit tests (534 total). `--enable-dht6`/`--dht-entry-point6`/
   `--disable-ipv6` and UDP-over-IPv6 remain.
+- B-20: friendly SIGINT and per-connection progress. New `src/sigint.blood`: the first Ctrl-C latches
+  a stop flag honoured at chunk/work-unit boundaries, checkpoints the `.part`+`.baria2`, prints
+  `interrupted; … rerun with -c to resume`, stops an `-i` queue and exits 7 (the `--log` final
+  record carries error 7); a second Ctrl-C exits at once with 130 (documented: this runtime's
+  `Signals.close` leaves SIGINT ignored). The RPC path arms no watcher. Each worker registers
+  `{id,bytes,speed}` (~500 ms); the human line appends `#0=…/s` only when 2+ connections moved, and
+  the `--log` record gains a `workers` array with 2+ rows, keeping the B-25 shape otherwise. 14
+  checks (527 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

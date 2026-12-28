@@ -176,9 +176,17 @@ Status: the CI matrix now includes `ubuntu-24.04-arm` next to `ubuntu-latest`; b
 workflow: the official Blood installer supports only macos-arm64, linux-x86_64 and linux-arm64
 and exits for any other platform. The Windows job can be added when Blood ships a Windows build.
 
-### B-20 — Per-connection progress and a friendly SIGINT (P2, S)
-One aggregate line today, and Ctrl-C kills the process without saying whether the state on disk is
-resumable. The sidecars make it resumable; saying so costs one handler.
+### B-20 — Per-connection progress and a friendly SIGINT (P2, S) — DONE
+
+`src/sigint.blood` installs a watcher around the transfer's poll loop: the first Ctrl-C latches a
+stop flag that workers honour at their next chunk/work-unit boundary, the `.part` and `.baria2` are
+checkpointed, the run prints `interrupted; … rerun with -c to resume`, an `-i` queue stops too, and
+the exit code is 7 (the `--log` final record carries `"error":7`). A second Ctrl-C exits at once with
+130 — this runtime's `Signals.close` leaves SIGINT ignored instead of restoring `SIG_DFL`, which is
+documented in the README and the code. The RPC path arms no watcher. For progress, each worker
+registers `{id,bytes,speed}` sampled every ~500 ms: the human line appends `#0=…/s #1=…/s` only when
+two or more connections moved bytes (aggregate kept, single connection unchanged), and the `--log`
+record gains a `workers` array with 2+ rows, keeping the exact B-25 shape otherwise.
 
 ### B-21 — Streaming `md5` (P2, M)
 `--checksum=md5` reads the file whole and refuses anything over 512 MiB. `sha-1`/`sha-256` already
