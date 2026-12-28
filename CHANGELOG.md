@@ -82,6 +82,12 @@ phase lands with tests that prove the behaviour end to end.
   plus the byte-identical info dict (same infohash). Tests cover .torrent validity, the saved
   torrent downloading byte-exact, and the payload being untouched. `--bt-load-saved-metadata` is
   the remaining hook.
+- B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
+  a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
+  only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and
+  are preceded by a human line, so `tail -n 1` parses. An unwritable `--log` exits 9 before any
+  transfer; invalid values exit 2; both are config keys. New `src/runlog.blood`; 23 suite checks +
+  5 unit tests (370 total).
 
 ## [0.17.0] - 2026-12-27
 

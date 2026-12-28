@@ -203,10 +203,15 @@ the flag, refusing `..`/separator names. New `src/filename.blood` and `src/httpt
 fixdate parse/format). 43 suite assertions and 7 unit tests cover rename/replace/refuse, checksum
 of a renamed copy, 304, mtime, UTF-8 vs Latin-1 and the resume interaction.
 
-### B-25 — Machine-readable output (P1, S)
-`--log=<FILE>`, `--summary-interval` and a JSON progress line. The current output is a single
-rewritten status line for humans, and the sidecars are the only durable trace. Anything scheduled
-from cron or watched by a supervisor would rather parse a file than scrape a terminal.
+### B-25 — Machine-readable output (P1, S) — DONE
+
+`--log=<FILE>` appends the run's human/progress/error messages to a file and always ends a download
+with a one-line JSON record; `--summary-interval=<SEC>` adds a record every SEC seconds (0 = final
+record only). Each record carries `{"status","bytes","total","speed","connections","percent"}` and,
+on failure, `"error":CODE`; it is preceded by a human line so `tail -n 1` is parseable. A `--log`
+path that cannot be created/opened exits 9 before any transfer; an empty `--log` or a non-numeric
+interval exits 2; both are `~/.baria2.toml` keys. The human progress display is unchanged when the
+flags are off. New `src/runlog.blood`, 23 suite checks and 5 unit tests.
 
 ### B-26 — File allocation and cache policy (P2, S)
 `--file-allocation=none|prealloc|falloc` and `--disk-cache`. Preallocating 40 GiB on APFS costs
