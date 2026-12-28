@@ -1,0 +1,126 @@
+namespace baria2.priority
+
+/// B-31's grammar and its conversion to piece indexes: a head/tail range is a byte count
+/// from the payload's ends, and a bare keyword means 1 MiB (aria2's default).
+test "the prioritize-piece grammar means 1M when a keyword carries no size" {
+    let bare = match parse("head") {
+        .Ok(s) => s,
+        .Err(_) => Spec { head: 0, tail: 0 },
+    }
+    assert bare.head == DEFAULT_BYTES
+    assert bare.tail == 0
+
+    let tail = match parse("tail=256K") {
+        .Ok(s) => s,
+        .Err(_) => Spec { head: 0, tail: 0 },
+    }
+    assert tail.head == 0
+    assert tail.tail == 262144
+
+    // Both keywords in one argument, either order, K/M 1024-based.
+    let both = match parse(" tail=1M , head=64K ") {
+        .Ok(s) => s,
+        .Err(_) => Spec { head: 0, tail: 0 },
+    }
+    assert both.head == 65536
+    assert both.tail == 1048576
+
+    let plain = match parse("head=1024") {
+        .Ok(s) => s,
+        .Err(_) => Spec { head: 0, tail: 0 },
+    }
+    assert plain.head == 1024
+}
+
+test "a priority range that names nothing is rejected" {
+    let cases: Vec<str> = Vec.new()
+    cases.push("")
+    cases.push("head=")
+    cases.push("head=0")
+    cases.push("tail=0K")
+    cases.push("middle=64K")
+    cases.push("head=abc")
+    cases.push("head=-1")
+    cases.push("head=1M,head=2M")
+    cases.push("head=1M,,tail=1M")
+    let rejected: u64 = 0
+    let i: u64 = 0
+    while i < cases.len() {
+        match parse(cases[i].clone()) {
+            .Ok(_) => {}
+            .Err(_) => rejected += 1
+        }
+        i += 1
+    }
+    assert rejected == cases.len()
+}
+
+test "only default and head are selectors this build implements" {
+    assert selector("default").is_some()
+    assert selector("head").is_some()
+    assert selector(" HEAD ").is_some()
+    assert selector("random").is_none()
+    assert selector("inorder").is_none()
+    assert selector("").is_none()
+}
+
+fn meta_with(piece_length: u64, count: u64) -> baria2.torrent.Meta {
+    let hashes: Vec<[u8; 20]> = Vec.with_capacity(count)
+    let zero: [u8; 20] = [0u8; 20]
+    let i: u64 = 0
+    while i < count {
+        hashes.push(zero)
+        i += 1
+    }
+    let files: Vec<baria2.torrent.TFile> = Vec.new()
+    baria2.torrent.Meta {
+        trackers: Vec.new(),
+        info_hash: zero,
+        info: baria2.torrent.Info {
+            name: "t",
+            piece_length,
+            pieces: hashes,
+            total_length: piece_length * count,
+            files,
+            multi: false,
+            private: false,
+        },
+    }
+}
+
+test "the plan puts the head pieces, then the tail pieces, then the rest" {
+    let meta = meta_with(16384, 32)
+
+    // 64 KiB is four 16 KiB pieces at the front; 32 KiB is two at the back.
+    let both = plan(meta, Spec { head: 65536, tail: 32768 }, false)
+    assert both.head_pieces == 4
+    assert both.tail_pieces == 2
+    assert both.lead.len() == 6
+    assert both.lead[0] == 0
+    assert both.lead[1] == 1
+    assert both.lead[2] == 2
+    assert both.lead[3] == 3
+    assert both.lead[4] == 30
+    assert both.lead[5] == 31
+    assert both.inorder == false
+
+    // Nothing asked for: an empty plan, so the scheduler behaves exactly as before.
+    let empty = plan(meta, Spec { head: 0, tail: 0 }, false)
+    assert empty.lead.len() == 0
+
+    // A range larger than the payload is capped, and overlapping ranges never repeat a
+    // piece: the head pass owns it.
+    let whole = plan(meta, Spec { head: 1048576, tail: 1048576 }, false)
+    assert whole.head_pieces == 32
+    assert whole.tail_pieces == 32
+    assert whole.lead.len() == 32
+    assert whole.lead[31] == 31
+}
+
+test "the selector only flips the fallback order" {
+    // `--stream-piece-selector=head` is the only thing the engine reads besides the list.
+    let meta = meta_with(16384, 8)
+    let p = plan(meta, Spec { head: 0, tail: 0 }, true)
+    assert p.inorder == true
+    assert p.lead.len() == 0
+}

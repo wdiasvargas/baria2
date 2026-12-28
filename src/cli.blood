@@ -76,6 +76,14 @@ pub struct Config {
     /// `--bt-load-saved-metadata`: for a magnet, reuse a cached `<infohash>.torrent` instead
     /// of walking the network for the info dictionary.
     pub bt_load_saved_metadata: bool,
+    /// B-31: `--bt-prioritize-piece`: bytes from the head of the payload whose pieces are
+    /// requested before the rest (0 = that end is not prioritised).
+    pub bt_prioritize_head: u64,
+    /// B-31: the same from the tail of the payload, so the last pieces land early too.
+    pub bt_prioritize_tail: u64,
+    /// B-31: `--stream-piece-selector`: `default` (per-peer cursor ring) or `head` (always
+    /// the lowest free piece, so the payload arrives in order from the beginning).
+    pub stream_piece_selector: str,
     /// Merge an external tracker list into every torrent/magnet.
     pub default_trackers: bool,
     /// Where that list comes from (URL or local file); None means the built-in default.
@@ -209,6 +217,15 @@ usage: baria2 [options] <url...>
                                        for a magnet: start from a cached <infohash>.torrent
                                        (in --dir, then ~/.cache/baria2) and skip the
                                        metadata walk; a miss falls back to the network
+      --bt-prioritize-piece=<head[=SIZE],tail[=SIZE]>
+                                       request the pieces holding the first and/or last
+                                       SIZE bytes of the payload before the rest, so a file
+                                       is playable while it is still arriving. A bare
+                                       head/tail means SIZE = 1M; K and M are 1024-based
+      --stream-piece-selector=<default|head>
+                                       default keeps the per-peer cursor ring; head always
+                                       claims the lowest free piece, so the payload
+                                       arrives in order from its beginning
       --tracker-list=<URL|FILE>        extra trackers for every torrent (default: the
                                        community list at cf.trackerslist.com)
       --no-default-trackers            keep only the torrent's own trackers
@@ -348,6 +365,11 @@ pub fn default_config() -> Config {
         bt_metadata_only: false,
         bt_save_metadata: false,
         bt_load_saved_metadata: false,
+        // B-31: nothing is prioritised and the cursor ring stays the default order, so a
+        // plain torrent run requests pieces exactly as it did before.
+        bt_prioritize_head: 0,
+        bt_prioritize_tail: 0,
+        stream_piece_selector: "default".clone(),
         default_trackers: true,
         tracker_list: Option<str>.None,
         dht_announce: true,
@@ -634,6 +656,21 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                     match parse_bool(value) {
                         .Some(b) => cfg.bt_load_saved_metadata = b,
                         .None => { return .Err(bad_bool("--bt-load-saved-metadata", value)) }
+                    }
+                }
+                .Some(.BtPrioritizePiece) => {
+                    match baria2.priority.parse(value.clone()) {
+                        .Ok(spec) => {
+                            cfg.bt_prioritize_head = spec.head
+                            cfg.bt_prioritize_tail = spec.tail
+                        }
+                        .Err(e) => { return .Err("baria2: ${e.why}") }
+                    }
+                }
+                .Some(.StreamSelector) => {
+                    match baria2.priority.selector(value.clone()) {
+                        .Some(sel) => cfg.stream_piece_selector = sel,
+                        .None => { return .Err(bad_selector(value)) }
                     }
                 }
                 .Some(.MaxPeers) => {
@@ -937,6 +974,22 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
             }
         } else if key == "bt-load-saved-metadata" {
             cfg.bt_load_saved_metadata = config_bool(raw_value, key, line_no, source)?
+        } else if key == "bt-prioritize-piece" {
+            // B-31: the same grammar the flag reads, validated against the line.
+            let spec = config_string(raw_value, key, line_no, source)?
+            match baria2.priority.parse(spec.clone()) {
+                .Ok(parsed) => {
+                    cfg.bt_prioritize_head = parsed.head
+                    cfg.bt_prioritize_tail = parsed.tail
+                }
+                .Err(e) => { return .Err("baria2: ${source}: line ${line_no}: ${e.why}") }
+            }
+        } else if key == "stream-piece-selector" {
+            let spec = config_string(raw_value, key, line_no, source)?
+            match baria2.priority.selector(spec.clone()) {
+                .Some(sel) => cfg.stream_piece_selector = sel,
+                .None => { return .Err("baria2: ${source}: line ${line_no}: 'stream-piece-selector' expects default or head") }
+            }
         } else if key == "seed-ratio" {
             // B-30: the ratio is decimal (aria2's own unit), the stall timeout whole seconds.
             cfg.seed_ratio = config_ratio(raw_value, key, line_no, source)?
@@ -1054,6 +1107,8 @@ pub enum Target {
     BtMetadataOnly,
     BtSaveMetadata,
     BtLoadSavedMetadata,
+    BtPrioritizePiece,
+    StreamSelector,
 }
 
 fn flag_target(name: str) -> Option<Target> {
@@ -1122,6 +1177,8 @@ fn flag_target(name: str) -> Option<Target> {
         "--bt-metadata-only" => .Some(.BtMetadataOnly),
         "--bt-save-metadata" => .Some(.BtSaveMetadata),
         "--bt-load-saved-metadata" => .Some(.BtLoadSavedMetadata),
+        "--bt-prioritize-piece" => .Some(.BtPrioritizePiece),
+        "--stream-piece-selector" => .Some(.StreamSelector),
         _ => .None,
     }
 }
@@ -1253,6 +1310,12 @@ fn bad_value(flag: str, value: str) -> str {
 
 fn bad_ratio(value: str) -> str {
     "baria2: invalid value for --seed-ratio: '${value}' (expected a non-negative decimal such as 1.5, 0 = no limit)"
+}
+
+/// B-31: only the two selectors this build implements are accepted, so a typo cannot
+/// silently fall back to the default order.
+fn bad_selector(value: str) -> str {
+    "baria2: invalid value for --stream-piece-selector: '${value}' (expected default or head)"
 }
 
 /// A thousandths ratio as the decimal the user typed: `1500` -> `1.5`, `50` -> `0.05`.

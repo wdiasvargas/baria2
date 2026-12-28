@@ -1,5 +1,60 @@
 namespace baria2.torrent_engine
 
+/// B-31: the scheduler's two behaviours that no wall-clock test can pin down — the
+/// priority list wins over the cursor ring, and a piece that is already DONE or SKIPped is
+/// never claimed again — are asserted against the piece state directly.
+fn b31_state(count: u64) -> std.sync.Shared<std.sync.Mutex<baria2.pieces.State>> {
+    let pieces: Vec<u8> = Vec.filled(count, FREE)
+    std.sync.Shared.new_mutex(baria2.pieces.State { pieces, done: 0, bytes: 0, need: count })
+}
+
+test "the priority list is claimed before the cursor ring" {
+    let shared = b31_state(8)
+    let bits: Vec<u8> = Vec.filled(1, 255u8)
+    let lead: Vec<u64> = Vec.new()
+    lead.push(5)
+    lead.push(6)
+
+    // The peer's cursor is at 0 (piece 0 would be next), yet the tail piece 5 comes first.
+    let first = claim_next(shared, bits, true, 0, lead, false).unwrap_or(99)
+    assert first == 5
+    let second = claim_next(shared, bits, true, 0, lead, false).unwrap_or(99)
+    assert second == 6
+    // The list is exhausted, so the ring picks up from the cursor as before.
+    let third = claim_next(shared, bits, true, 0, lead, false).unwrap_or(99)
+    assert third == 0
+    std.sync.Shared.release_mutex(move shared)
+}
+
+test "a done or skipped priority piece is passed over" {
+    let shared = b31_state(4)
+    let bits: Vec<u8> = Vec.filled(1, 255u8)
+    let lead: Vec<u64> = Vec.new()
+    lead.push(2)   // DONE below
+    lead.push(3)   // SKIP below
+    lead.push(1)
+    std.sync.Shared.with_mutex(shared, { mut s => {
+        s.pieces[2] = DONE
+        s.pieces[3] = SKIP
+    } })
+    let got = claim_next(shared, bits, true, 0, lead, false).unwrap_or(99)
+    assert got == 1
+    // The DONE and SKIP entries are never reused: the only free piece left is 0.
+    let rest = claim_next(shared, bits, true, 0, lead, false).unwrap_or(99)
+    assert rest == 0
+    std.sync.Shared.release_mutex(move shared)
+}
+
+test "head selector ignores the cursor and walks from the lowest free piece" {
+    let shared = b31_state(6)
+    let bits: Vec<u8> = Vec.filled(1, 255u8)
+    let no_lead: Vec<u64> = Vec.new()
+    // The cursor says 4, `head` still hands out 0 first.
+    let got = claim_next(shared, bits, true, 4, no_lead, true).unwrap_or(99)
+    assert got == 0
+    std.sync.Shared.release_mutex(move shared)
+}
+
 /// B-27's report line has to stay readable and bounded: one line of indexes, comma separated,
 /// with a marker instead of thousands of them when a torrent is badly damaged.
 test "the bad piece list is comma separated and bounded" {

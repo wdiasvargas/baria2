@@ -2022,6 +2022,319 @@ else
   bad "B-30: --help does not document the seeding policy"
 fi
 
+say "== streaming priority pieces (B-31) =="
+# The first (and last) pieces must be asked for before the middle. The seeder logs every
+# requested piece index in arrival order, so the assertion is a bounded window over the
+# request order — no timing involved. One peer means the request order is the claim order.
+# Every case gets its own seeder, ports and request log, so the windows cannot bleed.
+B31_DIR="$TOR/b31"; mkdir -p "$B31_DIR"
+b31_order() { # request-log -> "i j k ..." distinct indexes in request order
+  python3 - "$1" <<'PY'
+import sys
+seen = []
+for line in open(sys.argv[1]).read().split():
+    i = int(line)
+    if i not in seen:
+        seen.append(i)
+print(" ".join(str(i) for i in seen))
+PY
+}
+b31_seed() { # tag size piece extra...
+  local tag="$1" size="$2" piece="$3"
+  shift 3
+  local tp pp
+  tp=$(free_port); pp=$(free_port)
+  start_seed "$B31_DIR/src-$tag.bin" "$B31_DIR/$tag.torrent" --size "$size" --piece "$piece" \
+    --tracker-port "$tp" --peer-port "$pp" --request-log "$B31_DIR/req-$tag.log" "$@"
+}
+b31_hash() { shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; }
+
+# --bt-prioritize-piece=head=64K: with 16 KiB pieces the first 64 KiB are pieces 0-3, so
+# they must all be requested before any middle piece. 32 pieces keep the window bounded.
+b31_seed head 524288 16384
+B31_SRC=$(b31_hash "$B31_DIR/src-head.bin")
+$BIN -q -d "$B31_DIR/out-head" --listen-port "$(free_port)" --no-dht-announce \
+  --bt-prioritize-piece=head=64K "$B31_DIR/head.torrent"
+expect_code "B-31: --bt-prioritize-piece=head=64K downloads" 0 $?
+if [ "$(b31_hash "$B31_DIR/out-head/src-head.bin")" = "$B31_SRC" ]; then
+  ok "B-31: the prioritised download is byte-exact"
+else
+  bad "B-31: the prioritised download differs"
+fi
+if python3 - "$B31_DIR/req-head.log" <<'PY'
+import sys
+seen = []
+for line in open(sys.argv[1]).read().split():
+    i = int(line)
+    if i not in seen:
+        seen.append(i)
+# 64 KiB / 16 KiB = four head pieces, requested first and in order.
+if seen[:4] != [0, 1, 2, 3]:
+    sys.exit("the head window is %r" % (seen[:4],))
+if 16 in seen[:4]:
+    sys.exit("a middle piece arrived inside the head window")
+PY
+then
+  ok "B-31: the head pieces are requested before the middle ($(b31_order "$B31_DIR/req-head.log" | cut -c1-24)...)"
+else
+  bad "B-31: the head pieces were not requested first ($(b31_order "$B31_DIR/req-head.log"))"
+fi
+
+# The flag's bare form means 1M: with a 512 KiB payload that covers every piece, which is
+# capped rather than clamped away into an error.
+$BIN -q -d "$B31_DIR/out-bare" --listen-port "$(free_port)" --no-dht-announce \
+  --bt-prioritize-piece=head "$B31_DIR/head.torrent"
+expect_code "B-31: a bare head means 1M and still downloads" 0 $?
+if [ "$(b31_hash "$B31_DIR/out-bare/src-head.bin")" = "$B31_SRC" ]; then
+  ok "B-31: a priority range larger than the payload is capped, not an error"
+else
+  bad "B-31: the bare-head download differs"
+fi
+stop_seed
+
+# Both ends: the head pieces, then the tail's, then the middle. That order can only come
+# from two priority passes, so it also proves the head list runs ahead of everything.
+b31_seed headtail 524288 16384
+$BIN -q -d "$B31_DIR/out-headtail" --listen-port "$(free_port)" --no-dht-announce \
+  --bt-prioritize-piece=head=64K,tail=32K "$B31_DIR/headtail.torrent"
+expect_code "B-31: --bt-prioritize-piece=head=64K,tail=32K downloads" 0 $?
+if [ "$(b31_hash "$B31_DIR/out-headtail/src-headtail.bin")" = "$(b31_hash "$B31_DIR/src-headtail.bin")" ]; then
+  ok "B-31: head+tail download is byte-exact"
+else
+  bad "B-31: head+tail download differs"
+fi
+if python3 - "$B31_DIR/req-headtail.log" <<'PY'
+import sys
+seen = []
+for line in open(sys.argv[1]).read().split():
+    i = int(line)
+    if i not in seen:
+        seen.append(i)
+if seen[:6] != [0, 1, 2, 3, 30, 31]:
+    sys.exit("window is %r" % (seen[:8],))
+rest = seen[6:]
+if rest != list(range(4, 30)):
+    sys.exit("the rest is %r" % (rest,))
+PY
+then
+  ok "B-31: head pieces, then tail pieces, then the middle"
+else
+  bad "B-31: head+tail order is $(b31_order "$B31_DIR/req-headtail.log")"
+fi
+stop_seed
+
+# tail alone: the last 64 KiB (pieces 28-31) arrive first.
+b31_seed tail 524288 16384
+$BIN -q -d "$B31_DIR/out-tail" --listen-port "$(free_port)" --no-dht-announce \
+  --bt-prioritize-piece=tail=64K "$B31_DIR/tail.torrent"
+expect_code "B-31: --bt-prioritize-piece=tail=64K downloads" 0 $?
+if [ "$(b31_hash "$B31_DIR/out-tail/src-tail.bin")" = "$(b31_hash "$B31_DIR/src-tail.bin")" ]; then
+  ok "B-31: the tail download is byte-exact"
+else
+  bad "B-31: the tail download differs"
+fi
+if python3 - "$B31_DIR/req-tail.log" <<'PY'
+import sys
+seen = []
+for line in open(sys.argv[1]).read().split():
+    i = int(line)
+    if i not in seen:
+        seen.append(i)
+if seen[:4] != [28, 29, 30, 31]:
+    sys.exit("the tail window is %r" % (seen[:4],))
+PY
+then
+  ok "B-31: the tail pieces are requested before the middle"
+else
+  bad "B-31: the tail order is $(b31_order "$B31_DIR/req-tail.log")"
+fi
+stop_seed
+
+# Head pieces already verified on disk are never requested again: the priority list is
+# filtered by the shared state, not by a private copy of what the run wants.
+b31_seed resume 524288 16384
+mkdir -p "$B31_DIR/out-resume"
+head -c 65536 "$B31_DIR/src-resume.bin" > "$B31_DIR/out-resume/src-resume.bin"
+$BIN -q -d "$B31_DIR/out-resume" --listen-port "$(free_port)" --no-dht-announce \
+  --bt-prioritize-piece=head=64K "$B31_DIR/resume.torrent"
+expect_code "B-31: a resume with the head already on disk completes" 0 $?
+if [ "$(b31_hash "$B31_DIR/out-resume/src-resume.bin")" = "$(b31_hash "$B31_DIR/src-resume.bin")" ]; then
+  ok "B-31: the resumed payload is byte-exact"
+else
+  bad "B-31: the resumed payload differs"
+fi
+if python3 - "$B31_DIR/req-resume.log" <<'PY'
+import sys
+seen = []
+for line in open(sys.argv[1]).read().split():
+    i = int(line)
+    if i not in seen:
+        seen.append(i)
+if any(i < 4 for i in seen):
+    sys.exit("finished pieces were requested again: %r" % (seen[:8],))
+if seen != list(range(4, 32)):
+    sys.exit("the resume requested %r" % (seen,))
+PY
+then
+  ok "B-31: verified head pieces are not requested again"
+else
+  bad "B-31: the priority list ignored the pieces already on disk"
+fi
+stop_seed
+
+# Without the flag nothing changes: every piece, in the ring order, byte-exact.
+b31_seed plain 524288 16384
+$BIN -q -d "$B31_DIR/out-plain" --listen-port "$(free_port)" --no-dht-announce "$B31_DIR/plain.torrent"
+expect_code "B-31: no flag still downloads" 0 $?
+if [ "$(b31_hash "$B31_DIR/out-plain/src-plain.bin")" = "$(b31_hash "$B31_DIR/src-plain.bin")" ]; then
+  ok "B-31: the default run is byte-exact"
+else
+  bad "B-31: the default run differs"
+fi
+if [ "$(b31_order "$B31_DIR/req-plain.log")" = "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31" ]; then
+  ok "B-31: without the flag the request order is unchanged"
+else
+  bad "B-31: the default order changed ($(b31_order "$B31_DIR/req-plain.log"))"
+fi
+stop_seed
+
+# --stream-piece-selector=head: the tail range still wins first, and after it the lowest
+# free piece is claimed rather than the ring's cursor. aria2's other selectors are refused.
+b31_seed inorder 524288 16384
+$BIN -q -d "$B31_DIR/out-inorder" --listen-port "$(free_port)" --no-dht-announce \
+  --stream-piece-selector=head --bt-prioritize-piece=tail=32K "$B31_DIR/inorder.torrent"
+expect_code "B-31: --stream-piece-selector=head downloads" 0 $?
+if [ "$(b31_hash "$B31_DIR/out-inorder/src-inorder.bin")" = "$(b31_hash "$B31_DIR/src-inorder.bin")" ]; then
+  ok "B-31: the head selector download is byte-exact"
+else
+  bad "B-31: the head selector download differs"
+fi
+if python3 - "$B31_DIR/req-inorder.log" <<'PY'
+import sys
+seen = []
+for line in open(sys.argv[1]).read().split():
+    i = int(line)
+    if i not in seen:
+        seen.append(i)
+if seen[:2] != [30, 31]:
+    sys.exit("the tail window is %r" % (seen[:4],))
+if seen[2:] != list(range(0, 30)):
+    sys.exit("the rest is %r" % (seen[2:],))
+PY
+then
+  ok "B-31: after the tail the lowest free piece is claimed first"
+else
+  bad "B-31: head selector order is $(b31_order "$B31_DIR/req-inorder.log")"
+fi
+stop_seed
+
+# B-29 cooperation: with --select-file=2 the head pieces 0-1 are SKIP, so a head range that
+# names them is passed over instead of requesting unselected bytes, and completion still
+# counts only the selected file's 12 pieces.
+b31_seed skip 524288 16384 --multi
+$BIN -d "$B31_DIR/out-skip" --listen-port "$(free_port)" --no-dht-announce \
+  --select-file=2 --bt-prioritize-piece=head=32K "$B31_DIR/skip.torrent" >"$B31_DIR/skip.log" 2>&1
+expect_code "B-31: head priority with --select-file=2 downloads" 0 $?
+if [ -f "$B31_DIR/out-skip/src-skip.bin/sub/part2.bin" ] && [ ! -e "$B31_DIR/out-skip/src-skip.bin/part1.bin" ]; then
+  ok "B-31: the selection still writes only the selected file"
+else
+  bad "B-31: the selection wrote the wrong file set"
+fi
+if grep -q "done, 12 pieces verified" "$B31_DIR/skip.log"; then
+  ok "B-31: completion still counts the 12 selected pieces"
+else
+  bad "B-31: piece accounting ignored the selection"
+fi
+if python3 - "$B31_DIR/req-skip.log" <<'PY'
+import sys
+seen = []
+for line in open(sys.argv[1]).read().split():
+    i = int(line)
+    if i not in seen:
+        seen.append(i)
+if any(i < 10 for i in seen):
+    sys.exit("an unselected piece was requested: %r" % (seen[:8],))
+if seen[:2] != [10, 11]:
+    sys.exit("the first wanted pieces are %r" % (seen[:4],))
+PY
+then
+  ok "B-31: SKIPped head pieces are never requested"
+else
+  bad "B-31: the head range requested unselected pieces ($(b31_order "$B31_DIR/req-skip.log"))"
+fi
+stop_seed
+
+# The same two settings in ~/.baria2.toml, and both still apply.
+b31_seed cfg 524288 16384
+mkdir -p "$B31_DIR/home"
+printf 'bt-prioritize-piece = "head=64K, tail=32K"\nstream-piece-selector = head\n' > "$B31_DIR/home/.baria2.toml"
+HOME="$B31_DIR/home" $BIN -q -d "$B31_DIR/out-cfg" --listen-port "$(free_port)" --no-dht-announce \
+  "$B31_DIR/cfg.torrent" >"$B31_DIR/cfg.log" 2>&1
+expect_code "B-31: the config keys are accepted" 0 $?
+if [ "$(b31_hash "$B31_DIR/out-cfg/src-cfg.bin")" = "$(b31_hash "$B31_DIR/src-cfg.bin")" ]; then
+  ok "B-31: the config keys download byte-exact"
+else
+  bad "B-31: the config-driven download differs"
+fi
+if python3 - "$B31_DIR/req-cfg.log" <<'PY'
+import sys
+seen = []
+for line in open(sys.argv[1]).read().split():
+    i = int(line)
+    if i not in seen:
+        seen.append(i)
+if seen[:6] != [0, 1, 2, 3, 30, 31]:
+    sys.exit("window is %r" % (seen[:8],))
+PY
+then
+  ok "B-31: the config keys set the request order"
+else
+  bad "B-31: the config keys were ignored"
+fi
+stop_seed
+printf 'stream-piece-selector = random\n' > "$B31_DIR/home/.baria2.toml"
+HOME="$B31_DIR/home" $BIN -q -d "$B31_DIR/out-cfgbad" "$B31_DIR/cfg.torrent" >/dev/null 2>&1
+expect_code "B-31: a bad config selector is a usage error" 2 $?
+
+# Malformed values are usage errors before any network I/O, like every other aria2 flag.
+for b31_bad in "--bt-prioritize-piece=head=" "--bt-prioritize-piece=head=0" \
+               "--bt-prioritize-piece=middle=64K" "--bt-prioritize-piece=head=abc" \
+               "--bt-prioritize-piece=head=64K,head=1M" "--bt-prioritize-piece=" \
+               "--stream-piece-selector=random" "--stream-piece-selector=inorder" \
+               "--stream-piece-selector="; do
+  $BIN -q -d "$B31_DIR/out-bad" "$b31_bad" "$B31_DIR/cfg.torrent" >/dev/null 2>&1
+  expect_code "B-31: ${b31_bad} is a usage error" 2 $?
+done
+
+if $BIN --help 2>&1 | grep -q -- "--bt-prioritize-piece" \
+   && $BIN --help 2>&1 | grep -q -- "--stream-piece-selector"; then
+  ok "B-31: both streaming flags are in --help"
+else
+  bad "B-31: --help does not document the streaming flags"
+fi
+
+# The scheduler branches that no wall-clock test pins down: the priority list wins over the
+# cursor ring, DONE/SKIP entries are passed over, and `head` ignores the cursor.
+if [ -x "$BLOOD_BIN" ]; then
+  for b31_case in "baria2.priority.the prioritize-piece grammar means 1M when a keyword carries no size" \
+                   "baria2.priority.a priority range that names nothing is rejected" \
+                   "baria2.priority.only default and head are selectors this build implements" \
+                   "baria2.priority.the plan puts the head pieces, then the tail pieces, then the rest" \
+                   "baria2.priority.the selector only flips the fallback order" \
+                   "baria2.torrent_engine.the priority list is claimed before the cursor ring" \
+                   "baria2.torrent_engine.a done or skipped priority piece is passed over" \
+                   "baria2.torrent_engine.head selector ignores the cursor and walks from the lowest free piece"; do
+    if "$BLOOD_BIN" test "$b31_case" --engine native > "$WORK/b31-unit.log" 2>&1; then
+      ok "B-31: ${b31_case#baria2.*.}"
+    else
+      bad "B-31: ${b31_case#baria2.*.}"
+      tail -n 4 "$WORK/b31-unit.log" | sed 's/^/       /'
+    fi
+  done
+else
+  say "  skip B-31 unit tests: no blood toolchain at $BLOOD_BIN"
+fi
+
 say "== dht announce + node table =="
 start_seed "$TOR/ap.bin" "$TOR/ap.torrent" --size 262144 --piece 32768 --tracker-port 49390 --peer-port 49391 --dht-port 49392
 AP_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)
