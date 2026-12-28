@@ -5,6 +5,19 @@ phase lands with tests that prove the behaviour end to end.
 
 ## [Unreleased]
 
+### Added
+- B-38 later phases (Usenet): `--nzb` and a positional argument accept `http(s)://` URLs (fetched
+  with the normal HTTP plumbing; 404/401 exit 3, non-NZB body exit 2, TLS/DNS failure exit 6);
+  `--nntp-starttls` dials plain TCP, requires 382 and handshakes on the same socket (default port
+  119; 454/500 exit 6); `--nntp-pipeline=N` (default 1, max 8) keeps N `BODY` commands in flight per
+  connection with replies matched in order and a 430 inside the pipeline leaving the other
+  articles at their offsets; `--nntp-server=HOST[:PORT][#USER:PASS]` is repeatable up to 4 and
+  tried in order — a 430 or a dead/auth-failing provider moves the article to the next one (all-430
+  exit 3, all unreachable exit 6); `BARIA2_NNTP_SERVER` (comma list), `BARIA2_NNTP_USER` and
+  `BARIA2_NNTP_PASS` fill in when neither flag nor `~/.baria2.toml` supplies them. Measured:
+  `pipelined_max` 1 by default, 4 with `=4`; a 2-connection pool issues 2 STARTTLS upgrades. 44 new
+  suite cases (835 total) and a new `tests/nntp_pipelined_check.py` offset verifier.
+
 ### Changed
 - `install.sh` is now a one-command, idempotent bootstrap. Run from anywhere (`sh` on the downloaded
   script) it fetches the source into `~/.cache/baria2/src` and re-executes itself there; it

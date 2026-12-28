@@ -25,12 +25,13 @@ behind it — the range engine, the peer wire, the DHT — in a language with no
 garbage collector, and no safety net, where every socket and every buffer has to be accounted
 for by hand.
 
-- ~18.2k lines of Blood across 44 modules, no C dependencies, no FFI shims.
+- ~18.6k lines of Blood across 44 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
-- Usenet (MVP): local `.nzb`, one NNTP provider over implicit TLS, AUTHINFO, `BODY` by
-  Message-ID, streaming yEnc with per-part CRC32, positioned writes and resume.
-- 790 black-box tests that assert on bytes and exit codes, against local servers.
+- Usenet: local or `http(s)` `.nzb`, up to 4 NNTP providers in failover order (implicit TLS or
+  STARTTLS on 119), AUTHINFO, `BODY` pipelining, streaming yEnc with per-part CRC32, positioned
+  writes and resume.
+- 835 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -206,9 +207,17 @@ baria2 -d /tmp/iso https://host/file.torrent
 # a magnet link (trackers first, DHT when they fail)
 baria2 -d /tmp/dl "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10"
 
-# a Usenet download: an NZB index, one provider over implicit TLS (port 563)
+# a Usenet download: an NZB index (local or http), one provider over implicit TLS (port 563)
 baria2 -d /tmp/dl --nntp-server=news.example.com:563 \
   --nntp-user=me --nntp-pass=secret --nntp-connections=4 release.nzb
+
+# two providers in failover order, STARTTLS on 119, 4 BODY commands in flight per connection
+# (the first carries its own credentials; the second falls back to --nntp-user/--nntp-pass.
+#  BARIA2_NNTP_SERVER / BARIA2_NNTP_USER / BARIA2_NNTP_PASS fill in when flags/config are absent)
+baria2 -d /tmp/dl --nntp-starttls=true \
+  --nntp-server=news.example.com#me:secret --nntp-server=backup.example.org \
+  --nntp-user=me --nntp-pass=secret --nntp-connections=4 --nntp-pipeline=4 \
+  https://index.example/release.nzb
 
 # what is in this swarm? fetch the metadata only and keep the .torrent, no payload
 baria2 -d /tmp/dl --bt-metadata-only=true \
@@ -257,9 +266,11 @@ curl -s -X POST -H 'Content-Type: application/json' \
 | `-o, --out=<FILE>` | URL basename | output file name inside `DIR` |
 | `-j, --max-concurrent-downloads=<N>` | 4 | URLs downloaded at the same time |
 | `-i, --input-file=<FILE\|->` | — | read URIs from a file (`-` = stdin) |
-| `--nzb=<FILE>` | — | download a local `.nzb`: articles by Message-ID, yEnc-decoded, positioned writes; `baria2 FILE.nzb` is the same |
-| `--nntp-server=<HOST[:PORT]>` | — | NNTP provider over implicit TLS (default port 563) |
-| `--nntp-user=<USER>` / `--nntp-pass=<PASS>` | none | AUTHINFO USER/PASS (RFC 4643); no user means no auth |
+| `--nzb=<FILE\|URL>` | — | download an `.nzb`: local path or `http(s)` URL (fetched with the normal HTTP plumbing); articles by Message-ID, yEnc-decoded, positioned writes; `baria2 FILE.nzb` / `baria2 URL.nzb` is the same |
+| `--nntp-server=<HOST[:PORT][#USER:PASS]>` | — | NNTP provider over implicit TLS (default port 563); repeatable for failover (at most 4, tried in order); `#USER:PASS` overrides the global credentials for that provider |
+| `--nntp-user=<USER>` / `--nntp-pass=<PASS>` | none | AUTHINFO USER/PASS (RFC 4643); no user means no auth; also read from `BARIA2_NNTP_USER` / `BARIA2_NNTP_PASS` |
+| `--nntp-starttls=<true\|false>` | false | dial plain TCP, send STARTTLS, require 382, then handshake on the same socket; the default port becomes 119 |
+| `--nntp-pipeline=<N>` | 1 (max 8) | `BODY` commands in flight per connection, replies matched in order; `0`/`1` is strictly sequential |
 | `--nntp-connections=<N>` | 4 (max 16) | persistent NNTP connections in the pool, separate from `-x` |
 | `--checksum=<TYPE=HEX>` | — | verify the finished file: `sha-1`, `sha-256` or `md5` |
 | `--file-allocation=<none\|prealloc\|trunc>` | prealloc | how the `.part` is extended: `none` = writes extend it, `prealloc` = zero-fill to the length (real blocks), `trunc` = `ftruncate` to the length (sparse). `falloc` is refused because `fallocate` is not in this toolchain's stdlib |
@@ -355,7 +366,9 @@ off).
 | `proxy-bypass` | `--proxy-bypass` |
 | `no-proxy` | `--no-proxy` |
 | `nzb` | `--nzb` |
-| `nntp-server` / `nntp-user` / `nntp-pass` | `--nntp-server` / `--nntp-user` / `--nntp-pass` |
+| `nntp-server` / `nntp-user` / `nntp-pass` | `--nntp-server` / `--nntp-user` / `--nntp-pass` (repeat the line — or a comma list — for several providers) |
+| `nntp-starttls` | `--nntp-starttls` |
+| `nntp-pipeline` | `--nntp-pipeline` |
 | `nntp-connections` | `--nntp-connections` |
 | `log` | `--log` |
 | `summary-interval` | `--summary-interval` |
@@ -418,6 +431,14 @@ password s3cr3t
 
 Not implemented: NTLM/Negotiate, Digest `auth-int`, and per-URL credential files (B-33 covers
 client certificates; this stays scoped to the HTTP auth challenge).
+
+### Usenet credentials
+
+The provider list is `--nntp-server` (repeatable, at most 4, tried in order; config keys
+`nntp-server` repeat the same way or take a comma list), else `BARIA2_NNTP_SERVER` (comma-separated)
+when neither flag nor `~/.baria2.toml` names one. Credentials are the provider's own `#USER:PASS`,
+else `--nntp-user` / `--nntp-pass` (flag, then config file), else `BARIA2_NNTP_USER` /
+`BARIA2_NNTP_PASS`. `--nntp-pass` without a user is exit 2.
 
 ## Exit codes
 
@@ -739,10 +760,10 @@ missing.
 - No HTTP CONNECT proxy support (only SOCKS5) and no per-proxy credentials, and `--socks` covers
   HTTP(S) requests only: a torrent or magnet combined with it is refused with exit 2 (B-15) unless
   `--allow-torrent-over-socks=true` opts into TCP peer tunnelling (DHT and `udp://` trackers off).
-- Usenet is an MVP: one provider, implicit TLS only (no STARTTLS on 119), NZB over a local
-  path only (no `http(s)://` NZB), one article per `BODY` (no pipelining or XOVER), and no
-  PAR2 verification or RAR/7z extraction. `--out` names the file; without it the target is
-  `nzb-N.bin`.
+- Usenet: no XOVER browsing, posting or `COMPRESS DEFLATE`, and no PAR2 verification or RAR/7z
+  extraction. Failover tries the providers strictly in order (provider 0 for every article until
+  it answers 430 or fails); when one provider answers 430 and another is unreachable the run
+  reports exit 6. `--out` names the file; without it the target is `nzb-N.bin`.
 - The JSON-RPC surface (`--enable-rpc`) is a subset: `aria2.addUri`, `aria2.tellStatus`,
   `aria2.getGlobalStat`, `aria2.remove`, `aria2.forceRemove`, `aria2.getVersion`, HTTP
   downloads only. No XML-RPC, `system.*`, pause/seek, notifications or BitTorrent gids.

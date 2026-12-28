@@ -429,7 +429,7 @@ top of `run()` so nothing is fetched first. `tests/server.py` gains `/seq/<name>
 alphabetic, set-list and two-group cartesian expansions, padded ranges, a plain+parameterized mix,
 an `-i` pattern, the config key and four invalid patterns.
 
-### B-38 — Usenet/NNTP downloads: NZB + yEnc (P2, L) — DONE (MVP)
+### B-38 — Usenet/NNTP downloads: NZB + yEnc (P2, L) — DONE
 
 Usenet is a new protocol family, not aria2 parity: aria2 has no NNTP client. The download model
 fits the existing engine — articles are fetched independently by Message-ID from a provider's
@@ -448,6 +448,23 @@ Later phases: NZB over HTTP URL, STARTTLS on port 119, command pipelining, backu
 failover on 430, credentials via `.baria2.toml`/env. Out of scope for now: PAR2 verify/repair,
 RAR/7z extraction, Newznab/indexer APIs, posting, XOVER browsing, COMPRESS DEFLATE.
 
+Later phases — shipped (second pass, 44 new checks): `--nzb=` and a positional argument accept an
+`http(s)://` URL, fetched through the normal HTTP plumbing (`--http-user`/`--http-passwd`, proxies,
+`--ca-certificate`, `--disable-ipv6`, `--max-tries`; a 404/401 is exit 3, a TLS/DNS failure keeps
+exit 6, a non-NZB body is exit 2); `--nntp-starttls` dials plain TCP, sends STARTTLS, requires 382
+and handshakes on the same socket (default port 119 for a provider without one; 454/500 → exit 6);
+`--nntp-pipeline=N` (default 1, max 8) keeps N `BODY` commands in flight per connection, replies
+matched by Message-ID in order, and a 430 inside a pipeline leaves the other articles at their
+own offsets (proved with `tests/nntp_pipelined_check.py`; `pipelined_max` 1 by default, 4 with
+`=4`); `--nntp-server` is repeatable up to 4 with optional per-provider `#USER:PASS`, tried
+strictly in order — a 430 or a dead/auth-failing provider moves the article to the next provider,
+all-430 is exit 3, all-unreachable exit 6, more than 4 providers exit 2; `BARIA2_NNTP_SERVER`
+(comma list), `BARIA2_NNTP_USER` and `BARIA2_NNTP_PASS` fill in when neither flag nor
+`~/.baria2.toml` supplies them (flag > config > env; env is resolved only in `nntp.resolve_pool`,
+never behind a fork). Fixture additions: `--starttls`, an HTTP(S) NZB server with auth, a
+`--hide-id` list and the `pipelined_max` counter. Still out of scope: PAR2/RAR, Newznab, posting,
+XOVER, COMPRESS DEFLATE.
+
 What shipped: `src/nntp.blood` with a minimal NZB parser (file/segment/group tags, attributes and
 entities), an RFC 3977 client over implicit TLS with AUTHINFO USER/PASS, persistent `BODY` with
 dot-unstuffing, a streaming yEnc decoder with an in-project CRC32, positional `.part` writes with a
@@ -458,13 +475,22 @@ or a positional `.nzb`, `--nntp-server` (host and optional :port, default 563), 
 blocker; the dial honours `--disable-ipv6`. The deterministic fixture (`tests/nntp_server.py`, TLS,
 AUTHINFO, a 430 article, dot-stuffing, yEnc escapes, a connection counter) backs 15 checks:
 byte-exact assembly, a 2-connection pool over 8 articles, rejected AUTHINFO, 430 retried then exit 3,
-truncation exit 7 followed by a byte-exact `-c` resume. Later phases (NZB over HTTP, STARTTLS,
-pipelining, multi-provider failover, PAR2/RAR) remain as listed above.
+truncation exit 7 followed by a byte-exact `-c` resume. The later phases listed above shipped in a
+second pass; PAR2/RAR, Newznab, posting, XOVER and COMPRESS DEFLATE remain out of scope.
 
 Risks: Blood's TLS is 1.3-only with RSA anchors (B-06/B-33) — a TLS 1.2-only or ECDSA-only
 provider will not connect; yEnc is byte-exact (escapes, CRLF, dot-stuffing, partial last part)
 and needs deterministic test vectors; no GC means streaming decode/assembly with bounded
 buffers.
+
+### B-39 — BitTorrent webseed (BEP 19 `url-list`) (P1, M) — OPEN
+
+A `.torrent` whose `url-list` carries HTTP mirror URLs is ignored today: a distro torrent that
+relies on its webseed sits at 0 bytes while aria2c fetches the same payload at link speed
+(measured 2026-12-28 against Debian DVD-1). The work is plumbing on top of what exists — treat the
+`url-list` entries as extra HTTP ranges for pieces the swarm does not serve, with the range engine,
+piece verification and sidecar resume already in place — plus the `--follow-torrent` interaction
+and a fixture that serves a torrent over HTTP only.
 
 ## Not planned, and why
 
