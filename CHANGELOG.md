@@ -104,6 +104,10 @@ phase lands with tests that prove the behaviour end to end.
   A shared job board plus `download.run_tracked` publish progress and cancellation on a worker
   pool, so accept/tellStatus never blocks a transfer. Subset limits: HTTP downloads only; no
   XML-RPC, `system.*`, pause/seek, notifications or BitTorrent gids. 13 suite checks (438 total).
+- B-06 (blocked): TLS session resumption needs a std-lib API that Blood 0.0.25 does not have —
+  `blood map --sig tls` shows the record-layer `Session.seal/open` but no resumption ticket/cache,
+  and `tls.ClientConfig` has no session input, so the ClientHello cannot resume. Documented, not
+  faked (same family of gap as B-33).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

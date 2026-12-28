@@ -53,9 +53,13 @@ and `delay_ms(attempt, draw)` is equal jitter inside `[window/2, window]`. Both 
 back in lockstep. Attempt budgets and exit codes are unchanged; `blood test` cases prove the
 doubling, the cap, the bounds and that the draws actually spread.
 
-### B-06 — TLS session resumption (P2, L)
-`-x` connections pay `-x` handshakes; on a 100 ms link that is visible. The TLS library would need
-to support resumption tickets before this is even implementable.
+### B-06 — TLS session resumption (P2, L) — BLOCKED (std.tls session API)
+
+`-x` connections pay `-x` handshakes; on a 100 ms link that is visible. But the installed Blood
+0.0.25 cannot resume: `blood map --sig tls` exposes the record-layer `Session.seal`/`open` but no
+session-ticket cache or resumption entry point, and `tls.ClientConfig` has no session input, so the
+ClientHello cannot carry a ticket. Implement when the compiler adds a session cache/resumption API
+(the same family of gap documented for B-33).
 
 ## Protocol coverage
 
