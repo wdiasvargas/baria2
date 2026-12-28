@@ -1,0 +1,40 @@
+namespace baria2.webseed
+
+test "absolute entries survive and non-http schemes are dropped" {
+    let raw: Vec<str> = Vec.new()
+    raw.push("http://mirror.example/f.bin".clone())
+    raw.push(" https://mirror.example:8443/g.bin ".clone())
+    raw.push("ftp://mirror.example/h.bin".clone())
+    raw.push("".clone())
+    let got = entries(raw, Option.None)
+    assert got.len() == 2
+    assert got[0] == "http://mirror.example/f.bin"
+    assert got[1] == "https://mirror.example:8443/g.bin"
+}
+
+test "a relative entry resolves against the .torrent URL" {
+    let raw: Vec<str> = Vec.new()
+    raw.push("f.bin".clone())
+    raw.push("sub/g.bin".clone())
+    raw.push("/abs/h.bin".clone())
+    let got = entries(raw, Option.Some("http://host:8080/dir/t.torrent".clone()))
+    assert got.len() == 3
+    assert got[0] == "http://host:8080/dir/f.bin"
+    assert got[1] == "http://host:8080/dir/sub/g.bin"
+    assert got[2] == "http://host:8080/abs/h.bin"
+}
+
+test "without a base a relative entry is dropped, never guessed" {
+    let raw: Vec<str> = Vec.new()
+    raw.push("f.bin".clone())
+    raw.push("https://mirror.example/g.bin".clone())
+    let got = entries(raw, Option.None)
+    assert got.len() == 1
+    assert got[0] == "https://mirror.example/g.bin"
+}
+
+test "an empty url-list yields no mirror at all" {
+    let raw: Vec<str> = Vec.new()
+    let got = entries(raw, Option.Some("http://host/dir/t.torrent".clone()))
+    assert got.len() == 0
+}
