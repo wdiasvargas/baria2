@@ -76,6 +76,12 @@ phase lands with tests that prove the behaviour end to end.
   no-transfer; `Last-Modified` sets the local mtime; `filename*` decodes as ISO-8859-1 by default
   and UTF-8 with the flag, refusing `..`/separators. New `src/filename.blood` and `src/httptime.blood`.
   43 suite assertions + 7 unit tests (331 total).
+- B-28 (metadata-only + save): `--bt-metadata-only` stops after the info dictionary and writes
+  `<infohash>.torrent` (or `--out`) without requesting payload; `--bt-save-metadata` keeps
+  downloading and also caches the .torrent. `torrent.to_torrent` rebuilds announce/announce-list
+  plus the byte-identical info dict (same infohash). Tests cover .torrent validity, the saved
+  torrent downloading byte-exact, and the payload being untouched. `--bt-load-saved-metadata` is
+  the remaining hook.
 
 ## [0.17.0] - 2026-12-27
 

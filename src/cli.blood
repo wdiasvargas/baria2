@@ -876,10 +876,6 @@ fn bad_value(flag: str, value: str) -> str {
     "baria2: invalid value for ${flag}: '${value}' (expected a positive integer)"
 }
 
-fn bad_bool(flag: str, value: str) -> str {
-    "baria2: invalid value for ${flag}: '${value}' (expected true or false)"
-}
-
 /// B-24: the file-policy switches, which may be written without a value.
 fn bool_flag(name: str) -> bool {
     match name {
@@ -901,14 +897,6 @@ fn bool_value(name: str, inline_val: Option<str>, args: Vec<str>, i: u64) -> Res
             .Ok(("true".clone(), 1))
         }
     }
-}
-
-/// Config-file and command-line booleans: true/false, with 1/0 accepted as aliases.
-fn parse_bool(text: str) -> Option<bool> {
-    let t = text.trim()
-    if t == "true" || t == "1" { return .Some(true) }
-    if t == "false" || t == "0" { return .Some(false) }
-    .None
 }
 
 /// `--header "Name: value"` -> (name, value), trimmed, first colon only.
