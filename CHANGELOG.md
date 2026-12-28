@@ -63,6 +63,12 @@ phase lands with tests that prove the behaviour end to end.
   seeding and the local server are preserved. 16 `blood test` units plus a 40-hop chain integration
   case (the old lookup stops at depth 24; the new one reaches 39 and downloads byte-exact), 246
   suite cases total.
+- B-23: retry/timeout knobs — `--max-tries`, `--retry-wait`, `--timeout`, `--connect-timeout` and
+  `--lowest-speed-limit` plus the matching `~/.baria2.toml` keys. Defaults: 4 tries, 0 retry-wait,
+  15 s read, 60 s connect, no speed floor. `TlsPolicy` carries `read_ms`/`connect_ms` so HTTP reads,
+  uploads, trackers and dials inherit them; `Retry` threads through probe/do_fetch/download_segment/
+  download_stream; retry-wait is a floor under the B-05 jitter; lowest-speed aborts on one-second
+  windows with exit 7. 33 suite checks + 2 unit tests (287 total).
 
 ## [0.17.0] - 2026-12-27
 

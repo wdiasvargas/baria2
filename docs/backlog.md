@@ -179,11 +179,16 @@ private infrastructure.
 
 Implemented and tested: Basic and Digest (MD5/SHA-256, `qop=auth`, `opaque`), a 401 round-trip that rebuilds `Authorization`, `stale` nonce retry, CLI-over-netrc precedence, and exit 3 when authentication fails. 12 new suite cases (Basic, Digest MD5, Digest SHA-256, stale retry, `.netrc`, opt-out, wrong password) against `tests/server.py`, which serves the auth endpoints with `Accept-Ranges`.
 
-### B-23 — Retry and timeout knobs (P1, S)
-`--max-tries`, `--retry-wait`, `--timeout`, `--connect-timeout` and `--lowest-speed-limit`. All five
-are hardcoded today (four attempts, a 45 s read deadline, no connect timeout, no slow-transfer
-abort), which means a flaky mirror is either retried too little or for too long with no way to say
-which. Ties into B-04 (stall detection) and B-05 (jittered backoff).
+### B-23 — Retry and timeout knobs (P1, S) — DONE
+
+All five are flags and `~/.baria2.toml` keys: `--max-tries` (default 4), `--retry-wait` (0),
+`--timeout` (15 s read/idle), `--connect-timeout` (60 s) and `--lowest-speed-limit` (0). A new
+`worker.Retry` is threaded through `probe` → `do_fetch` → `download_segment`/`transfer_range` and
+`download_stream`; `TlsPolicy` carries `read_ms`/`connect_ms`, so every HTTP read (including uploads
+and trackers) and every dial inherits the limits. `--retry-wait` is a floor under the B-05 jitter
+and `--lowest-speed-limit` measures bytes over one-second windows, aborting with exit 7 that names
+the flag. Invalid values exit 2. 33 suite checks (counted attempts on both the plain and range
+paths, measured retry-wait/timeout/connect-timeout, trickle abort) plus two unit tests.
 
 ### B-24 — File policy (P1, S)
 `--allow-overwrite`, `--auto-file-renaming` and `--remote-time`, plus `--conditional-get` for
