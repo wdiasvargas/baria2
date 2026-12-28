@@ -17,6 +17,7 @@ exercise the fallback paths a downloader needs:
                   (with a Range-aware variant at /chunked-range.bin)
   /flaky.bin      Range-capable but drops the first 2 responses mid-body, to exercise
                   the per-segment reconnect and retry path
+  /echo           returns the request headers as text (header plumbing test)
 
 Usage: python3 server.py [--port 8080] [--size 1048576] [--chunk-delay 0.05]
 """
@@ -117,7 +118,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._handle(head_only=False)
 
+    def log_headers(self):
+        if ARGS.header_log:
+            with open(ARGS.header_log, "a") as f:
+                f.write(f"{self.command} {self.path}\n")
+                for k, v in self.headers.items():
+                    f.write(f"{k}: {v}\n")
+                f.write("\n")
+
     def _handle(self, head_only):
+        self.log_headers()
         query = self.path.split("?", 1)[1] if "?" in self.path else ""
         path = self.path.split("?")[0]
         self.delay = 0.0
@@ -211,6 +221,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.wfile.write(BODY[start:end + 1])
             return
+        if path == "/echo":
+            # Dumps the request headers as text so a client can be checked end to end.
+            body = ""
+            for k, v in self.headers.items():
+                body += f"{k}: {v}\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body.encode())
+            return
         if path == "/norange.bin":
             # No Accept-Ranges: a correct client must fall back to one connection.
             self.send_response(200)
@@ -245,6 +267,7 @@ def main():
     ap.add_argument("--tls-cert", default=None, help="serve HTTPS with this PEM certificate")
     ap.add_argument("--tls-key", default=None, help="key for --tls-cert")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--header-log", default=None, help="append every request's headers to this file")
     ARGS = ap.parse_args()
     BODY = build_body(ARGS.size)
     ETAG = 'W/"' + hashlib.sha256(BODY).hexdigest()[:16] + '"'

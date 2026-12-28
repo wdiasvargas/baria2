@@ -50,10 +50,12 @@ to support resumption tickets before this is even implementable.
 
 ## Protocol coverage
 
-### B-07 — Custom headers, cookies and User-Agent (P0, S)
-`User-Agent: baria2/0.1` is hardcoded in `http.request_text` and there is no way to send
-`Authorization` or a cookie. Without this, nothing authenticated can be downloaded or uploaded —
-the single cheapest feature with the largest reach.
+### B-07 — Custom headers, cookies and User-Agent (P0, S) — DONE
+`--header=<NAME: VALUE>` is repeatable (raw header line, first colon splits) and
+`--user-agent=<UA>` sets the User-Agent. The effective UA (`--user-agent` > `User-Agent`
+in `--header` > `baria2/0.1`) is sent on the probe HEAD, on every range request and on
+every upload chunk; `tests/run_tests.sh` proves it through the servers' header logs for
+both downloads (single and segmented) and uploads.
 
 ### B-08 — Config file (P1, S)
 Defaults live only on the command line. `~/.baria2.toml` with CLI taking precedence, covering

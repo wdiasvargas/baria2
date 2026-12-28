@@ -18,6 +18,8 @@ pub struct Plan {
     pub session: str,
     pub concurrency: u64,
     pub retries: u64,
+    pub headers: Vec<(str, str)>,
+    pub ua: str,
 }
 
 pub struct Fail {
@@ -199,8 +201,10 @@ pub fn post_chunk(plan: Plan, index: u64, move body: Vec<u8>, policy: baria2.net
         .Ok(s) => s,
         .Err(_) => return .Err(oops("cannot connect to ${u.host}", 7)),
     }
-    let extra: Vec<(str, str)> = Vec.with_capacity(1)
-    extra.push(("Content-Type", "multipart/form-data; boundary=----baria2Boundary7f3a"))
+    let extra: Vec<(str, str)> = Vec.with_capacity(2)
+    for h in plan.headers.clone() { extra.push((h.0.clone(), h.1.clone())) }
+    extra.push(("Content-Type".clone(), "multipart/form-data; boundary=----baria2Boundary7f3a".clone()))
+    extra.push(("User-Agent".clone(), plan.ua.clone()))
     let head = baria2.http.request_head_length("POST", baria2.url.request_target(u.clone()), baria2.url.host_header(u.clone()), extra, body.len())
     let sent_head: Result<(), std.sys.IoError> = try { .Ok(baria2.net.write_all(mut sock, head)?) } catch { e => .Err(e) }
     match sent_head {
@@ -407,6 +411,8 @@ pub fn run(cfg: baria2.cli.Config) -> u8 needs { std.sys.Net, std.sys.Dns, std.s
         session,
         concurrency: cfg.upload_concurrency,
         retries: cfg.upload_retries,
+        headers: cfg.headers.clone(),
+        ua: baria2.download.effective_ua(cfg.clone()),
     }
     let total = chunk_count(plan.size, plan.chunk)
     let sidecar = state_path(path.clone())

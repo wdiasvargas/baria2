@@ -20,6 +20,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOCK = threading.Lock()
+HEADER_LOG = None
 SESSIONS = {}          # session -> {"chunks": {offset: bytes}, "name": str, "count": int}
 REQUESTS = {}          # session -> how many chunk POSTs arrived (resume assertions)
 SEEN_FAIL = set()
@@ -100,7 +101,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def log_headers(self):
+        if HEADER_LOG:
+            with open(HEADER_LOG, "a") as f:
+                f.write(f"{self.command} {self.path}\n")
+                for k, v in self.headers.items():
+                    f.write(f"{k}: {v}\n")
+                f.write("\n")
+
     def do_POST(self):
+        self.log_headers()
         limit = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(limit)
         ctype = self.headers.get("Content-Type", "")
@@ -173,7 +183,10 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, required=True)
+    ap.add_argument("--header-log", default=None)
     args = ap.parse_args()
+    global HEADER_LOG
+    HEADER_LOG = args.header_log
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print("upload server on 127.0.0.1:%d" % args.port, flush=True)
     srv.serve_forever()

@@ -51,6 +51,11 @@ pub struct Config {
     pub socks: Option<str>,
     pub socks_user: Option<str>,
     pub socks_pass: Option<str>,
+    /// Extra request headers, in order (`--header` is repeatable).
+    pub headers: Vec<(str, str)>,
+    /// Overrides the default `baria2/0.1` User-Agent (an explicit --user-agent wins; a
+    /// User-Agent inside --header is honored when --user-agent is absent).
+    pub user_agent: Option<str>,
     pub quiet: bool,
     pub help: bool,
     pub version: bool,
@@ -96,6 +101,9 @@ usage: baria2 [options] <url...>
       --socks=<HOST:PORT>              tunnel HTTP(S) through a SOCKS5 proxy (DNS at the proxy)
       --socks-user=<USER>              username for SOCKS5 authentication
       --socks-password=<PASS>          password for SOCKS5 authentication
+      --header=<NAME: VALUE>         add a request header (repeatable; use it for
+                                    Cookie:, Authorization:, custom headers)
+      --user-agent=<UA>             User-Agent sent with every HTTP request
       --checksum=<TYPE=HEX>            verify the finished file (sha-1, sha-256, md5)
       --max-overall-download-limit=<SPEED>  total download cap, e.g. 5M, 800K (0 = off)
       --max-download-limit=<SPEED>     cap for one download (0 = off)
@@ -144,6 +152,8 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
         socks: Option<str>.None,
         socks_user: Option<str>.None,
         socks_pass: Option<str>.None,
+        headers: Vec.new(),
+        user_agent: Option<str>.None,
         quiet: false,
         help: false,
         version: false,
@@ -259,6 +269,11 @@ pub fn parse(args: Vec<str>) -> Result<Config, str> {
                 .Some(.Socks) => { cfg.socks = Option.Some(value.clone()) }
                 .Some(.SocksUser) => { cfg.socks_user = Option.Some(value.clone()) }
                 .Some(.SocksPass) => { cfg.socks_pass = Option.Some(value.clone()) }
+                .Some(.Header) => {
+                    let (name, header_value) = split_header(value)?
+                    cfg.headers.push((name, header_value))
+                }
+                .Some(.UserAgent) => { cfg.user_agent = Option.Some(value) }
                 .Some(.DhtPort) => {
                     match parse_positive(value) {
                         .Some(port) => {
@@ -338,6 +353,8 @@ pub enum Target {
     Socks,
     SocksUser,
     SocksPass,
+    Header,
+    UserAgent,
     SeedTime,
     MaxUploads,
 }
@@ -371,6 +388,8 @@ fn flag_target(name: str) -> Option<Target> {
         "--socks" => .Some(.Socks),
         "--socks-user" => .Some(.SocksUser),
         "--socks-password" => .Some(.SocksPass),
+        "--header" => .Some(.Header),
+        "--user-agent" => .Some(.UserAgent),
         "--seed-time" => .Some(.SeedTime),
         "--max-uploads" => .Some(.MaxUploads),
         _ => .None,
@@ -445,4 +464,15 @@ fn parse_positive(text: str) -> Option<u64> {
 
 fn bad_value(flag: str, value: str) -> str {
     "baria2: invalid value for ${flag}: '${value}' (expected a positive integer)"
+}
+
+/// `--header "Name: value"` -> (name, value), trimmed, first colon only.
+fn split_header(value: str) -> Result<(str, str), str> {
+    let colon = value.find(":") ?? NOFIND
+    if colon == NOFIND {
+        return .Err("baria2: --header needs 'Name: value' (got '${value}')")
+    }
+    let name = value[0..colon].trim()
+    if name.len() == 0 { return .Err("baria2: --header has an empty name") }
+    .Ok((name.clone(), value[colon + 1..].trim().clone()))
 }

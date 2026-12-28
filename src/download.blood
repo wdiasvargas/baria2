@@ -250,9 +250,23 @@ fn check_output(url_text: str, cfg: baria2.cli.Config, raw: Option<str>) -> u16 
     }
 }
 
+pub fn effective_ua(cfg: baria2.cli.Config) -> str {
+    // An explicit --user-agent wins; otherwise a User-Agent in --header is honored;
+    // otherwise the default.
+    match cfg.user_agent.clone() {
+        .Some(v) => v,
+        .None => match baria2.http.header_value(cfg.headers.clone(), "user-agent") {
+            .Some(v) => v,
+            .None => "baria2/0.1".clone(),
+        },
+    }
+}
+
 fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {
     let u = baria2.url.parse(text)?
-    let meta = baria2.worker.probe(u.clone(), policy.clone())?
+    let headers = cfg.headers.clone()
+    let ua = effective_ua(cfg.clone())
+    let meta = baria2.worker.probe(u.clone(), headers.clone(), ua.clone(), policy.clone())?
     let name = baria2.worker.output_name(u.clone(), cfg.out.clone())
     let target = std.path.join(cfg.dir, name)
     let p = Paths { target: target.clone(), part: "${target}.part".clone(), state: "${target}.baria2".clone() }
@@ -344,6 +358,8 @@ fn segmented(
     }
     let nseg = segments.len()
     let conns = std.num.min(plan.connections, nseg)
+    let headers = cfg.headers.clone()
+    let ua = effective_ua(cfg.clone())
     prepare_part(p.part, total, resumed)?
 
     let base = std.sync.Shared.new_mutex(baria2.progress.new_counters())
@@ -364,7 +380,9 @@ fn segmented(
                 let part = p.part.clone()
                 let url = u.clone()
                 let tls = policy.clone()
-                bridge(part, url, counters, segs, q, nseg, errs, tls, limits)
+                let h = headers.clone()
+                let uas = ua.clone()
+                bridge(part, url, counters, segs, q, nseg, errs, tls, limits, h, uas)
             })
             k += 1
         }
@@ -462,6 +480,8 @@ fn streamed(
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { baria2.worker.Failure } {
     let part_bytes = size_of(p.part) ?? { 0 }
     let start_at = if saved.is_some() { part_bytes } else { 0 }
+    let headers = cfg.headers.clone()
+    let ua = effective_ua(cfg.clone())
     let base = std.sync.Shared.new_mutex(baria2.progress.new_counters())
     let err_base = std.sync.Shared.new_mutex(Vec.new())
     let started = std.perf.now_ns()
@@ -476,7 +496,7 @@ fn streamed(
             let tls = policy.clone()
             let d1 = baria2.limit.take(limits.dl_overall)
             let d2 = baria2.limit.take(limits.dl_local)
-            let r = baria2.worker.download_stream(part, url, start_at, meta.total, counters, tls, d1, d2)
+            let r = baria2.worker.download_stream(part, url, start_at, meta.total, counters, tls, d1, d2, headers.clone(), ua.clone())
             match r {
                 .Ok(_) => baria2.progress.finish_segment(counters)
                 .Err(f) => {
@@ -570,6 +590,8 @@ fn bridge(
     move errors: std.sync.Shared<std.sync.Mutex<Vec<(u16, str)>>>,
     policy: baria2.net.TlsPolicy,
     limits: baria2.limit.Limits,
+    headers: Vec<(str, str)>,
+    ua: str,
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     while true {
         let idx = std.sync.Shared.with_mutex(queue, { mut c => {
@@ -581,7 +603,7 @@ fn bridge(
         let seg = segment_at(segs, idx) ?? { break }
         let d1 = baria2.limit.take(limits.dl_overall)
         let d2 = baria2.limit.take(limits.dl_local)
-        let outcome = baria2.worker.download_segment(part, u, seg, counters, segs, policy.clone(), d1, d2)
+        let outcome = baria2.worker.download_segment(part, u, seg, counters, segs, policy.clone(), d1, d2, headers.clone(), ua.clone())
         match outcome {
             .Ok(_) => {}
             .Err(f) => {

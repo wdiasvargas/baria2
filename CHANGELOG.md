@@ -9,6 +9,11 @@ phase lands with tests that prove the behaviour end to end.
 - `tests/bench_upload.py` and `make bench-upload`: the upload path measured against `curl -F`
   with the same protocol as the download benchmark (interleaved rounds, warm-up, medians with
   bootstrap intervals, server-reassembled SHA-256 checked every run).
+- `--header=<NAME: VALUE>` (repeatable) and `--user-agent=<UA>`: custom request headers
+  (Cookies, Authorization, anything) reach the probe HEAD, every range request and every
+  upload chunk. Precedence: `--user-agent` > `User-Agent` in `--header` > `baria2/0.1`.
+  The suite asserts the headers arrive on `/echo` and on a segmented download via the
+  server's header log, and on the upload POSTs.
 
 ### Notes
 - `aria2c` is deliberately absent from that comparison: it has no HTTP upload at all, only

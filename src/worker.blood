@@ -47,11 +47,11 @@ pub fn open_conn(u: baria2.url.Url, policy: baria2.net.TlsPolicy) -> Result<std.
 
 /// One request with a bounded retry: a burst of parallel connections can hit a full
 /// listen backlog (or a transient reset) and the next attempt usually succeeds.
-fn fetch(move u: baria2.url.Url, method: str, extra: Vec<(str, str)>, policy: baria2.net.TlsPolicy) -> Result<baria2.http.Reply, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn do_fetch(move u: baria2.url.Url, method: str, full: Vec<(str, str)>, policy: baria2.net.TlsPolicy) -> Result<baria2.http.Reply, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let attempt: u64 = 0
     let last: Failure = failure(7, "connection failed while fetching")
     while attempt < 4 {
-        let got: Result<baria2.http.Reply, Failure> = try { .Ok(baria2.http.fetch(u.clone(), method, extra.clone(), 10, policy.clone())?) } catch {
+        let got: Result<baria2.http.Reply, Failure> = try { .Ok(baria2.http.fetch(u.clone(), method, full.clone(), 10, policy.clone())?) } catch {
             std.sys.IoError { .. } => .Err(failure(7, "connection failed while fetching")),
             std.Malformed { .. } => .Err(failure(3, "malformed response/redirect on ${method} ${u.text}")),
             baria2.http.HttpError { message } => .Err(failure(3, message.clone())),
@@ -76,15 +76,36 @@ fn fetch(move u: baria2.url.Url, method: str, extra: Vec<(str, str)>, policy: ba
     .Err(last)
 }
 
+/// One request with the configured base headers, the request-specific ones (Range, ...)
+/// and the effective User-Agent, with retry.
+pub fn fetch(
+    move u: baria2.url.Url,
+    method: str,
+    extra: Vec<(str, str)>,
+    headers: Vec<(str, str)>,
+    ua: str,
+    policy: baria2.net.TlsPolicy,
+) -> Result<baria2.http.Reply, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let full = baria2.http.with_user_agent(headers, extra, ua)
+    do_fetch(u, method, full, policy)
+}
+
 /// Pre-flight: HEAD first (cheap), falling back to a one-byte GET when HEAD is refused.
-pub fn probe(u: baria2.url.Url, policy: baria2.net.TlsPolicy) -> Result<Meta, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
-    let head = fetch(u.clone(), "HEAD", Vec.new(), policy.clone())?
+pub fn probe(
+    u: baria2.url.Url,
+    headers: Vec<(str, str)>,
+    ua: str,
+    policy: baria2.net.TlsPolicy,
+) -> Result<Meta, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let head_extra: Vec<(str, str)> = Vec.new()
+    let head = do_fetch(u.clone(), "HEAD", baria2.http.with_user_agent(headers.clone(), head_extra, ua.clone()), policy.clone())?
     let status = head.head.status
     if status == 405 || status == 501 {
         baria2.net.close_reader(move head.reader)
         let extra = Vec.new()
         extra.push(("Range".clone(), "bytes=0-0".clone()))
-        let got = fetch(u.clone(), "GET", extra, policy)?
+        let full = baria2.http.with_user_agent(headers.clone(), extra, ua.clone())
+        let got = do_fetch(u.clone(), "GET", full, policy.clone())?
         let meta = meta_from(got.head, true)
         baria2.net.close_reader(move got.reader)
         return .Ok(meta)
@@ -167,6 +188,8 @@ pub fn download_segment(
     policy: baria2.net.TlsPolicy,
     move dl1: Option<baria2.limit.Gate>,
     move dl2: Option<baria2.limit.Gate>,
+    headers: Vec<(str, str)>,
+    ua: str,
 ) -> Result<u64, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     defer baria2.limit.drop_opt(move dl1)
     defer baria2.limit.drop_opt(move dl2)
@@ -202,7 +225,7 @@ pub fn download_segment(
             let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(backoff.to_i64()))?) } catch { _ => .Ok(()) }
         }
         attempt += 1
-        let step = transfer_range(fd, u, pos, s.end, s.index, base_done + transferred, counters, segments, policy.clone(), dl1, dl2)
+        let step = transfer_range(fd, u, pos, s.end, s.index, base_done + transferred, counters, segments, policy.clone(), dl1, dl2, headers.clone(), ua.clone())
         match step {
             .Ok(n) => {
                 pos += n
@@ -234,10 +257,13 @@ fn transfer_range(
     policy: baria2.net.TlsPolicy,
     dl1: Option<baria2.limit.Gate>,
     dl2: Option<baria2.limit.Gate>,
+    headers: Vec<(str, str)>,
+    ua: str,
 ) -> Result<u64, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let extra = Vec.new()
     extra.push(("Range".clone(), "bytes=${from}-${end}".clone()))
-    let reply = fetch(u.clone(), "GET", extra, policy)?
+    let full = baria2.http.with_user_agent(headers.clone(), extra, ua.clone())
+    let reply = do_fetch(u.clone(), "GET", full, policy)?
     let status = reply.head.status
     if status != 206 {
         baria2.net.close_reader(move reply.reader)
@@ -277,7 +303,7 @@ fn transfer_range(
 }
 
 /// Single-connection streaming path: used when ranges or the length are unavailable.
-pub fn download_stream(part: str, u: baria2.url.Url, start_at: u64, total: Option<u64>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, policy: baria2.net.TlsPolicy, move dl1: Option<baria2.limit.Gate>, move dl2: Option<baria2.limit.Gate>) -> Result<u64, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn download_stream(part: str, u: baria2.url.Url, start_at: u64, total: Option<u64>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, policy: baria2.net.TlsPolicy, move dl1: Option<baria2.limit.Gate>, move dl2: Option<baria2.limit.Gate>, headers: Vec<(str, str)>, ua: str) -> Result<u64, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     defer baria2.limit.drop_opt(move dl1)
     defer baria2.limit.drop_opt(move dl2)
     let fd_open: Result<std.os.Fd, Failure> = try { .Ok(std.sys.Fs.open(part, std.sys.OpenHow.ReadWriteCreate)?) } catch {
@@ -296,7 +322,8 @@ pub fn download_stream(part: str, u: baria2.url.Url, start_at: u64, total: Optio
     if start_at > 0 {
         extra.push(("Range".clone(), "bytes=${start_at}-".clone()))
     }
-    let reply = fetch(u.clone(), "GET", extra, policy)?
+    let full = baria2.http.with_user_agent(headers.clone(), extra, ua.clone())
+    let reply = do_fetch(u.clone(), "GET", full, policy)?
     let status = reply.head.status
     if status != 200 && status != 206 {
         baria2.net.close_reader(move reply.reader)

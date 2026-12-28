@@ -30,7 +30,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-python3 tests/server.py --port "$PORT" --size "$BODY_SIZE" >"$WORK/server.log" 2>&1 &
+python3 tests/server.py --port "$PORT" --size "$BODY_SIZE" --header-log "$WORK/hdr.log" >"$WORK/server.log" 2>&1 &
 SRV=$!
 for _ in $(seq 1 60); do
   curl -sS -o /dev/null "http://127.0.0.1:$PORT/missing" 2>/dev/null && break
@@ -65,6 +65,42 @@ expect_code "--flag=value and --flag value" 0 $?
 cmp_hash "content matches curl" "$WORK/c/f.bin"
 $BIN -q -x4 -s4 -d"$WORK/d" -o f.bin "$BASE/file.bin"
 expect_code "glued short flags -x4 -s4" 0 $?
+
+say "== custom headers (B-07) =="
+$BIN -q -x 1 -s 1 -d "$WORK/h1" -o echo.txt \
+  --header "X-Baria2-Test: hello" \
+  --header "Cookie: session=abc" \
+  --header "Authorization: Bearer tok" \
+  --user-agent "baria2-test/1.0" \
+  "$BASE/echo"
+expect_code "download with custom headers" 0 $?
+grep -q "^User-Agent: baria2-test/1.0$" "$WORK/h1/echo.txt" && ok "custom User-Agent sent" || bad "custom User-Agent missing"
+grep -q "^X-Baria2-Test: hello$" "$WORK/h1/echo.txt" && ok "custom header sent" || bad "custom header missing"
+grep -q "^Cookie: session=abc$" "$WORK/h1/echo.txt" && ok "Cookie header sent" || bad "Cookie header missing"
+grep -q "^Authorization: Bearer tok$" "$WORK/h1/echo.txt" && ok "Authorization header sent" || bad "Authorization header missing"
+
+$BIN -q -d "$WORK/h2" -o echo.txt "$BASE/echo"
+expect_code "download with default headers" 0 $?
+grep -q "^User-Agent: baria2/0.1$" "$WORK/h2/echo.txt" && ok "default User-Agent still sent" || bad "default User-Agent missing"
+
+$BIN -q -d "$WORK/h3" -o echo.txt --header "User-Agent: from-header/3" "$BASE/echo"
+expect_code "download with a header-supplied User-Agent" 0 $?
+grep -q "^User-Agent: from-header/3$" "$WORK/h3/echo.txt" && ok "--header User-Agent overrides the default" || bad "header-supplied User-Agent missing"
+
+# Headers must reach the probe HEAD and every ranged GET, not just the first request.
+$BIN -q -x 4 -s 4 -d "$WORK/h4" -o f.bin \
+  --header "X-Seg: yes" --user-agent "ua-seg/9" \
+  "$BASE/file.bin"
+expect_code "segmented download with headers" 0 $?
+cmp_hash "segmented content matches curl" "$WORK/h4/f.bin"
+if [ "$(grep -c '^X-Seg: yes$' "$WORK/hdr.log")" -ge 3 ] && grep -q "^User-Agent: ua-seg/9$" "$WORK/hdr.log"; then
+  ok "headers sent on the probe and every range request"
+else
+  bad "headers missing on a ranged request (see $WORK/hdr.log)"
+fi
+
+$BIN -q --header "no-colon-here" "$BASE/file.bin" >/dev/null 2>&1
+expect_code "malformed --header rejected" 2 $?
 
 say "== min-split-size floor =="
 $BIN -q -s 8 --min-split-size=999999999 -d "$WORK/e" -o f.bin "$BASE/file.bin"
@@ -246,7 +282,7 @@ expect_code "batch entry checksum fails (32)" 32 $?
 if [ -e "$WORK/ck6/bad.bin" ]; then bad "batch mismatch left the file"; else ok "batch mismatch removed the file"; fi
 
 say "== chunked upload =="
-python3 tests/upload_server.py --port 49360 > "$WORK/up.log" 2>&1 &
+python3 tests/upload_server.py --port 49360 --header-log "$WORK/uhdr.log" > "$WORK/up.log" 2>&1 &
 UPJOB=$!
 for _ in $(seq 1 30); do grep -q "upload server" "$WORK/up.log" 2>/dev/null && break; sleep 0.2; done
 UPURL="http://127.0.0.1:49360/upload"
@@ -267,6 +303,18 @@ if [ "$(up_field basic sha256)" = "$UP_SHA" ]; then
   ok "the reassembled file matches the source digest"
 else
   bad "the server assembled different bytes"
+fi
+
+# headers must reach the upload POSTs too (the server ignores unknown ones)
+$BIN -q --upload="$UPURL" --file="$WORK/up.bin" --chunk-size=256K --upload-session=hdrtest \
+  --header "X-Up: yes" --user-agent "ua-up/7"
+expect_code "upload with custom headers" 0 $?
+grep -q "^X-Up: yes$" "$WORK/uhdr.log" && ok "custom header reached the upload POST" || bad "custom header missing on upload"
+grep -q "^User-Agent: ua-up/7$" "$WORK/uhdr.log" && ok "upload User-Agent sent" || bad "upload User-Agent missing"
+if [ "$(up_field hdrtest complete)" = "True" ]; then
+  ok "the header upload completed"
+else
+  bad "the header upload did not complete"
 fi
 
 # a refused chunk stops immediately and records what did land

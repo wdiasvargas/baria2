@@ -92,6 +92,58 @@ pub fn content_range(h: Head) -> Option<(u64, u64, Option<u64>)> {
     .Some((start, end, Option.Some(total)))
 }
 
+/// Case-insensitive ASCII comparison, for header names.
+fn ieq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let xl = if x >= 65 && x <= 90 { x + 32 } else { x }
+        let yl = if y >= 65 && y <= 90 { y + 32 } else { y }
+        if xl != yl { return false }
+        i += 1
+    }
+    true
+}
+
+fn has_name(extra: Vec<(str, str)>, name: str) -> bool {
+    let i: u64 = 0
+    while i < extra.len() {
+        if ieq(extra[i].0, name) { return true }
+        i += 1
+    }
+    false
+}
+
+/// First value of `name` in the list, if any (header names are case-insensitive).
+pub fn header_value(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < headers.len() {
+        if ieq(headers[i].0, name) { return .Some(headers[i].1.clone()) }
+        i += 1
+    }
+    .None
+}
+
+/// Builds the final header list: base headers, then request-specific ones, with the
+/// User-Agent last and replacing any header of that name.
+pub fn with_user_agent(base: Vec<(str, str)>, extra: Vec<(str, str)>, ua: str) -> Vec<(str, str)> {
+    let out = Vec.new()
+    let i: u64 = 0
+    while i < base.len() {
+        if !ieq(base[i].0, "user-agent") { out.push((base[i].0.clone(), base[i].1.clone())) }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < extra.len() {
+        if !ieq(extra[j].0, "user-agent") { out.push((extra[j].0.clone(), extra[j].1.clone())) }
+        j += 1
+    }
+    out.push(("User-Agent".clone(), ua.clone()))
+    out
+}
+
 /// Builds the request head. `extra` holds additional header lines (Range, If-Range...).
 fn request_text(method: str, target: str, host: str, extra: Vec<(str, str)>) -> str {
     let b = std.bytes.Bytes.with_capacity(256)
@@ -100,7 +152,11 @@ fn request_text(method: str, target: str, host: str, extra: Vec<(str, str)>) -> 
     b.push_str(target)
     b.push_str(" HTTP/1.1\r\nHost: ")
     b.push_str(host)
-    b.push_str("\r\nUser-Agent: baria2/0.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+    b.push_str("\r\n")
+    if !has_name(extra.clone(), "user-agent") {
+        b.push_str("User-Agent: baria2/0.1\r\n")
+    }
+    b.push_str("Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
     let i: u64 = 0
     while i < extra.len() {
         let (k, v) = extra[i]
@@ -123,7 +179,11 @@ pub fn request_head_length(method: str, target: str, host: str, extra: Vec<(str,
     b.push_str(target)
     b.push_str(" HTTP/1.1\r\nHost: ")
     b.push_str(host)
-    b.push_str("\r\nUser-Agent: baria2/0.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\nContent-Length: ")
+    b.push_str("\r\n")
+    if !has_name(extra.clone(), "user-agent") {
+        b.push_str("User-Agent: baria2/0.1\r\n")
+    }
+    b.push_str("Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\nContent-Length: ")
     b.push_u64(length)
     b.push_str("\r\n")
     let i: u64 = 0
