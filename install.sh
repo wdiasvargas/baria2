@@ -1,25 +1,34 @@
 #!/bin/sh
-# baria2 installer — toolchain, dependencies, build and install in one pass.
+# baria2 installer — dependencies, toolchain, build and install in one pass.
 #
-#   ./install.sh                 # ~/.local/bin/baria2 (no root needed)
-#   ./install.sh --system        # /usr/local/bin/baria2 (root)
-#   ./install.sh --check         # report what is missing, change nothing
+#   curl -fsSLo /tmp/baria2-install.sh https://raw.githubusercontent.com/wdiasvargas/baria2/main/install.sh
+#   sh /tmp/baria2-install.sh            # -> ~/.local/bin/baria2 (or /usr/local/bin when root)
+#
+#   ./install.sh                         # from a checkout, same thing
+#   ./install.sh --system                # /usr/local/bin/baria2 (root)
+#   ./install.sh --check                 # report what is missing, change nothing
 #
 # What it does, in order:
+#   0. outside a checkout: downloads the source into ~/.cache/baria2/src and carries on there
 #   1. checks the platform and, on Linux x86_64, the x86-64-v3 CPU baseline
-#   2. finds a Clang >= 16 (Blood emits opaque-pointer IR that Clang 14 cannot read)
-#   3. installs the pinned Blood toolchain into $HOME/.blood (skipped if present)
+#   2. installs what is missing — Clang >= 16, make, binutils, git, curl — through the
+#      system package manager (apt/dnf/pacman/zypper/brew), using sudo when not root
+#      (--no-deps skips this step and only prints the commands)
+#   3. installs the pinned Blood toolchain into $HOME/.blood (skipped if already present)
 #   4. runs `blood pkg fetch` (package.lock carries a provenance receipt per dependency)
-#   5. builds with `make` and installs the binary into a directory on your PATH
+#   5. builds with `make`, installs the binary into a directory on your PATH, verifies it
+#      runs, and adds that directory to your shell rc files when it is not on PATH yet
 #
 # Explicit flags: --prefix DIR, --blood-version VER, --refresh-toolchain,
-#                 --no-install, --force, --check, --help.
+#                 --no-install, --force, --no-deps, --no-path, --check, --help.
 set -eu
 
 PROG=baria2
 BLOOD_PIN=0.0.25
 INSTALLER_URL=https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
 MIN_CLANG=16
+REPO_SLUG=wdiasvargas/baria2
+REPO_URL=https://github.com/wdiasvargas/baria2
 
 say()  { printf '%s\n' "$*"; }
 warn() { printf 'baria2-install: %s\n' "$*" >&2; }
@@ -29,26 +38,93 @@ usage() {
   cat <<'EOF'
 usage: ./install.sh [options]
 
-  --prefix DIR         install the binary into DIR/bin        (default: $HOME/.local)
+  --prefix DIR         install the binary into DIR/bin        (default: ~/.local, or /usr/local as root)
   --system             shorthand for --prefix /usr/local (needs root)
   --blood-version VER  Blood toolchain version to install     (default: 0.0.25, the pin)
   --refresh-toolchain  reinstall even when that version is already present
   --no-install         build only; do not copy the binary
+  --no-deps            do not install missing system packages; only print the commands
+  --no-path            do not edit your shell rc files to add ~/.local/bin to PATH
   --force              continue past the x86-64-v3 check (expect SIGILL if it fails)
   --check              report environment and requirements, change nothing
                        (exit 0 = ready to build, 2 = a requirement is missing)
   -h, --help           this text
 
-Exit codes: 0 ok · 1 failure · 2 missing requirement (see the printed commands)
+Exit codes: 0 ok · 1 failure · 2 missing requirement (run again without --no-deps, or install
+the printed packages)
 EOF
 }
 
-prefix="${HOME:-/root}/.local"
+# ------------------------------------------------------------- early --help
+for arg in "$@"; do
+  case $arg in
+    -h|--help) usage; exit 0 ;;
+  esac
+done
+
+# ------------------------------------------------------------ download helper
+download() { # url dest
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --proto '=https' --max-redirs 5 --connect-timeout 30 --max-time 300 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$2" "$1"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 - "$1" "$2" <<'PY'
+import sys, urllib.request
+urllib.request.urlretrieve(sys.argv[1], sys.argv[2])
+PY
+  else
+    die "need curl, wget or python3 to download — install one of them and rerun"
+  fi
+}
+
+# ------------------------------------------------------- 0. bootstrap the source
+# The script can be run from anywhere: from a checkout it uses that tree, from a
+# downloaded copy (curl | sh) it fetches the source first and re-executes itself there.
+if [ ! -f package.blood ]; then
+  src_dir=${BARIA2_SRC:-${XDG_CACHE_HOME:-$HOME/.cache}/baria2/src}
+  say "source: fetching $REPO_SLUG into $src_dir"
+  fetched=0
+  if command -v git >/dev/null 2>&1; then
+    if [ -d "$src_dir/.git" ]; then
+      if git -C "$src_dir" fetch -q --depth 1 "$REPO_URL" main 2>/dev/null; then
+        git -C "$src_dir" reset -q --hard FETCH_HEAD; fetched=1
+      fi
+    elif git clone -q --depth 1 "$REPO_URL" "$src_dir" 2>/dev/null; then
+      fetched=1
+    fi
+  fi
+  if [ "$fetched" -eq 0 ]; then
+    tmp=$(mktemp "${TMPDIR:-/tmp}/baria2-src.XXXXXX") || die "cannot create a temporary file"
+    trap 'rm -f "$tmp"' EXIT INT TERM
+    download "$REPO_URL/archive/refs/heads/main.tar.gz" "$tmp" || die "could not download the $PROG source from $REPO_URL"
+    [ -s "$tmp" ] || die "the source download is empty"
+    rm -rf "$src_dir.new"
+    mkdir -p "$src_dir.new"
+    tar -xzf "$tmp" -C "$src_dir.new" || die "could not unpack the source archive (need tar and gzip)"
+    inner=$(find "$src_dir.new" -mindepth 1 -maxdepth 1 -type d | head -1)
+    [ -n "$inner" ] || die "the source archive did not contain a directory"
+    rm -rf "$src_dir"
+    mkdir -p "$(dirname "$src_dir")"
+    mv "$inner" "$src_dir"
+    rm -rf "$src_dir.new" "$tmp"
+    trap - EXIT INT TERM
+    fetched=1
+  fi
+  [ -f "$src_dir/install.sh" ] || die "the source tree at $src_dir has no install.sh"
+  say "source: continuing with $src_dir"
+  exec sh "$src_dir/install.sh" "$@"
+fi
+
+# ---------------------------------------------------------------- options
+prefix=
 blood_version=$BLOOD_PIN
 refresh=0
 do_install=1
 force=0
 check_only=0
+auto_deps=1
+edit_path=1
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -59,6 +135,8 @@ while [ $# -gt 0 ]; do
     --blood-version=*) blood_version=${1#*=}; shift ;;
     --refresh-toolchain) refresh=1; shift ;;
     --no-install)  do_install=0; shift ;;
+    --no-deps)     auto_deps=0; shift ;;
+    --no-path)     edit_path=0; shift ;;
     --force)       force=1; shift ;;
     --check)       check_only=1; shift ;;
     -h|--help)     usage; exit 0 ;;
@@ -66,10 +144,22 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ -z "$prefix" ]; then
+  if [ "$(id -u)" -eq 0 ]; then
+    prefix=/usr/local
+    say "running as root: installing into /usr/local/bin (use --prefix DIR to change)"
+  else
+    prefix="${HOME:-/root}/.local"
+  fi
+fi
+case $prefix in
+  /*) ;;
+  *) prefix="$(pwd)/$prefix" ;;
+esac
+
 CDPATH=
 repo_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 cd "$repo_dir"
-[ -f package.blood ] || die "package.blood not found — run this from the baria2 checkout"
 pkg_version=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\(.*\)"/\1/p' package.blood | head -1)
 
 # ---------------------------------------------------------------- 1. platform
@@ -103,94 +193,189 @@ if [ "$plat" = linux-x86_64 ] && [ "$force" -eq 0 ]; then
   say "cpu: x86-64-v3 ok"
 fi
 
-# ------------------------------------------------------------------ 2. clang
+# ------------------------------------------------- 2. compiler and build tools
 clang_major() { # path -> major version on stdout, nothing on failure
   v=$("$1" --version 2>/dev/null | head -1) || return 1
   n=$(printf '%s' "$v" | sed -n 's/.*version[[:space:]]\{1,\}\([0-9][0-9]*\).*/\1/p')
   [ -n "$n" ] && printf '%s' "$n"
 }
 
-deps_hint() {
-  say ""
-  say "Install Clang >= $MIN_CLANG and the build tools, then rerun this script:"
-  if [ "$plat" = macos-arm64 ]; then
-    say "  brew install llvm git make"
-    say "  export BLOOD_CC=\"\$(brew --prefix llvm)/bin/clang\"   # the Xcode clang may be older"
-    return
-  fi
-  if command -v apt-get >/dev/null 2>&1; then
-    say "  sudo apt-get update"
-    say "  sudo apt-get install -y clang-16 lld-16 make binutils git curl ca-certificates"
-    say ""
-    say "  Note: plain 'apt install clang' gives Clang 14 on Debian 12/bookworm, which Blood"
-    say "  rejects (opaque-pointer IR). Use the versioned package (clang-16, clang-17, ...)"
-    say "  or apt.llvm.org for a newer one."
-  elif command -v dnf >/dev/null 2>&1; then
-    say "  sudo dnf install -y clang lld make binutils git curl ca-certificates"
-  elif command -v pacman >/dev/null 2>&1; then
-    say "  sudo pacman -S --needed clang lld make binutils git curl ca-certificates"
-  elif command -v zypper >/dev/null 2>&1; then
-    say "  sudo zypper install -y clang lld make binutils git curl ca-certificates"
-  elif command -v apk >/dev/null 2>&1; then
-    say "  sudo apk add clang lld make binutils git curl ca-certificates"
+clang_path=
+clang_version=
+find_clang() { # sets clang_path/clang_version; succeeds when >= MIN_CLANG
+  clang_path=
+  clang_version=
+  for cand in ${BLOOD_CC:-} ${CC:-} clang clang-20 clang-19 clang-18 clang-17 clang-16 clang-15 clang-14; do
+    [ -n "$cand" ] || continue
+    path=$(command -v "$cand" 2>/dev/null) || continue
+    [ -x "$path" ] || continue
+    ver=$(clang_major "$path") || continue
+    [ -n "$ver" ] || continue
+    if [ "$ver" -ge "$MIN_CLANG" ]; then
+      clang_path=$path; clang_version=$ver; return 0
+    fi
+    [ -z "$clang_path" ] && { clang_path=$path; clang_version=$ver; }
+  done
+  [ -n "${clang_version:-}" ] && [ "$clang_version" -ge "$MIN_CLANG" ]
+}
+find_clang || true
+
+# package manager that can install the rest
+pkgmgr=unknown
+if [ "$plat" = macos-arm64 ]; then
+  command -v brew >/dev/null 2>&1 && pkgmgr=brew
+elif command -v apt-get >/dev/null 2>&1; then pkgmgr=apt-get
+elif command -v dnf >/dev/null 2>&1; then pkgmgr=dnf
+elif command -v yum >/dev/null 2>&1; then pkgmgr=yum
+elif command -v pacman >/dev/null 2>&1; then pkgmgr=pacman
+elif command -v zypper >/dev/null 2>&1; then pkgmgr=zypper
+elif command -v apk >/dev/null 2>&1; then pkgmgr=apk
+fi
+
+as_root() { # run a command as root when possible; 127 when we cannot
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    if sudo -n true 2>/dev/null; then
+      sudo "$@"
+    elif [ -t 0 ]; then
+      say "needs root for: $*"
+      sudo "$@"
+    else
+      return 127
+    fi
   else
-    say "  install clang>=16, lld, make, binutils, git and curl (or wget) with your package manager"
+    return 127
   fi
 }
 
-clang_path=
-clang_version=
-for cand in ${BLOOD_CC:-} ${CC:-} clang clang-20 clang-19 clang-18 clang-17 clang-16 clang-15 clang-14; do
-  [ -n "$cand" ] || continue
-  path=$(command -v "$cand" 2>/dev/null) || continue
-  [ -x "$path" ] || continue
-  ver=$(clang_major "$path") || continue
-  [ -n "$ver" ] || continue
-  if [ "$ver" -ge "$MIN_CLANG" ]; then
-    clang_path=$path; clang_version=$ver; break
-  fi
-  [ -z "$clang_path" ] && { clang_path=$path; clang_version=$ver; }   # remember for the error
-done
-
-clang_ok=0
-if [ -z "${clang_version:-}" ] || [ "$clang_version" -lt "$MIN_CLANG" ]; then
-  if [ -n "${clang_version:-}" ]; then
-    warn "found Clang $clang_version at $clang_path, but Blood requires Clang $MIN_CLANG or newer"
+apt_clang_pkgs() {
+  # bookworm ships clang 14 as 'clang' and 16 as 'clang-16'; trixie/noble ship >= 16 as 'clang'
+  if apt-cache policy clang-16 2>/dev/null | grep -q 'Candidate: [0-9]'; then
+    printf '%s' "clang-16 lld-16"
+  elif grep -q '^VERSION_ID="\?12' /etc/os-release 2>/dev/null \
+       && ! apt-cache policy clang 2>/dev/null | grep -q 'Candidate: [0-9]'; then
+    # a fresh bookworm with no apt lists yet: the versioned package is the safe guess
+    printf '%s' "clang-16 lld-16"
   else
-    warn "no C compiler found — Blood requires Clang $MIN_CLANG or newer"
+    printf '%s' "clang lld"
   fi
-  [ "$check_only" -eq 1 ] || { deps_hint; exit 2; }
-else
-  say "clang: $clang_version ($clang_path)"
-  clang_ok=1
+}
+
+deps_cmd() { # prints the exact package-install command for this system
+  case $pkgmgr in
+    apt-get)
+      say "  sudo apt-get update"
+      say "  sudo apt-get install -y $(apt_clang_pkgs) make binutils git curl ca-certificates"
+      ;;
+    dnf)     say "  sudo dnf install -y clang lld make binutils git curl ca-certificates" ;;
+    yum)     say "  sudo yum install -y clang lld make binutils git curl ca-certificates" ;;
+    pacman)  say "  sudo pacman -S --needed --noconfirm clang lld make binutils git curl ca-certificates" ;;
+    zypper)  say "  sudo zypper install -y clang lld make binutils git curl ca-certificates" ;;
+    apk)     say "  sudo apk add clang lld make binutils git curl ca-certificates" ;;
+    brew)    say "  brew install llvm git make   # then: export BLOOD_CC=\"\$(brew --prefix llvm)/bin/clang\"" ;;
+    *)       say "  install clang >= $MIN_CLANG, lld, make, binutils (strip), git and curl (or wget)" ;;
+  esac
+}
+
+install_deps() { # 0 = installed, 127 = needs root and cannot get it, other = package manager failed
+  case $pkgmgr in
+    apt-get)
+      as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq || return $?
+      # shellcheck disable=SC2046
+      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $(apt_clang_pkgs) make binutils git curl ca-certificates || return $?
+      ;;
+    dnf)     as_root dnf install -y clang lld make binutils git curl ca-certificates || return $? ;;
+    yum)     as_root yum install -y clang lld make binutils git curl ca-certificates || return $? ;;
+    pacman)  as_root pacman -S --needed --noconfirm clang lld make binutils git curl ca-certificates || return $? ;;
+    zypper)  as_root zypper -n install clang lld make binutils git curl ca-certificates || return $? ;;
+    apk)     as_root apk add clang lld make binutils git curl ca-certificates || return $? ;;
+    brew)    as_root brew install llvm git make || return $? ;;
+    *)       return 127 ;;
+  esac
+}
+
+need_deps=0
+need_tools=
+if [ -z "${clang_path:-}" ] || [ "${clang_version:-0}" -lt "$MIN_CLANG" ]; then
+  need_deps=1; need_tools=" clang >= $MIN_CLANG"
+fi
+for t in make git; do
+  if ! command -v "$t" >/dev/null 2>&1; then need_deps=1; need_tools="$need_tools $t"; fi
+done
+if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  need_deps=1; need_tools="$need_tools curl"
 fi
 
 if [ "$check_only" -eq 1 ]; then
+  say "clang: ${clang_version:-none} (${clang_path:-not found}) — need >= $MIN_CLANG"
   tbin="${HOME:-/root}/.blood/bin/blood"
-  if [ -x "$tbin" ]; then say "toolchain: $("$tbin" --version 2>/dev/null || echo present)"; else say "toolchain: not installed yet"; fi
-  for t in make strip git curl wget; do
+  if [ -x "$tbin" ]; then say "toolchain: $("$tbin" --version 2>/dev/null || echo present)"; else say "toolchain: not installed yet ($blood_version will be installed into $tbin)"; fi
+  for t in make strip git curl wget python3 tar; do
     if command -v "$t" >/dev/null 2>&1; then say "$t: $(command -v "$t")"; else say "$t: missing"; fi
   done
-  if [ "$clang_ok" -eq 0 ]; then
-    say "verdict: not ready — Clang >= $MIN_CLANG is missing"
-    deps_hint
+  say "package manager: $pkgmgr"
+  if [ "$need_deps" -eq 1 ]; then
+    say "verdict: not ready — missing:$need_tools"
+    say ""
+    say "run ./install.sh (without flags) and it installs whatever is missing automatically;"
+    say "or run these commands yourself:"
+    deps_cmd
     exit 2
   fi
   say "verdict: ready to build $PROG $pkg_version with clang $clang_version"
   exit 0
 fi
 
-# --------------------------------------------------------------- 3. toolchain
-download() { # url dest
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --max-redirs 5 --connect-timeout 30 --max-time 300 -o "$2" "$1"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$2" "$1"
-  else
-    die "need curl or wget to download the Blood toolchain"
+if [ "$need_deps" -eq 1 ]; then
+  if [ "$auto_deps" -eq 0 ]; then
+    warn "missing:$need_tools (--no-deps: not installing anything)"
+    deps_cmd
+    exit 2
   fi
-}
+  if [ "$pkgmgr" = unknown ]; then
+    warn "missing:$need_tools — no supported package manager found (apt-get/dnf/pacman/zypper/brew)"
+    deps_cmd
+    exit 2
+  fi
+  say "deps: missing$need_tools — installing with $pkgmgr"
+  if install_deps; then
+    say "deps: installed"
+  else
+    rc=$?
+    if [ "$rc" -eq 127 ]; then
+      warn "installing packages needs root (no sudo available without a password)"
+      say "run these commands, then rerun the installer:"
+      deps_cmd
+      exit 2
+    fi
+    die "the package manager failed (exit $rc); install the packages below by hand and rerun: $(deps_cmd | tr '\n' ' ')"
+  fi
+  find_clang || true
+  if [ "$plat" = macos-arm64 ] && [ "$pkgmgr" = brew ]; then
+    llvm_prefix=$(brew --prefix llvm 2>/dev/null || true)
+    if [ -n "$llvm_prefix" ] && [ -x "$llvm_prefix/bin/clang" ]; then
+      clang_path=$llvm_prefix/bin/clang
+      clang_version=$(clang_major "$clang_path") || clang_version=0
+    fi
+  fi
+  if [ -z "${clang_path:-}" ] || [ "${clang_version:-0}" -lt "$MIN_CLANG" ]; then
+    warn "clang is still older than $MIN_CLANG after installing (${clang_path:-none} ${clang_version:-?})"
+    deps_cmd
+    exit 2
+  fi
+fi
 
+say "clang: $clang_version ($clang_path)"
+BLOOD_CC=$clang_path; export BLOOD_CC
+
+strip_bin=$(command -v strip 2>/dev/null || true)
+if [ -z "$strip_bin" ]; then
+  warn "strip is missing — building without stripping (install binutils for a smaller binary)"
+  strip_bin=true
+fi
+
+# --------------------------------------------------------------- 3. toolchain
 blood_bin="${HOME:-/root}/.blood/bin/blood"
 installed_version=
 if [ -x "$blood_bin" ]; then
@@ -200,36 +385,31 @@ fi
 if [ "$refresh" -eq 0 ] && [ "$installed_version" = "$blood_version" ]; then
   say "toolchain: blood $installed_version already installed"
 else
-  tmp=$(mktemp "${TMPDIR:-/tmp}/blood-installer.XXXXXX")
+  if [ -n "$installed_version" ] && [ "$installed_version" != "$blood_version" ]; then
+    say "toolchain: found blood $installed_version, installing the pinned $blood_version"
+  fi
+  tmp=$(mktemp "${TMPDIR:-/tmp}/blood-installer.XXXXXX") || die "cannot create a temporary file"
   trap 'rm -f "$tmp"' EXIT INT TERM
   say "toolchain: downloading the installer"
   download "$INSTALLER_URL" "$tmp" || die "could not download $INSTALLER_URL"
   [ -s "$tmp" ] || die "the installer download is empty — refusing to run it"
-  sh "$tmp" --version "$blood_version"
+  sh "$tmp" --version "$blood_version" || die "the Blood toolchain installer failed (version $blood_version)"
   rm -f "$tmp"; trap - EXIT INT TERM
   [ -x "$blood_bin" ] || die "the toolchain did not land at $blood_bin"
 fi
 PATH="$(dirname "$blood_bin"):$PATH"; export PATH
 
 # ------------------------------------------------------------------ 4. build
-if ! command -v make >/dev/null 2>&1; then
-  warn "make is missing"; deps_hint; exit 2
-fi
 if ! command -v git >/dev/null 2>&1; then
   warn "git is missing — 'blood pkg fetch' checks the dependencies out with it"
-  deps_hint; exit 2
-fi
-strip_bin=$(command -v strip 2>/dev/null || true)
-if [ -z "$strip_bin" ]; then
-  warn "strip is missing — building without stripping (install binutils for a smaller binary)"
-  strip_bin=true
+  deps_cmd; exit 2
 fi
 
 say "deps: fetching package.lock dependencies"
-"$blood_bin" pkg fetch
+"$blood_bin" pkg fetch || die "blood pkg fetch failed (needs git and network access)"
 
 say "build: $PROG $pkg_version with clang $clang_version"
-BLOOD_CC="$clang_path" make BLOOD="$blood_bin" STRIP="$strip_bin" OUT=bin/baria2
+BLOOD_CC=$clang_path make BLOOD="$blood_bin" STRIP="$strip_bin" OUT=bin/baria2 || die "make failed"
 
 # ---------------------------------------------------------------- 5. install
 built=bin/baria2
@@ -242,7 +422,7 @@ if [ "$do_install" -eq 0 ]; then
 fi
 
 if [ "$prefix" = /usr/local ] && [ "$(id -u)" -ne 0 ]; then
-  die "--system needs root (or pick --prefix DIR you can write to)"
+  die "--system needs root: run 'sudo ./install.sh --system' (or pick --prefix DIR you can write to)"
 fi
 
 mkdir -p "$prefix/bin"
@@ -255,14 +435,45 @@ fi
 target="$prefix/bin/$PROG"
 "$target" --version >/dev/null 2>&1 || die "$target does not run — the build is not usable"
 
+# -------------------------------------------------------------- 6. PATH setup
+touched=
+add_path() { # append a guarded export to one rc file, idempotently
+  rc=$1
+  [ -f "$rc" ] || : >> "$rc" 2>/dev/null || return 0
+  if grep -q '# >>> baria2 >>>' "$rc" 2>/dev/null; then return 0; fi
+  {
+    printf '\n# >>> baria2 >>>\n'
+    # shellcheck disable=SC2016  # the $PATH must stay literal in the rc file
+    printf 'case ":$PATH:" in *":%s:"*) ;; *) export PATH="%s:$PATH" ;; esac\n' "$prefix/bin" "$prefix/bin"
+    printf '# <<< baria2 <<<\n'
+  } >> "$rc" 2>/dev/null || return 0
+  touched="$touched $rc"
+}
+
 say ""
 say "installed: $target ($("$target" --version))"
 case ":${PATH}:" in
   *":$prefix/bin:"*) say "PATH: $prefix/bin is already on your PATH" ;;
   *)
-    say "PATH: add $prefix/bin so the shell finds $PROG:"
-    say "  echo 'export PATH=\"$prefix/bin:\$PATH\"' >> ~/.profile   # bash/sh"
-    say "  echo 'set -gx PATH $prefix/bin \$PATH' >> ~/.config/fish/config.fish   # fish"
+    if [ "$edit_path" -eq 1 ] && [ "$prefix" = "${HOME:-/root}/.local" ]; then
+      add_path "$HOME/.profile"
+      case "${SHELL:-}" in
+        *zsh)  add_path "$HOME/.zshrc" ;;
+        *bash) add_path "$HOME/.bashrc" ;;
+      esac
+      if [ -n "$touched" ]; then
+        first_rc=${touched# }
+        first_rc=${first_rc%% *}
+        say "PATH: added $prefix/bin to:$touched"
+        say "      open a new terminal, or run: . $first_rc"
+      else
+        say "PATH: add $prefix/bin to your PATH:"
+        say "  export PATH=\"$prefix/bin:\$PATH\""
+      fi
+    else
+      say "PATH: add $prefix/bin so the shell finds $PROG:"
+      say "  export PATH=\"$prefix/bin:\$PATH\""
+    fi
   ;;
 esac
 say ""

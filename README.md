@@ -79,43 +79,61 @@ passed: 790   failed: 0
 
 ## Install
 
-Two supported shapes: a one-command install into `~/.local` (no root, the default) and an
-optional system install into `/usr/local`.
+One command: the script installs the missing system packages, the pinned Blood toolchain and the
+locked dependencies, builds the binary and puts it on your `PATH`.
 
-### Requirements
+```sh
+curl -fsSLo /tmp/baria2-install.sh https://raw.githubusercontent.com/wdiasvargas/baria2/main/install.sh
+sh /tmp/baria2-install.sh          # -> ~/.local/bin/baria2, added to your PATH
+```
 
-| Requirement | Why | Notes |
-|---|---|---|
-| macOS 15+ arm64, or Linux x86_64 / arm64 | Blood ships `macos-arm64`, `linux-x86_64` and `linux-arm64` toolchains | 32-bit and Windows are not supported |
-| **Clang >= 16** | Blood emits opaque-pointer IR; Clang 14 (Debian 12's default) rejects it | on Debian/Ubuntu install the *versioned* package: `clang-16 lld-16` |
-| x86-64-v3 on Linux x86_64 | the toolchain and the built binary are compiled for that baseline | Haswell (2013) or newer; some VMs must use CPU type `host` |
-| `make`, `binutils` (`strip`), `git`, `curl` or `wget` | build step, smaller binary, `blood pkg fetch` (dependencies are git checkouts), toolchain download | `install.sh --check` lists what is missing |
-| ~2 GB free disk | toolchain (172 MB) + build cache (~185 MB) + clang (~210 MB) | the binary itself is ~2 MB |
-
-### One command
+From a clone it is the same script:
 
 ```sh
 git clone https://github.com/wdiasvargas/baria2 && cd baria2
 ./install.sh                 # -> ~/.local/bin/baria2
 ```
 
-It checks the platform and the CPU baseline, finds a Clang >= 16, installs the pinned Blood
-toolchain in `~/.blood`, fetches the dependencies recorded in `package.lock`, builds, and copies
-the binary into `~/.local/bin`. Every step is skipped when it is already satisfied, so a rerun is
-cheap and safe.
+It is safe to rerun: every step is skipped when it is already satisfied.
+
+1. `source` — outside a checkout (the download above) it fetches this repository into
+   `~/.cache/baria2/src` first.
+2. `platform` — checks the OS/arch and, on Linux x86_64, the x86-64-v3 CPU baseline.
+3. `deps` — installs what is missing: Clang >= 16 (`clang-16` on Debian 12/bookworm, `clang` on
+   trixie/noble), `lld`, `make`, `binutils`, `git`, `curl`, through apt, dnf, pacman, zypper or
+   brew, using `sudo` when you are not root. `--no-deps` turns this off and only prints the
+   commands.
+4. `toolchain` — installs the pinned Blood 0.0.25 into `~/.blood` (skipped when present).
+5. `build` — `blood pkg fetch`, then `make` with the compiler it found.
+6. `install` — copies the binary to `~/.local/bin` (or `/usr/local/bin` when run as root), runs it
+   once to verify it starts, and adds `~/.local/bin` to `~/.profile` plus `~/.zshrc` (zsh) or
+   `~/.bashrc` (bash) when it is not on your `PATH` yet (`--no-path` turns that off).
+
+### Requirements
+
+| Requirement | Why | Notes |
+|---|---|---|
+| macOS 15+ arm64, or Linux x86_64 / arm64 | Blood ships `macos-arm64`, `linux-x86_64` and `linux-arm64` toolchains | 32-bit and Windows are not supported |
+| **Clang >= 16** | Blood emits opaque-pointer IR; Clang 14 (Debian 12's default) rejects it | `install.sh` installs it (`clang-16` on bookworm) |
+| x86-64-v3 on Linux x86_64 | the toolchain and the built binary are compiled for that baseline | Haswell (2013) or newer; some VMs must use CPU type `host` |
+| `make`, `binutils` (`strip`), `git`, `curl` or `wget` | build step, smaller binary, `blood pkg fetch` (dependencies are git checkouts), toolchain download | `install.sh` installs them; `--check` lists what is missing |
+| ~2 GB free disk | toolchain (172 MB) + build cache (~185 MB) + clang (~210 MB) | the binary itself is ~2 MB |
 
 Useful flags:
 
 ```sh
 ./install.sh --check              # report platform, CPU, clang and tooling; change nothing
-./install.sh --system             # /usr/local/bin/baria2 (needs root)
+./install.sh --system             # /usr/local/bin/baria2 (sudo ./install.sh --system)
 ./install.sh --prefix "$HOME/bin" # anywhere writable
+./install.sh --no-deps            # never touch system packages, only print the commands
+./install.sh --no-path            # never edit your shell rc files
 ./install.sh --refresh-toolchain  # reinstall Blood even if 0.0.25 is present
 ./install.sh --no-install         # build only, leave the binary in bin/
 ```
 
-When a requirement is missing the script exits 2 and prints the exact package command for
-apt/dnf/pacman/zypper/apk/brew — it never tries to run `sudo` behind your back.
+Exit codes: `0` done, `1` failure, `2` a requirement is still missing — the script then prints the
+exact package command for apt/dnf/pacman/zypper/apk/brew (for example with `--no-deps`, without a
+package manager, or when `sudo` needs a password in a non-interactive shell).
 
 ### Manual install
 
@@ -144,8 +162,11 @@ the pipeline still exits 0. `ci.yml` already fetches the installer to a file and
 
 ```sh
 make uninstall PREFIX="$HOME/.local"   # or: rm ~/.local/bin/baria2
-rm -rf ~/.blood ~/.cache/blood         # optional: the toolchain and build cache
+rm -rf ~/.blood ~/.cache/blood ~/.cache/baria2   # optional: toolchain, build cache, source cache
 ```
+
+`install.sh` appends a marked `# >>> baria2 >>>` block to `~/.profile` (and `~/.zshrc` or
+`~/.bashrc`) when it adds `~/.local/bin` to your `PATH`; delete that block to undo it.
 
 ## Build and test
 
