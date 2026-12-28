@@ -123,9 +123,11 @@ code, kbd { font-family: var(--text); }
   display: flex; gap: 1.4ch; align-items: center; justify-content: space-between;
   overflow-x: auto;
 }
-.panel pre { margin: 0; white-space: pre; font-size: calc(var(--fs) * .95); }
+.panel pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: calc(var(--fs) * .95); }
 .panel .copy { background: none; border: 0; color: var(--muted-2); font: inherit; cursor: pointer; white-space: nowrap; }
 .panel .copy:hover { color: var(--ink); }
+.req { color: var(--muted-2); font-size: calc(var(--fs) * .88); max-width: 78ch; margin-top: .9rem; }
+.req code { color: var(--ink-soft); }
 .actions { display: flex; flex-wrap: wrap; gap: 1.4ch; align-items: center; margin-top: 1.5rem; }
 .chip {
   display: inline-flex; align-items: center; gap: .8ch;
@@ -212,11 +214,16 @@ footer { padding: var(--band) 0 calc(var(--band) / 2); border-top: 1px solid var
     </div>
 
     <div class="panel">
-      <pre id="cmd-src">git clone https://github.com/wdiasvargas/baria2 &amp;&amp; cd baria2 &amp;&amp; make</pre>
+      <pre id="cmd-src">git clone https://github.com/wdiasvargas/baria2 &amp;&amp; cd baria2 &amp;&amp; ./install.sh</pre>
       <pre id="cmd-use" hidden>baria2 -x 8 -s 8 -d /tmp/dl --checksum=sha-256=&lt;hex&gt; https://mirror/file.iso</pre>
       <pre id="cmd-up" hidden>baria2 --upload=https://ingest/api --file=big.tar.zst --chunk-size=8M</pre>
       <button class="copy" data-copy>copy</button>
     </div>
+
+    <p class="req">needs <code>clang ≥ 16</code>, <code>git</code>, <code>make</code> and curl or wget ·
+    the blood toolchain (pinned to 0.0.25) lands in <code>~/.blood</code>, the binary in
+    <code>~/.local/bin</code> · linux x86-64-v3, linux arm64, macos arm64 ·
+    <a href="https://github.com/wdiasvargas/baria2#install">requirements, manual path, uninstall</a></p>
 
     <div class="actions">
       <a class="chip" href="https://github.com/wdiasvargas/baria2">
@@ -330,10 +337,10 @@ $ baria2 --upload=https://ingest/api --file=big.tar.zst --chunk-size=8M</pre>
   <section class="band">
     <h2><span class="num">04</span>the honest limits</h2>
     <div class="grid">
-      <div class="card"><h3>What it is not</h3><p>No RPC interface, no JSON-RPC client, no Metalink, no WebSocket trackers, no <code>ut_pex</code>, no endgame, no rarest-first picking, no MSE/PE encryption. BitTorrent is v1 only.</p></div>
-      <div class="card"><h3>Where it leaks</h3><p><code>--socks</code> carries TCP only. DHT and <code>udp://</code> trackers still use the direct network, and BitTorrent peers are dialled directly. The binary warns; <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">B-15</a> and <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">B-16</a> are the fixes.</p></div>
+      <div class="card"><h3>What it is not</h3><p>No webseed (<code>url-list</code>, BEP 19): a torrent whose swarm leans on one downloads nothing here. No XML-RPC, no WebSocket trackers, no <code>ut_pex</code>, no endgame, no rarest-first picking, no MSE/PE encryption; the JSON-RPC surface is a small aria2 subset. BitTorrent is v1 only.</p></div>
+      <div class="card"><h3>Where it stops</h3><p><code>--socks</code> carries HTTP(S) only: a torrent or magnet combined with it is refused with exit 2 instead of dialling DHT, <code>udp://</code> trackers and peers on the direct network. Peer-level proxying is <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">B-16</a>.</p></div>
       <div class="card"><h3>Where it is slow</h3><p>No connection reuse: every range request and every upload chunk opens its own connection, which is visible against curl on loopback (<a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">B-01</a>, <a href="backlog.md">B-02</a>).</p></div>
-      <div class="card"><h3>What is unproven</h3><p>The TLS library is not audited, DHT lookup is bounded breadth-first rather than iterative Kademlia, and the upload contract is our own rather than S3's.</p></div>
+      <div class="card"><h3>What is unproven</h3><p>The TLS library is not audited, S3 multipart uploads run against the mock until SigV4 signing lands, and the JSON-RPC surface covers only a handful of aria2 methods.</p></div>
     </div>
     <p class="note" style="margin-top:2rem">Thirty-seven open items with their evidence live in
       <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">docs/backlog.md</a>. Bugs that were found and fixed stay there too, so the
