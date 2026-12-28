@@ -36,6 +36,26 @@ Answer parsed as bencode; `5:failure reason` is surfaced as an error, `peers` is
 compact 6-byte records. `announce-list` tiers are tried in order. `udp://`, `wss://` and
 `dns://` entries are skipped by design.
 
+### Webseed (BEP 19 `url-list`)
+
+A torrent may name HTTP(S) mirrors for its own payload. `url-list` is one string or a list; a
+relative entry resolves against the URL the `.torrent` came from (BEP 19), and a local
+`.torrent` — which has no base — drops it instead of guessing. Each mirror is one worker that
+claims pieces through the same shared state a peer uses and asks for the piece's byte range:
+
+```
+GET /file.bin  Range: bytes=<start>-<end>
+206 Partial Content, Content-Range: bytes <start>-<end>/<total>
+```
+
+206 plus a `Content-Range` that starts where we asked is mandatory: a mirror that answers 200
+(the whole file) is refused rather than sliced, because writing those bytes at the piece offset
+would corrupt the payload under a valid-looking hash. The piece is hashed (SHA-1) before it is
+written, so a bad mirror costs a retry, never a corrupted file; after three failures the piece
+goes back to the swarm and the worker moves on. Mirrors pay the same download buckets as the
+swarm and inherit `--select-file`, `--max-tries`/`--timeout`/`--connect-timeout` and the proxy
+rules.
+
 ### Peer wire
 68-byte handshake, then `u32 length | u8 id | payload`, where **length counts the id byte**.
 Sequence for a leeching peer:

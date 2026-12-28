@@ -3,6 +3,27 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
+## [Unreleased]
+
+### Added
+- `tests/check_docs.py` (`make docs-check`, and a CI step): the README flag table, every flag on
+  the project page, the version the page advertises and the backlog items the Roadmap names must
+  agree with the binary and with `docs/backlog.md`. The documents drift silently otherwise — a
+  renamed flag keeps its row and a shipped limitation keeps its bullet.
+- `docs/protocols.md` documents the BEP 19 webseed request/verify path; `docs/testing.md` lists
+  `tests/webseed_server.py`.
+
+### Fixed
+- README: the Limitations section still said BitTorrent had no `ut_pex`, no endgame and no
+  rarest-first picking (all shipped in 0.18.0), the Roadmap repeated work that was already done,
+  and the flag table silently lost ten flags — `--http-user`/`--no-netrc` sat behind malformed
+  rows (`||` instead of `|`), and `--header`, `--user-agent`, `--allow-overwrite`,
+  `--auto-file-renaming`, `--remote-time`, `--conditional-get`,
+  `--content-disposition-default-utf8`, `--follow-metalink`, `-Z/--parameterized-uri` and
+  `--bt-load-saved-metadata` were documented only in prose.
+- `docs/index.html`: advertised 0.18.0, called webseed unimplemented, and carried a stale test
+  count (790) and module/line count.
+
 ## [0.19.0] — 2026-12-28
 
 ### Added

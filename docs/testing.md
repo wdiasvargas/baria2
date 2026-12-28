@@ -16,6 +16,7 @@ make test       # ./tests/run_tests.sh  -> "passed: N failed: 0"
 | `tests/torrent_seed.py` | Builds a synthetic payload, publishes a `.torrent`, answers announces, speaks the peer wire, `ut_metadata` and DHT `get_peers` |
 | `tests/torrent_leech.py` | Independent leecher: connects to a peer, requests every piece, verifies each SHA-1 — used to prove baria2 seeds |
 | `tests/run_tests.sh` | Orchestrates servers, runs the binary, asserts exit codes and SHA-256 equality |
+| `tests/webseed_server.py` | Publishes a payload as a `.torrent` with a `url-list`, answers `/announce` with no peers, serves the metainfo and the payload by byte range, and counts every request; switches corrupt a piece, ignore `Range`, publish a relative `url-list`, pace the body or publish two files |
 | `tests/bench.sh` | 100 MiB comparison against `aria2c` and `curl` |
 
 Batch mode is covered by feeding the suite a generated input file (comments, per-entry
