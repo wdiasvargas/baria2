@@ -28,6 +28,7 @@ cleanup() {
   [ -n "$SEED_PID" ] && kill "$SEED_PID" 2>/dev/null
   [ -n "${SEEDJOB:-}" ] && kill "$SEEDJOB" 2>/dev/null
   [ -n "${CHAINJOB:-}" ] && kill "$CHAINJOB" 2>/dev/null
+  [ -n "${TLSB34:-}" ] && kill "$TLSB34" 2>/dev/null
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -555,11 +556,15 @@ expect_code "a missing source file" 9 $?
 kill "$UPJOB" 2>/dev/null; wait "$UPJOB" 2>/dev/null
 
 say "== socks5 proxy =="
-python3 tests/proxy.py --port 49330 > "$WORK/proxy.log" 2>&1 &
+# Derived from PORT so two suites on different PORTs do not fight over the proxy sockets
+# (PORT+1 is the TLS server, so the proxies start at PORT+2).
+PROXYPORT=$((PORT + 2))
+AUTHPORT=$((PORT + 3))
+python3 tests/proxy.py --port "$PROXYPORT" > "$WORK/proxy.log" 2>&1 &
 PROXYJOB=$!
 for _ in $(seq 1 20); do grep -q "listening" "$WORK/proxy.log" 2>/dev/null && break; sleep 0.2; done
 
-$BIN -q -d "$WORK/socks1" --socks=127.0.0.1:49330 "http://localhost:$PORT/file.bin"
+$BIN -q -d "$WORK/socks1" --socks="127.0.0.1:$PROXYPORT" "http://localhost:$PORT/file.bin"
 expect_code "http download through a SOCKS5 proxy" 0 $?
 cmp_hash "proxied download matches the server" "$WORK/socks1/file.bin"
 
@@ -571,7 +576,7 @@ else
 fi
 
 # an IP literal must go as ATYP=ipv4, not as a fake domain
-$BIN -q -d "$WORK/socks2" --socks=127.0.0.1:49330 "http://127.0.0.1:$PORT/file.bin"
+$BIN -q -d "$WORK/socks2" --socks="127.0.0.1:$PROXYPORT" "http://127.0.0.1:$PORT/file.bin"
 if grep -q "CONNECT atyp=1(ipv4) host=127.0.0.1" "$WORK/proxy.log"; then
   ok "an IP literal is sent as ATYP=ipv4"
 else
@@ -588,15 +593,174 @@ else
 fi
 
 # username/password auth (RFC 1929)
-python3 tests/proxy.py --port 49331 --auth user:secret > "$WORK/proxy-auth.log" 2>&1 &
+python3 tests/proxy.py --port "$AUTHPORT" --auth user:secret > "$WORK/proxy-auth.log" 2>&1 &
 AUTHJOB=$!
 for _ in $(seq 1 20); do grep -q "listening" "$WORK/proxy-auth.log" 2>/dev/null && break; sleep 0.2; done
-$BIN -q -d "$WORK/socks4" --socks=127.0.0.1:49331 --socks-user=user --socks-password=secret "http://localhost:$PORT/file.bin"
+$BIN -q -d "$WORK/socks4" --socks="127.0.0.1:$AUTHPORT" --socks-user=user --socks-password=secret "http://localhost:$PORT/file.bin"
 expect_code "SOCKS5 with username/password" 0 $?
-$BIN -q -d "$WORK/socks5" --socks=127.0.0.1:49331 --socks-user=user --socks-password=wrong "http://localhost:$PORT/file.bin" >/dev/null 2>&1
+$BIN -q -d "$WORK/socks5" --socks="127.0.0.1:$AUTHPORT" --socks-user=user --socks-password=wrong "http://localhost:$PORT/file.bin" >/dev/null 2>&1
 expect_code "a wrong password is refused" 6 $?
 kill "$AUTHJOB" 2>/dev/null; wait "$AUTHJOB" 2>/dev/null
 kill "$PROXYJOB" 2>/dev/null; wait "$PROXYJOB" 2>/dev/null
+
+say "== proxy selection and bypass (B-34) =="
+# aria2's names: --http-proxy/--https-proxy per scheme, --all-proxy for the rest, --proxy-bypass
+# for hosts that must not be tunneled and --no-proxy to ignore the lot. The proxy logs every
+# CONNECT it accepts, so "the proxy saw nothing" is observable, not inferred.
+# The TLS server is restarted here: the TLS section shut its own down.
+TLSB34=""
+if [ -n "$TLSPY" ]; then
+  "$TLSPY" tests/server.py --port "$TLSPORT" --size "$BODY_SIZE" --tls-cert "$TLS/srv.pem" --tls-key "$TLS/srv.key" >"$WORK/tls-server-b34.log" 2>&1 &
+  TLSB34=$!
+  for _ in $(seq 1 60); do
+    curl -sS --cacert "$TLS/ca.pem" -o /dev/null "https://localhost:$TLSPORT/missing" 2>/dev/null && break
+    sleep 0.1
+  done
+fi
+python3 tests/proxy.py --port "$PROXYPORT" > "$WORK/proxy-b34.log" 2>&1 &
+B34JOB=$!
+for _ in $(seq 1 20); do grep -q "listening" "$WORK/proxy-b34.log" 2>/dev/null && break; sleep 0.2; done
+b34_connects() { grep -c "CONNECT" "$WORK/proxy-b34.log" 2>/dev/null || true; }
+
+$BIN -q -d "$WORK/b34-http" --http-proxy="127.0.0.1:$PROXYPORT" "http://localhost:$PORT/file.bin"
+expect_code "B-34: an http URL uses --http-proxy" 0 $?
+cmp_hash "B-34: --http-proxy download is byte-exact" "$WORK/b34-http/file.bin"
+grep -q "CONNECT atyp=3(domain) host=localhost port=$PORT" "$WORK/proxy-b34.log" \
+  && ok "B-34: the http request arrived at the proxy" \
+  || bad "B-34: --http-proxy was not used for an http URL"
+
+# an https URL uses --https-proxy (and completes TLS through the tunnel)
+if [ -n "$TLSPY" ]; then
+  before=$(b34_connects)
+  $BIN -q -d "$WORK/b34-https" --ca-certificate="$TLS/ca.pem" --https-proxy="127.0.0.1:$PROXYPORT" "$SBASE/file.bin"
+  expect_code "B-34: an https URL uses --https-proxy" 0 $?
+  cmp_hash "B-34: --https-proxy download is byte-exact" "$WORK/b34-https/file.bin"
+  if [ "$(b34_connects)" -gt "$before" ]; then
+    ok "B-34: the https request arrived at the proxy"
+  else
+    bad "B-34: --https-proxy was not used for an https URL"
+  fi
+
+  # a scheme-specific proxy wins over --all-proxy, even when it is the dead one
+  $BIN -q -d "$WORK/b34-prec-https" --ca-certificate="$TLS/ca.pem" \
+    --https-proxy=127.0.0.1:1 --all-proxy="127.0.0.1:$PROXYPORT" "$SBASE/file.bin" >/dev/null 2>&1
+  expect_code "B-34: --https-proxy wins over --all-proxy" 6 $?
+else
+  say "  skip https proxy: no TLS 1.3-capable python (see the TLS section)"
+fi
+
+# --all-proxy covers both schemes when nothing more specific is set
+before=$(b34_connects)
+$BIN -q -d "$WORK/b34-all-http" --all-proxy="127.0.0.1:$PROXYPORT" "http://127.0.0.1:$PORT/file.bin"
+expect_code "B-34: --all-proxy covers http" 0 $?
+cmp_hash "B-34: --all-proxy http download is byte-exact" "$WORK/b34-all-http/file.bin"
+after_http=$(b34_connects)
+if [ "$after_http" -gt "$before" ]; then
+  ok "B-34: the http request went through --all-proxy"
+else
+  bad "B-34: --all-proxy was not used for http"
+fi
+if [ -n "$TLSPY" ]; then
+  $BIN -q -d "$WORK/b34-all-https" --ca-certificate="$TLS/ca.pem" --all-proxy="127.0.0.1:$PROXYPORT" "$SBASE/file.bin"
+  expect_code "B-34: --all-proxy covers https" 0 $?
+  cmp_hash "B-34: --all-proxy https download is byte-exact" "$WORK/b34-all-https/file.bin"
+  if [ "$(b34_connects)" -gt "$after_http" ]; then
+    ok "B-34: the https request went through --all-proxy"
+  else
+    bad "B-34: --all-proxy was not used for https"
+  fi
+fi
+
+$BIN -q -d "$WORK/b34-prec-http" --http-proxy=127.0.0.1:1 --all-proxy="127.0.0.1:$PROXYPORT" "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-34: --http-proxy wins over --all-proxy" 6 $?
+
+# a bypassed host must not touch the proxy at all, while its neighbour still does
+before=$(b34_connects)
+$BIN -q -d "$WORK/b34-bypass" --all-proxy="127.0.0.1:$PROXYPORT" --proxy-bypass="localhost" "http://localhost:$PORT/file.bin"
+expect_code "B-34: a bypassed host connects directly" 0 $?
+cmp_hash "B-34: the bypassed download is byte-exact" "$WORK/b34-bypass/file.bin"
+if [ "$(b34_connects)" -eq "$before" ]; then
+  ok "B-34: the proxy saw no request for the bypassed host"
+else
+  bad "B-34: the bypassed host was still tunneled"
+fi
+$BIN -q -d "$WORK/b34-bypass2" --all-proxy="127.0.0.1:$PROXYPORT" --proxy-bypass="localhost" "http://127.0.0.1:$PORT/file.bin"
+expect_code "B-34: another host still uses the proxy" 0 $?
+cmp_hash "B-34: the proxied download is byte-exact" "$WORK/b34-bypass2/file.bin"
+if [ "$(b34_connects)" -gt "$before" ]; then
+  ok "B-34: the non-bypassed host did reach the proxy"
+else
+  bad "B-34: the proxy saw nothing for the host that should have been tunneled"
+fi
+
+# the same decision by CIDR, and with a list mixing all three forms
+before=$(b34_connects)
+$BIN -q -d "$WORK/b34-cidr" --all-proxy="127.0.0.1:$PROXYPORT" --proxy-bypass="10.0.0.0/8, 127.0.0.0/8" "http://127.0.0.1:$PORT/file.bin"
+expect_code "B-34: a CIDR bypass connects directly" 0 $?
+cmp_hash "B-34: the CIDR-bypassed download is byte-exact" "$WORK/b34-cidr/file.bin"
+if [ "$(b34_connects)" -eq "$before" ]; then
+  ok "B-34: the proxy saw nothing for a CIDR-bypassed address"
+else
+  bad "B-34: a CIDR-bypassed address was tunneled"
+fi
+
+# --no-proxy ignores a configured proxy: a dead one proves nothing was dialled through it
+$BIN -q -d "$WORK/b34-noproxy" --socks=127.0.0.1:1 --all-proxy=127.0.0.1:1 --no-proxy "$BASE/file.bin"
+expect_code "B-34: --no-proxy ignores a dead proxy and downloads directly" 0 $?
+cmp_hash "B-34: the --no-proxy download is byte-exact" "$WORK/b34-noproxy/file.bin"
+before=$(b34_connects)
+$BIN -q -d "$WORK/b34-noproxy2" --all-proxy="127.0.0.1:$PROXYPORT" --no-proxy "$BASE/file.bin"
+expect_code "B-34: --no-proxy also ignores a live proxy" 0 $?
+if [ "$(b34_connects)" -eq "$before" ]; then
+  ok "B-34: --no-proxy kept the live proxy out of the loop"
+else
+  bad "B-34: --no-proxy still tunneled the request"
+fi
+
+# .onion only exists behind the proxy: a bypass entry naming one is ignored, and --no-proxy
+# refuses instead of failing at DNS
+before=$(b34_connects)
+$BIN -q -d "$WORK/b34-onion" --all-proxy="127.0.0.1:$PROXYPORT" --proxy-bypass=".onion,abcdef.onion" "http://abcdef.onion/file.bin" >/dev/null 2>&1
+expect_code "B-34: an .onion host is refused when the proxy cannot reach it" 6 $?
+if grep -q "CONNECT atyp=3(domain) host=abcdef.onion" "$WORK/proxy-b34.log"; then
+  ok "B-34: the .onion name was sent to the proxy despite the bypass entry"
+else
+  bad "B-34: the .onion bypass entry won and the request went direct"
+fi
+$BIN -q -d "$WORK/b34-onion2" --no-proxy "http://abcdef.onion/file.bin" >/dev/null 2>&1
+expect_code "B-34: --no-proxy refuses an .onion target" 2 $?
+
+# a torrent over any configured proxy is refused: DHT/UDP/peers would bypass it
+$BIN -q -d "$WORK/b34-torrent" --all-proxy=127.0.0.1:1 "magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=t" >/dev/null 2>&1
+expect_code "B-34: a torrent over --all-proxy is refused" 2 $?
+
+# invalid values are usage errors (exit 2), not failures halfway through a transfer
+$BIN -q --all-proxy=not-a-proxy "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-34: a malformed --all-proxy" 2 $?
+$BIN -q --http-proxy=127.0.0.1:70000 "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-34: a bad port in --http-proxy" 2 $?
+$BIN -q --https-proxy=http://127.0.0.1:3128 "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-34: an HTTP proxy scheme (SOCKS5 only here)" 2 $?
+$BIN -q --proxy-bypass= "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-34: an empty bypass list" 2 $?
+$BIN -q --proxy-bypass=10.0.0.0/40 "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-34: a bad CIDR in the bypass list" 2 $?
+
+# the same knobs from ~/.baria2.toml, validated the same way
+mkdir -p "$WORK/b34-home"
+printf 'http-proxy = "127.0.0.1:1"\n' > "$WORK/b34-home/.baria2.toml"
+HOME="$WORK/b34-home" $BIN -q -d "$WORK/b34-cfg" "http://127.0.0.1:$PORT/file.bin" >/dev/null 2>&1
+expect_code "B-34: config http-proxy is applied (dead exit 6)" 6 $?
+printf 'proxy-bypass = "10.0.0.0/40"\n' > "$WORK/b34-home/.baria2.toml"
+HOME="$WORK/b34-home" $BIN -q "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-34: config proxy-bypass is validated" 2 $?
+printf 'all-proxy = "127.0.0.1:1"\nproxy-bypass = "localhost"\n' > "$WORK/b34-home/.baria2.toml"
+HOME="$WORK/b34-home" $BIN -q -d "$WORK/b34-cfg2" "http://localhost:$PORT/file.bin"
+expect_code "B-34: config all-proxy plus bypass downloads directly" 0 $?
+cmp_hash "B-34: the config-driven direct download is byte-exact" "$WORK/b34-cfg2/file.bin"
+
+kill "$B34JOB" 2>/dev/null; wait "$B34JOB" 2>/dev/null
+if [ -n "$TLSB34" ]; then kill "$TLSB34" 2>/dev/null; wait "$TLSB34" 2>/dev/null; fi
 
 say "== rate limits =="
 # Only assert the lower bound: if the limit is not applied the download finishes too fast,

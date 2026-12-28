@@ -19,10 +19,16 @@ struct WorkSet {
 /// actually wrote: `--checksum` has to hash the renamed target, not the name the URL implies.
 pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits) -> (u16, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // SOCKS5 in this build tunnels TCP/HTTP only; DHT, udp trackers and peer
-    // connections would bypass the proxy, so BitTorrent over --socks is refused
-    // (B-15) instead of silently leaking traffic.
-    if cfg.socks.is_some() && (text.starts_with("magnet:") || text.ends_with(".torrent")) {
-        std.sys.Stdio.eprintln("baria2: --socks cannot carry BitTorrent (DHT/udp/peers bypass the proxy); refusing this torrent")
+    // connections would bypass the proxy, so BitTorrent over any configured
+    // proxy is refused (B-15, B-34) instead of silently leaking traffic.
+    if proxy_in_use(cfg.clone()) && (text.starts_with("magnet:") || text.ends_with(".torrent")) {
+        std.sys.Stdio.eprintln("baria2: a proxy cannot carry BitTorrent (DHT/udp/peers bypass it); refusing this torrent")
+        return (2, Option.None)
+    }
+    // B-34: .onion names only resolve inside a proxy. --no-proxy has no route to one, so say
+    // that once instead of letting it look like a DNS typo.
+    if cfg.no_proxy && baria2.proxy.onion_url(text.clone()) {
+        std.sys.Stdio.eprintln("baria2: --no-proxy cannot reach an .onion host; it needs a SOCKS5 proxy")
         return (2, Option.None)
     }
     let outcome: Result<str, baria2.worker.Failure> = try { .Ok(attempt(text, cfg, policy, limits)?) } catch {
@@ -40,31 +46,86 @@ pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, 
 
 /// Reads `--ca-certificate` once; every request clones this policy.
 pub fn policy_from(cfg: baria2.cli.Config) -> Result<baria2.net.TlsPolicy, ()> needs { std.sys.Fs } {
-    let proxy: Option<baria2.socks.Proxy> = match cfg.socks.clone() {
-        .Some(spec) => {
-            let parsed = baria2.socks.parse_spec(spec)
-            match parsed {
-                .Some(base) => Option.Some(baria2.socks.Proxy {
-                    host: base.host,
-                    port: base.port,
-                    user: cfg.socks_user.clone(),
-                    pass: cfg.socks_pass.clone(),
-                }),
-                .None => return .Err(()),
-            }
-        }
-        .None => Option.None,
+    let proxies = match rules_from(cfg.clone()) {
+        .Ok(r) => r,
+        .Err(_) => return .Err(()),
     }
     match cfg.ca_certificate {
         .Some(path) => {
             let loaded: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(path)?) } catch { _ => .Err(()) }
             match loaded {
-                .Ok(bytes) => .Ok(baria2.net.TlsPolicy { ca_pem: Option.Some(bytes), socks: proxy, read_ms: cfg.timeout * 1000, connect_ms: cfg.connect_timeout * 1000 }),
+                .Ok(bytes) => .Ok(baria2.net.TlsPolicy { ca_pem: Option.Some(bytes), proxies, read_ms: cfg.timeout * 1000, connect_ms: cfg.connect_timeout * 1000 }),
                 .Err(_) => .Err(()),
             }
         }
-        .None => .Ok(baria2.net.TlsPolicy { ca_pem: Option<Vec<u8>>.None, socks: proxy, read_ms: cfg.timeout * 1000, connect_ms: cfg.connect_timeout * 1000 }),
+        .None => .Ok(baria2.net.TlsPolicy { ca_pem: Option<Vec<u8>>.None, proxies, read_ms: cfg.timeout * 1000, connect_ms: cfg.connect_timeout * 1000 }),
     }
+}
+
+/// B-34: the proxy settings resolved once per run — each spec parsed into a SOCKS5 endpoint,
+/// the bypass list into rules, and `--socks-user`/`--socks-password` attached to all of them
+/// (aria2's per-proxy credentials are not implemented; one pair covers every proxy here).
+/// The values were already validated by the CLI, so a failure here only means a config file
+/// was edited while the run was starting.
+pub fn rules_from(cfg: baria2.cli.Config) -> Result<baria2.proxy.Rules, ()> {
+    let all = match with_creds(cfg.clone(), cfg.all_proxy.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(()),
+    }
+    let http = match with_creds(cfg.clone(), cfg.http_proxy.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(()),
+    }
+    let https = match with_creds(cfg.clone(), cfg.https_proxy.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(()),
+    }
+    let fallback = match with_creds(cfg.clone(), cfg.socks.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(()),
+    }
+    let bypass: Vec<baria2.proxy.Rule> = match cfg.proxy_bypass.clone() {
+        .Some(text) => match baria2.proxy.parse_bypass(text) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(()),
+        },
+        .None => Vec.new(),
+    }
+    .Ok(baria2.proxy.Rules {
+        disabled: cfg.no_proxy,
+        all,
+        http,
+        https,
+        fallback,
+        bypass,
+    })
+}
+
+fn with_creds(cfg: baria2.cli.Config, spec: Option<str>) -> Result<Option<baria2.socks.Proxy>, ()> {
+    match spec {
+        .Some(text) => {
+            match baria2.proxy.parse_proxy(text) {
+                .Ok(base) => .Ok(Option.Some(baria2.socks.Proxy {
+                    host: base.host,
+                    port: base.port,
+                    user: cfg.socks_user.clone(),
+                    pass: cfg.socks_pass.clone(),
+                })),
+                .Err(_) => .Err(()),
+            }
+        }
+        .None => .Ok(Option.None),
+    }
+}
+
+/// True when any proxy is configured and not turned off. BitTorrent then has to be refused:
+/// its DHT, UDP trackers and peer connections never pass through a TCP proxy (B-15).
+pub fn proxy_in_use(cfg: baria2.cli.Config) -> bool {
+    if cfg.no_proxy { return false }
+    if cfg.socks.is_some() || cfg.all_proxy.is_some() || cfg.http_proxy.is_some() || cfg.https_proxy.is_some() {
+        return true
+    }
+    false
 }
 
 /// B-23: the retry, timeout and slow-transfer knobs, resolved once and shared by every attempt.
@@ -93,9 +154,9 @@ pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, s
 /// Batch mode: each entry is its own download, `-j` of them at a time. URIs on one line are
 /// mirrors — the next one is tried when an earlier one fails before writing anything.
 /// SOCKS5 here tunnels HTTP(S) TCP only; BitTorrent's DHT/udp/peer traffic would
-/// bypass the proxy, so a torrent over --socks is refused (B-15).
+/// bypass the proxy, so a torrent over a configured proxy is refused (B-15, B-34).
 fn socks_refuses_torrent(cfg: baria2.cli.Config, entries: Vec<baria2.batch.Entry>) -> bool {
-    if cfg.socks.is_none() { return false }
+    if !proxy_in_use(cfg.clone()) { return false }
     let i: u64 = 0
     while i < entries.len() {
         let u = entries[i].urls[0].clone()
@@ -107,7 +168,7 @@ fn socks_refuses_torrent(cfg: baria2.cli.Config, entries: Vec<baria2.batch.Entry
 
 pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     if socks_refuses_torrent(cfg.clone(), entries.clone()) {
-        note(cfg, "baria2: --socks cannot carry BitTorrent (DHT/udp/peers bypass the proxy); refusing this torrent")
+        note(cfg, "baria2: a proxy cannot carry BitTorrent (DHT/udp/peers bypass it); refusing this torrent")
         return 2
     }
     let made: Result<(), ()> = try { .Ok(std.sys.Fs.make_dir_all(cfg.dir)?) } catch { _ => .Err(()) }

@@ -45,6 +45,9 @@ one exits 32 **and** leaves no file behind.
 
 ## What is not covered
 
-- IPv6-only networks, Windows, and proxy setups.
+- IPv6-only networks and Windows.
+- HTTP CONNECT proxies: the proxy fixtures speak SOCKS5 (`tests/proxy.py`), which is the only
+  transport the client implements. Proxy selection itself (per scheme, `--all-proxy`,
+  `--proxy-bypass`, `--no-proxy`) is covered by asserting on the CONNECTs the fixture logs.
 - Real swarms: public peers change constantly. The suite uses local swarms; the README records
   what was measured against the live network, with the caveats observed at the time.

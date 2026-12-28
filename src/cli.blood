@@ -85,6 +85,16 @@ pub struct Config {
     pub socks: Option<str>,
     pub socks_user: Option<str>,
     pub socks_pass: Option<str>,
+    /// B-34: proxy selection, aria2's names. `all` covers every request, `http`/`https` one
+    /// scheme each, and the legacy `socks` above is the fallback. All of them are SOCKS5
+    /// endpoints in this build.
+    pub all_proxy: Option<str>,
+    pub http_proxy: Option<str>,
+    pub https_proxy: Option<str>,
+    /// Hosts reached directly: names, `.domains` and IPv4 literals/CIDR blocks.
+    pub proxy_bypass: Option<str>,
+    /// Ignore every configured proxy (aria2's `--no-proxy`).
+    pub no_proxy: bool,
     /// Extra request headers, in order (`--header` is repeatable).
     pub headers: Vec<(str, str)>,
     /// Overrides the default `baria2/0.1` User-Agent (an explicit --user-agent wins; a
@@ -183,6 +193,13 @@ usage: baria2 [options] <url...>
       --socks=<HOST:PORT>              tunnel HTTP(S) through a SOCKS5 proxy (DNS at the proxy)
       --socks-user=<USER>              username for SOCKS5 authentication
       --socks-password=<PASS>          password for SOCKS5 authentication
+      --all-proxy=<HOST:PORT>          tunnel every request through this proxy (SOCKS5)
+      --http-proxy=<HOST:PORT>         proxy for http:// URLs (wins over --all-proxy)
+      --https-proxy=<HOST:PORT>        proxy for https:// URLs (wins over --all-proxy)
+      --proxy-bypass=<LIST>            hosts to reach directly: names, .domains and IPv4
+                                       literals/CIDR blocks, comma or space separated
+                                       (e.g. "localhost,.lan,10.0.0.0/8")
+      --no-proxy[=true|false]          ignore every configured proxy (default: false)
       --http-user=<USER>            HTTP Basic/Digest user (credentials also come from
                                     ~/.netrc unless --no-netrc)
       --http-passwd=<PASS>          password for --http-user
@@ -208,6 +225,13 @@ The log is one line per record. Each summary is a human line followed by a JSON 
    "percent":P}                          plus "error":CODE when status is error.
 --log is created (or appended to) before the transfer starts; a path that cannot be written
 exits 9. Progress frames are not copied verbatim: the log carries the summaries instead.
+
+Proxy selection, as in aria2: the proxy naming the URL's scheme wins (--https-proxy for an
+https:// URL, --http-proxy for http://), then --all-proxy, then --socks; a host in
+--proxy-bypass, or any host under --no-proxy, is dialled directly. Every proxy here is SOCKS5
+(the only transport this build speaks) and --socks-user/--socks-password apply to all of them.
+A .onion host always needs a proxy: a bypass entry naming one is ignored, because there is no
+direct route, and --no-proxy refuses the transfer instead of failing at DNS.
 
 exit codes: 0 ok, 2 bad CLI, 3 bad URL/404, 6 network/DNS, 7 incomplete, 9 write/disk,
             13 file already exists, 18 file validation, 32 checksum mismatch
@@ -270,6 +294,13 @@ pub fn default_config() -> Config {
         socks: Option<str>.None,
         socks_user: Option<str>.None,
         socks_pass: Option<str>.None,
+        // B-34: no proxy selection beyond the legacy --socks, and nothing bypassed: a bare
+        // `baria2 <url>` keeps dialling directly.
+        all_proxy: Option<str>.None,
+        http_proxy: Option<str>.None,
+        https_proxy: Option<str>.None,
+        proxy_bypass: Option<str>.None,
+        no_proxy: false,
         headers: Vec.new(),
         user_agent: Option<str>.None,
         http_user: "".clone(),
@@ -420,6 +451,38 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                 .Some(.Socks) => { cfg.socks = Option.Some(value.clone()) }
                 .Some(.SocksUser) => { cfg.socks_user = Option.Some(value.clone()) }
                 .Some(.SocksPass) => { cfg.socks_pass = Option.Some(value.clone()) }
+                // B-34: validated here, so a bad port or scheme is a usage error (exit 2)
+                // instead of a transport failure halfway through a download.
+                .Some(.AllProxy) => {
+                    match baria2.proxy.parse_proxy(value.clone()) {
+                        .Ok(_) => cfg.all_proxy = Option.Some(value.clone()),
+                        .Err(why) => { return .Err(bad_proxy("--all-proxy", value, why)) }
+                    }
+                }
+                .Some(.HttpProxy) => {
+                    match baria2.proxy.parse_proxy(value.clone()) {
+                        .Ok(_) => cfg.http_proxy = Option.Some(value.clone()),
+                        .Err(why) => { return .Err(bad_proxy("--http-proxy", value, why)) }
+                    }
+                }
+                .Some(.HttpsProxy) => {
+                    match baria2.proxy.parse_proxy(value.clone()) {
+                        .Ok(_) => cfg.https_proxy = Option.Some(value.clone()),
+                        .Err(why) => { return .Err(bad_proxy("--https-proxy", value, why)) }
+                    }
+                }
+                .Some(.ProxyBypass) => {
+                    match baria2.proxy.parse_bypass(value.clone()) {
+                        .Ok(_) => cfg.proxy_bypass = Option.Some(value.clone()),
+                        .Err(why) => { return .Err("baria2: invalid value for --proxy-bypass: '${value}' (${why})") }
+                    }
+                }
+                .Some(.NoProxy) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.no_proxy = v,
+                        .None => { return .Err(bad_bool("--no-proxy", value)) }
+                    }
+                }
                 .Some(.Header) => {
                     let (name, header_value) = split_header(value)?
                     cfg.headers.push((name, header_value))
@@ -733,6 +796,32 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
             cfg.user_agent = Option.Some(config_string(raw_value, key, line_no, source)?)
         } else if key == "socks" {
             cfg.socks = Option.Some(config_string(raw_value, key, line_no, source)?)
+        } else if key == "all-proxy" || key == "http-proxy" || key == "https-proxy" {
+            // B-34: the three proxy settings validate the same way the flags do.
+            let spec = config_string(raw_value, key, line_no, source)?
+            match baria2.proxy.parse_proxy(spec.clone()) {
+                .Ok(_) => {}
+                .Err(why) => {
+                    return .Err("baria2: ${source}: line ${line_no}: '${key}' is '${spec}' (${why})")
+                }
+            }
+            if key == "all-proxy" {
+                cfg.all_proxy = Option.Some(spec)
+            } else if key == "http-proxy" {
+                cfg.http_proxy = Option.Some(spec)
+            } else {
+                cfg.https_proxy = Option.Some(spec)
+            }
+        } else if key == "proxy-bypass" {
+            let list = config_string(raw_value, key, line_no, source)?
+            match baria2.proxy.parse_bypass(list.clone()) {
+                .Ok(_) => cfg.proxy_bypass = Option.Some(list),
+                .Err(why) => {
+                    return .Err("baria2: ${source}: line ${line_no}: 'proxy-bypass' is '${list}' (${why})")
+                }
+            }
+        } else if key == "no-proxy" {
+            cfg.no_proxy = config_bool(raw_value, key, line_no, source)?
         } else {
             return .Err("baria2: ${source}: line ${line_no}: unknown key '${key}'")
         }
@@ -781,6 +870,11 @@ pub enum Target {
     Socks,
     SocksUser,
     SocksPass,
+    AllProxy,
+    HttpProxy,
+    HttpsProxy,
+    ProxyBypass,
+    NoProxy,
     Header,
     UserAgent,
     HttpUser,
@@ -835,6 +929,11 @@ fn flag_target(name: str) -> Option<Target> {
         "--socks" => .Some(.Socks),
         "--socks-user" => .Some(.SocksUser),
         "--socks-password" => .Some(.SocksPass),
+        "--all-proxy" => .Some(.AllProxy),
+        "--http-proxy" => .Some(.HttpProxy),
+        "--https-proxy" => .Some(.HttpsProxy),
+        "--proxy-bypass" => .Some(.ProxyBypass),
+        "--no-proxy" => .Some(.NoProxy),
         "--header" => .Some(.Header),
         "--user-agent" => .Some(.UserAgent),
         "--http-user" => .Some(.HttpUser),
@@ -932,10 +1031,15 @@ fn bad_value(flag: str, value: str) -> str {
     "baria2: invalid value for ${flag}: '${value}' (expected a positive integer)"
 }
 
+/// B-34: a proxy spec that cannot be dialled is a usage error, not a transport surprise later.
+fn bad_proxy(flag: str, value: str, why: str) -> str {
+    "baria2: invalid value for ${flag}: '${value}' (${why}; SOCKS5 only, e.g. 127.0.0.1:9050)"
+}
+
 /// B-24: the file-policy switches, which may be written without a value.
 fn bool_flag(name: str) -> bool {
     match name {
-        "--allow-overwrite" | "--auto-file-renaming" | "--remote-time" | "--conditional-get" | "--content-disposition-default-utf8" => true,
+        "--allow-overwrite" | "--auto-file-renaming" | "--remote-time" | "--conditional-get" | "--content-disposition-default-utf8" | "--no-proxy" => true,
         _ => false,
     }
 }
