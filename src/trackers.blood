@@ -68,30 +68,14 @@ fn fetch_text(url_text: str, policy: baria2.net.TlsPolicy) -> Option<str> needs 
         baria2.http.close_reply(move reply)
         return .None
     }
-    let chunked = baria2.http.is_chunked(reply.head)
     let reader = reply.reader
     let body = std.bytes.Bytes.with_capacity(8192)
-    let chunks = baria2.http.chunk_state()
-    let total: u64 = 0
-    while true {
-        let step: Result<u64, ()> = try { .Ok(baria2.http.read_body(mut reader, mut body, 8192, chunked, mut chunks)?) } catch {
-            _ => .Err(()),
-        }
-        let got = match step {
-            .Ok(n) => n,
-            .Err(_) => {
-                baria2.net.close_reader(move reader)
-                return .None
-            }
-        }
-        if got == 0 { break }
-        total += got
-        if total > 1048576 {
-            baria2.net.close_reader(move reader)
-            return .None
-        }
-    }
+    let size = baria2.http.read_body_all(mut reader, mut body, reply.head.clone(), 1048576)
     baria2.net.close_reader(move reader)
+    match size {
+        .Some(_) => {}
+        .None => return .None,
+    }
     .Some(body.to_str() ?? { return .None })
 }
 

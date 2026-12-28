@@ -188,30 +188,51 @@ fn read_chunk(path: str, at: u64, want: u64) -> Result<Vec<u8>, Fail> needs { st
     }
 }
 
-/// POSTs one multipart chunk. `Ok(Some(sha))` carries the server's whole-file digest when it
-/// reports one; `Err(code)` is 3 for a refusal (4xx, do not retry) and 7 otherwise.
-pub fn post_chunk(plan: Plan, index: u64, move body: Vec<u8>, policy: baria2.net.TlsPolicy) -> Result<Option<str>, Fail> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+/// One chunk attempt's outcome plus the keep-alive connection it may hand to the next chunk on
+/// this worker (B-01). `reuse` is `None` whenever the socket was closed: an error, a refusal, or
+/// a response whose body could not be read to a delimited end.
+pub struct Sent {
+    pub outcome: Result<Option<str>, Fail>,
+    pub reuse: Option<http.Socket>,
+}
+
+fn dead(why: str, code: u16) -> Sent {
+    Sent { outcome: .Err(oops(why, code)), reuse: Option.None }
+}
+
+/// POSTs one multipart chunk, reusing `hint` when the previous chunk left a live keep-alive
+/// connection. `Ok(Some(sha))` carries the server's whole-file digest when it reports one;
+/// `Err(code)` is 3 for a refusal (4xx, do not retry) and 7 otherwise.
+pub fn post_chunk(plan: Plan, index: u64, move body: Vec<u8>, policy: baria2.net.TlsPolicy, move hint: Option<http.Socket>) -> Sent needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(plan.url.clone())?) } catch { _ => .Err(()) }
     let u = match parsed {
         .Ok(v) => v,
-        .Err(_) => return .Err(oops("bad upload URL ${plan.url}", 2)),
-    }
-    let opened = baria2.net.open(u.clone(), policy)
-    let sock = match opened {
-        .Ok(s) => s,
-        .Err(_) => return .Err(oops("cannot connect to ${u.host}", 7)),
+        .Err(_) => {
+            baria2.net.close_optional(move hint)
+            return dead("bad upload URL ${plan.url}", 2)
+        }
     }
     let extra: Vec<(str, str)> = Vec.with_capacity(2)
     for h in plan.headers.clone() { extra.push((h.0.clone(), h.1.clone())) }
     extra.push(("Content-Type".clone(), "multipart/form-data; boundary=----baria2Boundary7f3a".clone()))
     extra.push(("User-Agent".clone(), plan.ua.clone()))
     let head = baria2.http.request_head_length("POST", baria2.url.request_target(u.clone()), baria2.url.host_header(u.clone()), extra, body.len())
+    let sock = match move hint {
+        .Some(s) => s,
+        .None => {
+            let opened = baria2.net.open(u.clone(), policy)
+            match opened {
+                .Ok(s) => s,
+                .Err(_) => return dead("cannot connect to ${u.host}", 7),
+            }
+        }
+    }
     let sent_head: Result<(), std.sys.IoError> = try { .Ok(baria2.net.write_all(mut sock, head)?) } catch { e => .Err(e) }
     match sent_head {
         .Ok(_) => {}
         .Err(_) => {
             http.Socket.close(move sock)
-            return .Err(oops("cannot send the request head", 7))
+            return dead("cannot send the request head", 7)
         }
     }
     let sent_body: Result<(), std.sys.IoError> = try { .Ok(baria2.net.write_all(mut sock, body.view_of())?) } catch { e => .Err(e) }
@@ -219,7 +240,7 @@ pub fn post_chunk(plan: Plan, index: u64, move body: Vec<u8>, policy: baria2.net
         .Ok(_) => {}
         .Err(_) => {
             http.Socket.close(move sock)
-            return .Err(oops("chunk ${index} was cut off while sending", 7))
+            return dead("chunk ${index} was cut off while sending", 7)
         }
     }
 
@@ -229,27 +250,34 @@ pub fn post_chunk(plan: Plan, index: u64, move body: Vec<u8>, policy: baria2.net
         .Ok(b) => b,
         .Err(_) => {
             baria2.net.close_reader(move r)
-            return .Err(oops("no reply for chunk ${index}", 7))
+            return dead("no reply for chunk ${index}", 7)
         }
     }
-    baria2.net.close_reader(move r)
     let parsed_head: Result<baria2.http.Head, ()> = try { .Ok(baria2.http.parse_head(raw)?) } catch { _ => .Err(()) }
     let hd = match parsed_head {
         .Ok(h) => h,
-        .Err(_) => return .Err(oops("unreadable reply for chunk ${index}", 7)),
+        .Err(_) => {
+            baria2.net.close_reader(move r)
+            return dead("unreadable reply for chunk ${index}", 7)
+        }
     }
     let status = hd.status
-    if status >= 200 && status <= 299 {
-        let sha: Option<str> = match baria2.http.header(hd, "x-file-sha256") {
-            .Some(v) => Option.Some(v),
-            .None => Option.None,
-        }
-        return .Ok(sha)
+    let success = status >= 200 && status <= 299
+    // The reply body has to leave the socket before the next chunk's head can be parsed.
+    let drained = baria2.http.drain_body(mut r, hd)
+    let sha: Option<str> = match baria2.http.header(hd, "x-file-sha256") {
+        .Some(v) => Option.Some(v),
+        .None => Option.None,
     }
+    if drained && success {
+        return Sent { outcome: .Ok(sha), reuse: Option.Some(baria2.net.detach_reader(move r)) }
+    }
+    baria2.net.close_reader(move r)
+    if success { return Sent { outcome: .Ok(sha), reuse: Option.None } }
     if status >= 400 && status < 500 {
-        return .Err(oops("server refused chunk ${index} with HTTP ${status}", 3))
+        return dead("server refused chunk ${index} with HTTP ${status}", 3)
     }
-    .Err(oops("server answered HTTP ${status} for chunk ${index}", 7))
+    dead("server answered HTTP ${status} for chunk ${index}", 7)
 }
 
 pub struct Shared {
@@ -286,9 +314,11 @@ fn sha256_hex(path: str, size: u64) -> Option<str> needs { std.sys.Fs } {
     .Some(baria2.checksum.hex_of(std.crypto.Sha256.finish(mut h)))
 }
 
-/// One worker: pulls indices from the shared counter until the plan is exhausted.
+/// One worker: pulls indices from the shared counter until the plan is exhausted, keeping one
+/// HTTP/1.1 connection alive for its own chunks (B-01).
 fn worker(plan: Plan, policy: baria2.net.TlsPolicy, state: std.sync.Shared<std.sync.Mutex<Shared>>, total: u64, move gate: Option<baria2.limit.Gate>) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     defer baria2.limit.drop_opt(move gate)
+    let conn: Option<http.Socket> = Option.None
     let running = true
     while running {
         let idx = std.sync.Shared.with_mutex(state, { mut s => {
@@ -309,7 +339,8 @@ fn worker(plan: Plan, policy: baria2.net.TlsPolicy, state: std.sync.Shared<std.s
                 std.sync.Shared.with_mutex(state, { mut s => {
                     s.failed = f.code
                 } })
-                return ()
+                running = false
+                continue
             }
         }
         baria2.limit.consume_opt(gate, want)
@@ -317,7 +348,10 @@ fn worker(plan: Plan, policy: baria2.net.TlsPolicy, state: std.sync.Shared<std.s
         let attempt: u64 = 0
         let sent = false
         while !sent {
-            match post_chunk(plan.clone(), idx, body.clone(), policy.clone()) {
+            let out = post_chunk(plan.clone(), idx, body.clone(), policy.clone(), move conn)
+            let Sent { outcome, reuse } = out
+            conn = reuse
+            match outcome {
                 .Ok(sha) => {
                     std.sync.Shared.with_mutex(state, { mut s => {
                         s.done[idx] = true
@@ -335,7 +369,8 @@ fn worker(plan: Plan, policy: baria2.net.TlsPolicy, state: std.sync.Shared<std.s
                         std.sync.Shared.with_mutex(state, { mut s => {
                             s.failed = f.code
                         } })
-                        return ()
+                        running = false
+                        break
                     }
                     attempt += 1
                     let wait = std.num.min(30000, 250 * attempt * attempt)
@@ -344,6 +379,7 @@ fn worker(plan: Plan, policy: baria2.net.TlsPolicy, state: std.sync.Shared<std.s
             }
         }
     }
+    baria2.net.close_optional(move conn)
 }
 
 /// Session id derived from the target and the file, so a rerun with the same inputs resumes the

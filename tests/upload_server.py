@@ -23,6 +23,7 @@ LOCK = threading.Lock()
 HEADER_LOG = None
 SESSIONS = {}          # session -> {"chunks": {offset: bytes}, "name": str, "count": int}
 REQUESTS = {}          # session -> how many chunk POSTs arrived (resume assertions)
+CONNS = {}             # session -> set of client ports that carried its POSTs (keep-alive, B-01)
 SEEN_FAIL = set()
 
 
@@ -65,6 +66,7 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 SESSIONS.clear()
                 REQUESTS.clear()
+                CONNS.clear()
                 SEEN_FAIL.clear()
             body = b"reset"
             self.send_response(200)
@@ -78,7 +80,8 @@ class Handler(BaseHTTPRequestHandler):
                 entry = SESSIONS.get(session)
                 if not entry:
                     payload = {"session": session, "chunks": 0, "complete": False,
-                               "requests": REQUESTS.get(session, 0)}
+                               "requests": REQUESTS.get(session, 0),
+                               "connections": len(CONNS.get(session, set()))}
                 else:
                     blob = assemble(session)
                     payload = {
@@ -89,6 +92,7 @@ class Handler(BaseHTTPRequestHandler):
                         "bytes": len(blob),
                         "sha256": sha_of(blob),
                         "requests": REQUESTS.get(session, 0),
+                        "connections": len(CONNS.get(session, set())),
                     }
             body = json.dumps(payload).encode()
             self.send_response(200)
@@ -122,6 +126,8 @@ class Handler(BaseHTTPRequestHandler):
         if os.environ.get("UPLOAD_DEBUG"):
             print("body=%d fields=%r head=%r" % (len(body), list(fields), body[:120]), flush=True)
         session = fields.get("session", b"").decode()
+        with LOCK:
+            CONNS.setdefault(session, set()).add(self.client_address[1])
         try:
             index = int(fields.get("chunk_index", b"0"))
             count = int(fields.get("chunk_count", b"0"))

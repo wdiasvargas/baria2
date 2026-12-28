@@ -622,6 +622,7 @@ fn bridge(
     ua: str,
     creds: Option<baria2.auth.Credentials>,
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let conn: Option<http.Socket> = Option.None
     while true {
         let idx = std.sync.Shared.with_mutex(queue, { mut c => {
             let v = c
@@ -632,8 +633,9 @@ fn bridge(
         let seg = segment_at(segs, idx) ?? { break }
         let d1 = baria2.limit.take(limits.dl_overall)
         let d2 = baria2.limit.take(limits.dl_local)
-        let outcome = baria2.worker.download_segment(part, u, seg, counters, segs, policy.clone(), d1, d2, headers.clone(), ua.clone(), creds.clone())
-        match outcome {
+        let out = baria2.worker.download_segment(part, u, seg, counters, segs, policy.clone(), d1, d2, headers.clone(), ua.clone(), creds.clone(), move conn)
+        conn = out.reuse
+        match out.outcome {
             .Ok(_) => {}
             .Err(f) => {
                 std.sync.Shared.with_mutex(errors, { mut v => { v.push((f.code, f.message.clone())) } })
@@ -642,6 +644,8 @@ fn bridge(
             }
         }
     }
+    // One connection served every segment this worker pulled (B-02).
+    baria2.net.close_optional(move conn)
     std.sync.Shared.release_mutex(move segs)
     std.sync.Shared.release_mutex(move queue)
     std.sync.Shared.release_mutex(move counters)

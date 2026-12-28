@@ -211,6 +211,29 @@ pub fn close_reader(move r: Reader) needs { std.sys.Net, std.sys.Poll, std.sys.C
     http.Socket.close(move r.sock)
 }
 
+/// Returns the socket behind a reader without closing it, so an HTTP/1.1 keep-alive
+/// connection can serve the next request (B-01/B-02). Only valid once the response body has
+/// been fully consumed and `reader_pending` is zero: any byte still buffered would be parsed
+/// as the next response head.
+pub fn detach_reader(move r: Reader) -> http.Socket {
+    let Reader { sock, .. } = move r
+    sock
+}
+
+/// Bytes already buffered but not yet consumed: a keep-alive socket is only reusable when
+/// this is zero after a body has been read to its declared end.
+pub fn reader_pending(r: Reader) -> u64 {
+    pending(r)
+}
+
+/// Closes a socket held for keep-alive reuse, if there is one. The last thing a worker does.
+pub fn close_optional(move c: Option<http.Socket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move c {
+        .Some(s) => http.Socket.close(move s),
+        .None => {}
+    }
+}
+
 /// How TLS validates the peer. `ca_pem` replaces the system anchors, which is how a private
 /// CA — or a test server's self-signed certificate — gets trusted.
 pub struct TlsPolicy {
