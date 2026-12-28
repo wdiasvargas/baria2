@@ -1,0 +1,607 @@
+namespace baria2.rpc
+
+// B-35: an aria2-compatible JSON-RPC 2.0 subset over HTTP POST, enough for AriaNg, rclone's
+// aria2 backend and n8n nodes to drive a download and watch it finish.
+//
+// The wire contract is aria2's: `--rpc-secret` is checked against the first positional
+// parameter (`token:<secret>`), results are JSON-RPC objects with `jsonrpc`, `id` and either
+// `result` or `error`, and `tellStatus`/`getGlobalStat` report byte counts as strings.
+// Deliberately out of scope (and refused with a JSON-RPC error): XML-RPC, `system.*`,
+// `aria2.pause*`, notifications, batches, and BitTorrent URIs — this subset starts HTTP
+// downloads only.
+//
+// The listener is one request per connection on `std.sys.Net`. Transfers run on a small pool
+// of scoped worker tasks and the accept loop only queues them, so a slow download never
+// delays `tellStatus`.
+
+/// A request the server has to answer, already reduced to the fields the subset uses.
+struct Request {
+    method: str,
+    /// The `token:<secret>` prefix when --rpc-secret is set, else empty.
+    token: str,
+    /// Raw JSON text of `id`, echoed back verbatim (`null` when the request had none).
+    id_json: str,
+    /// First positional parameter after the token: a URI for addUri, a gid for tellStatus.
+    first_param: str,
+    /// `addUri`'s first URI (mirrors are out of scope here).
+    uri: str,
+    dir: Option<str>,
+    out: Option<str>,
+}
+
+/// A transfer the accept loop has to start after the reply is on the wire.
+struct JobSpec {
+    gid: str,
+    uri: str,
+    dir: Option<str>,
+    out: Option<str>,
+}
+
+pub fn run(cfg: baria2.cli.Config) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let board = baria2.progress.new_board()
+    let addr = if cfg.rpc_listen_all {
+        std.sys.SocketAddr.unspecified(cfg.rpc_listen_port)
+    } else {
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 2130706433 }, port: cfg.rpc_listen_port }
+    }
+    let opened: Result<std.os.Fd, ()> = try {
+        .Ok(std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) ?)
+    } catch { _ => .Err(()) }
+    let listener = match opened {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("baria2: cannot listen for RPC on port ${cfg.rpc_listen_port}")
+            baria2.progress.release_board(move board)
+            return 1u8
+        }
+    }
+    let shown = if cfg.rpc_listen_all { "0.0.0.0" } else { "127.0.0.1" }
+    std.sys.Stdio.eprintln("baria2: RPC listening on http://${shown}:${cfg.rpc_listen_port}/jsonrpc")
+    let serial: u64 = 0
+    // Jobs wait here for a worker: the accept loop never runs a transfer itself, so a slow
+    // download cannot delay the next tellStatus. One worker per --max-concurrent-downloads.
+    let pending = std.sync.Shared.new_mutex(Vec.new())
+    let workers = std.num.max(1, std.num.min(16, cfg.max_concurrent))
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // URLs on the command line are queued before the first request arrives, as aria2 does.
+        let u: u64 = 0
+        while u < cfg.urls.len() {
+            serial += 1
+            let gid = make_gid(serial)
+            baria2.progress.board_add(board, gid.clone(), 0)
+            push_pending(pending, JobSpec { gid, uri: cfg.urls[u].clone(), dir: Option.None, out: Option.None })
+            u += 1
+        }
+        let w: u64 = 0
+        while w < workers {
+            tasks.push_linear(fork {
+                let q = pending.share()
+                let b = board.share()
+                let cc = cfg.clone()
+                worker_loop(q, b, cc)
+                std.sync.Shared.release_mutex(move q)
+                std.sync.Shared.release_mutex(move b)
+            })
+            w += 1
+        }
+        let running = true
+        while running {
+            let accepted: Result<std.os.Fd, ()> = try { .Ok(std.sys.Net.accept(listener) ?) } catch { _ => .Err(()) }
+            match accepted {
+                .Ok(fd) => {
+                    serial += 1
+                    let action = serve_one(move fd, cfg.clone(), board, serial)
+                    match action {
+                        .Some(spec) => {
+                            baria2.progress.board_add(board, spec.gid.clone(), 0)
+                            push_pending(pending, spec)
+                        }
+                        .None => {}
+                    }
+                }
+                .Err(_) => { running = false }
+            }
+        }
+        join_all(tasks)
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex(move pending)
+    baria2.progress.release_board(move board)
+    0u8
+}
+
+fn push_pending(q: std.sync.Shared<std.sync.Mutex<Vec<JobSpec>>>, spec: JobSpec) {
+    std.sync.Shared.with_mutex(q, { mut v => { v.push(spec.clone()) } })
+}
+
+/// Pulls a job off the queue, or waits a few milliseconds when it is empty. The queue is
+/// guarded by a mutex a few bytes wide, so polling it is cheaper than a second wake-up path.
+fn worker_loop(q: std.sync.Shared<std.sync.Mutex<Vec<JobSpec>>>, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, cfg: baria2.cli.Config) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    while true {
+        let next = std.sync.Shared.with_mutex(q, { mut v => {
+            if v.len() == 0 { return Option<JobSpec>.None }
+            let job = v[0].clone()
+            let i: u64 = 1
+            while i < v.len() {
+                v[i - 1] = v[i].clone()
+                i += 1
+            }
+            let dropped: Result<JobSpec, ()> = try { .Ok(v.pop() ?) } catch { _ => .Err(()) }
+            let _ = dropped
+            Option.Some(job)
+        } })
+        match next {
+            .Some(spec) => run_job(spec, cfg.clone(), board),
+            .None => {
+                let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(5)) ?) } catch { _ => .Ok(()) }
+            }
+        }
+    }
+}
+
+fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    std.Vec.drain_with(move tasks, { move t => { let _ = std.tasks.Task.join_ok(move t) } })
+}
+
+/// One download, in its own task: resolve the transport policy and limits, run it while the
+/// board carries the progress, and record how it ended.
+fn run_job(spec: JobSpec, cfg: baria2.cli.Config, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let eff = cfg.clone()
+    match spec.dir.clone() {
+        .Some(d) => eff.dir = d,
+        .None => {}
+    }
+    match spec.out.clone() {
+        .Some(o) => eff.out = Option.Some(o),
+        .None => {}
+    }
+    baria2.progress.board_active(board, spec.gid.clone())
+    let made: Result<(), ()> = try { .Ok(std.sys.Fs.make_dir_all(eff.dir.clone()) ?) } catch { _ => .Err(()) }
+    match made {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Stdio.eprintln("baria2: cannot create output directory '${eff.dir}'")
+            baria2.progress.board_finish(board, spec.gid.clone(), 9)
+            return ()
+        }
+    }
+    let policy = match baria2.download.policy_from(eff.clone()) {
+        .Ok(p) => p,
+        .Err(_) => {
+            if !eff.quiet { std.sys.Stdio.eprintln("baria2: cannot read --ca-certificate") }
+            baria2.progress.board_finish(board, spec.gid.clone(), 2)
+            return ()
+        }
+    }
+    let limits = baria2.limit.Limits {
+        dl_overall: if eff.max_overall_download > 0 { Option.Some(baria2.limit.make(eff.max_overall_download)) } else { Option.None },
+        dl_local: if eff.max_download > 0 { Option.Some(baria2.limit.make(eff.max_download)) } else { Option.None },
+        ul_overall: Option.None,
+        ul_local: Option.None,
+    }
+    let (code, _placed) = baria2.download.run_tracked(spec.uri.clone(), eff, policy, limits, board, spec.gid.clone())
+    baria2.limit.close(move limits)
+    baria2.progress.board_finish(board, spec.gid.clone(), code)
+}
+
+/// Reads one HTTP request, writes one JSON-RPC reply, closes the socket. Returns the job the
+/// caller has to fork, if the request asked for one.
+fn serve_one(move fd: std.os.Fd, cfg: baria2.cli.Config, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, serial: u64) -> Option<JobSpec> needs { std.sys.Net, std.sys.Stdio } {
+    let raw = read_request(fd)
+    let text = match raw {
+        .Some(t) => t,
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
+    }
+    let reply = handle_body(text.body.clone(), text.method.clone(), cfg.clone(), board, serial)
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("baria2: rpc ${text.method} ${text.path} -> ${text.body.len()} byte(s)")
+    }
+    send_reply(fd, reply.body.clone())
+    std.sys.Net.close_quiet(move fd)
+    reply.start
+}
+
+struct Wire {
+    method: str,
+    path: str,
+    body: Vec<u8>,
+}
+
+/// Reads headers and body of one request off `fd`, up to 8 MiB. `None` when the peer said
+/// nothing or the request is not HTTP/1.x.
+fn read_request(fd: std.os.Fd) -> Option<Wire> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let head_end = 0
+    let found = false
+    while true {
+        let got: Result<u64, ()> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, 65536) ?) } catch { _ => .Err(()) }
+        let n = match got {
+            .Ok(v) => v,
+            .Err(_) => return Option.None,
+        }
+        if n == 0 { break }
+        if buf.len() > 8388608 { break }
+        let at = index_of(buf.view_of(), "\r\n\r\n")
+        if at.is_some() {
+            head_end = at.unwrap_or(0) + 4
+            found = true
+            break
+        }
+    }
+    if !found { return Option.None }
+    let all = buf.view_of()
+    if head_end > all.len() { return Option.None }
+    let head = std.text.from_utf8_slice(all[0..head_end]) ?? { return Option.None }
+    let lines = head.lines()
+    if lines.len() == 0 { return Option.None }
+    let start = lines[0].clone().split(" ")
+    if start.len() < 2 { return Option.None }
+    let method = start[0].clone()
+    let path = start[1].clone()
+    let want = content_length(lines)
+    // Read until the declared body is there (curl may split headers and body across packets).
+    while buf.len() < head_end + want {
+        let more: Result<u64, ()> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, 65536) ?) } catch { _ => .Err(()) }
+        match more {
+            .Ok(n) if n > 0 => {}
+            _ => break,
+        }
+        if buf.len() > 8388608 { break }
+    }
+    let end = std.num.min(buf.len(), head_end + want)
+    let body: Vec<u8> = Vec.with_capacity(end - head_end)
+    if end > head_end { body.push_bytes(buf.view_of()[head_end..end]) }
+    Option.Some(Wire { method, path, body })
+}
+
+fn content_length(lines: Vec<str>) -> u64 {
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if starts_with_ignore_case(line, "content-length:") {
+            let raw = line[15..].trim()
+            let n = std.num.parse_u64(raw) ?? { return 0 }
+            return n
+        }
+        i += 1
+    }
+    0
+}
+
+fn starts_with_ignore_case(line: str, prefix: str) -> bool {
+    if line.len() < prefix.len() { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if lower(line.byte(i)) != prefix.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return c - 65 + 97 }
+    c
+}
+
+fn index_of(hay: [u8], needle: str) -> Option<u64> {
+    if needle.len() == 0 { return Option.None }
+    if hay.len() < needle.len() { return Option.None }
+    let i: u64 = 0
+    while i + needle.len() <= hay.len() {
+        let j: u64 = 0
+        let same = true
+        while j < needle.len() {
+            if hay[i + j] != needle.byte(j) {
+                same = false
+                break
+            }
+            j += 1
+        }
+        if same { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+fn send_reply(fd: std.os.Fd, body: str) needs { std.sys.Net } {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 128)
+    b.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ")
+    b.push_u64(body.len())
+    b.push_str("\r\nConnection: close\r\n\r\n")
+    b.push_str(body)
+    let _: Result<(), ()> = try { .Ok(std.sys.Net.send(fd, b.view_of()) ?) } catch { _ => .Err(()) }
+}
+
+struct Verdict {
+    body: str,
+    start: Option<JobSpec>,
+}
+
+/// The JSON-RPC dispatcher: parse, authenticate, dispatch, reply.
+fn handle_body(body: [u8], http_method: str, cfg: baria2.cli.Config, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, serial: u64) -> Verdict needs {} {
+    if http_method != "POST" {
+        return Verdict { body: error_text("null", -32600, "JSON-RPC over HTTP requires POST"), start: Option.None }
+    }
+    let parsed = try { parse_request(body, cfg.rpc_secret.is_some()) ? } catch {
+        std.json.Bad { .. } => {
+            return Verdict { body: error_text("null", -32700, "Parse error"), start: Option.None }
+        }
+    }
+    let req = match parsed {
+        .Some(r) => r,
+        .None => {
+            // A body that is valid JSON but not an object with a method.
+            return Verdict { body: error_text("null", -32600, "Invalid Request"), start: Option.None }
+        }
+    }
+    if !authorized(cfg.clone(), req.token.clone()) {
+        // aria2's convention: a wrong or missing token is error code 1, not an HTTP 401.
+        return Verdict { body: error_text(req.id_json.clone(), 1, "Unauthorized"), start: Option.None }
+    }
+    if req.method == "aria2.addUri" {
+        if req.uri.len() == 0 {
+            return Verdict { body: error_text(req.id_json.clone(), 1, "Invalid parameter: uri"), start: Option.None }
+        }
+        if req.uri.starts_with("magnet:") || req.uri.ends_with(".torrent") {
+            return Verdict { body: error_text(req.id_json.clone(), 1, "BitTorrent is not supported by this RPC subset"), start: Option.None }
+        }
+        let gid = make_gid(serial)
+        let result = quoted(gid.clone())
+        let start = JobSpec { gid, uri: req.uri.clone(), dir: req.dir.clone(), out: req.out.clone() }
+        return Verdict { body: success_text(req.id_json.clone(), result), start: Option.Some(start) }
+    }
+    if req.method == "aria2.tellStatus" {
+        let gid = req.first_param.clone()
+        let want = req.uri.clone()
+        let picked = if want.len() > 0 { want } else { gid.clone() }
+        let rows = baria2.progress.board_snapshot(board)
+        let row = find_job(rows, picked)
+        let job = match row {
+            .Some(j) => j,
+            .None => {
+                return Verdict { body: error_text(req.id_json.clone(), 1, "GID ${picked} is not found"), start: Option.None }
+            }
+        }
+        return Verdict { body: success_text(req.id_json.clone(), status_json(job)), start: Option.None }
+    }
+    if req.method == "aria2.remove" || req.method == "aria2.forceRemove" {
+        let gid = req.first_param.clone()
+        if !baria2.progress.board_cancel(board, gid.clone()) {
+            return Verdict { body: error_text(req.id_json.clone(), 1, "GID ${gid} is not found"), start: Option.None }
+        }
+        return Verdict { body: success_text(req.id_json.clone(), quoted(gid)), start: Option.None }
+    }
+    if req.method == "aria2.getGlobalStat" {
+        let rows = baria2.progress.board_snapshot(board)
+        return Verdict { body: success_text(req.id_json.clone(), global_json(rows)), start: Option.None }
+    }
+    if req.method == "aria2.getVersion" {
+        return Verdict { body: success_text(req.id_json.clone(), "{\"version\":\"0.17.0\",\"enabledFeatures\":[\"RPC\",\"HTTPS\"]}"), start: Option.None }
+    }
+    Verdict { body: error_text(req.id_json.clone(), -32601, "Method not found: ${req.method}"), start: Option.None }
+}
+
+fn authorized(cfg: baria2.cli.Config, first: str) -> bool {
+    match cfg.rpc_secret.clone() {
+        .Some(secret) => first == "token:${secret}",
+        .None => true,
+    }
+}
+
+fn find_job(rows: Vec<baria2.progress.Job>, gid: str) -> Option<baria2.progress.Job> {
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].gid == gid { return Option.Some(rows[i].clone()) }
+        i += 1
+    }
+    Option.None
+}
+
+/// 16 lowercase hex characters, the shape aria2 clients expect from a gid. The counter makes
+/// two gids in the same nanosecond differ.
+fn make_gid(serial: u64) -> str {
+    let n = std.perf.now_ns() ^ (serial * 1099511628211)
+    let out = std.bytes.Bytes.with_capacity(16)
+    let shift: u64 = 60
+    let i: u64 = 0
+    while i < 16 {
+        let nib = (n >> shift) & 15
+        out.push_byte(if nib < 10 { 48 + nib.to_u8() } else { 87 + nib.to_u8() })
+        if shift == 0 { break }
+        shift -= 4
+        i += 1
+    }
+    // The loop above emits fewer than 16 digits when the shift runs out; pad on the right.
+    while out.len() < 16 { out.push_byte(48) }
+    out.to_str() ?? "0000000000000000"
+}
+
+fn status_json(j: baria2.progress.Job) -> str {
+    let status = if j.status == baria2.progress.JOB_ACTIVE {
+        "active"
+    } else if j.status == baria2.progress.JOB_COMPLETE {
+        "complete"
+    } else if j.status == baria2.progress.JOB_ERROR {
+        "error"
+    } else if j.status == baria2.progress.JOB_REMOVED {
+        "removed"
+    } else {
+        "waiting"
+    }
+    let b = std.bytes.Bytes.with_capacity(320)
+    b.push_str("{\"gid\":")
+    b.push_str(quoted(j.gid.clone()))
+    b.push_str(",\"status\":")
+    b.push_str(quoted(status.clone()))
+    b.push_str(",\"totalLength\":")
+    b.push_str(quoted_u64(j.total))
+    b.push_str(",\"completedLength\":")
+    b.push_str(quoted_u64(j.bytes))
+    b.push_str(",\"downloadSpeed\":")
+    b.push_str(quoted_u64(j.speed))
+    b.push_str(",\"connections\":")
+    b.push_str(quoted_u64(j.conns))
+    b.push_str(",\"errorCode\":")
+    b.push_str(quoted_u64(j.error.to_u64()))
+    b.push_str("}")
+    b.to_str() ?? "{}"
+}
+
+fn global_json(rows: Vec<baria2.progress.Job>) -> str {
+    let active: u64 = 0
+    let waiting: u64 = 0
+    let stopped: u64 = 0
+    let speed: u64 = 0
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].status == baria2.progress.JOB_ACTIVE {
+            active += 1
+            speed += rows[i].speed
+        } else if rows[i].status == baria2.progress.JOB_WAITING {
+            waiting += 1
+        } else {
+            stopped += 1
+        }
+        i += 1
+    }
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("{\"downloadSpeed\":")
+    b.push_str(quoted_u64(speed))
+    b.push_str(",\"uploadSpeed\":\"0\",\"numActive\":")
+    b.push_str(quoted_u64(active))
+    b.push_str(",\"numWaiting\":")
+    b.push_str(quoted_u64(waiting))
+    b.push_str(",\"numStopped\":")
+    b.push_str(quoted_u64(stopped))
+    b.push_str(",\"numStoppedTotal\":")
+    b.push_str(quoted_u64(stopped))
+    b.push_str("}")
+    b.to_str() ?? "{}"
+}
+
+fn success_text(id_json: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result}}"
+}
+
+fn error_text(id_json: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":${quoted(message)}}}"
+}
+
+fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8)
+    b.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34 || c == 92 {
+            b.push_byte(92)
+            b.push_byte(c)
+        } else if c < 32 {
+            b.push_str("\\u00")
+            b.push_byte(hex_digit(c / 16))
+            b.push_byte(hex_digit(c % 16))
+        } else {
+            b.push_byte(c)
+        }
+        i += 1
+    }
+    b.push_byte(34)
+    b.to_str() ?? "\"\""
+}
+
+fn quoted_u64(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(24)
+    b.push_byte(34)
+    b.push_u64(n)
+    b.push_byte(34)
+    b.to_str() ?? "\"0\""
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10 { return 48 + n }
+    87 + n
+}
+
+/// Parses the JSON-RPC envelope. `None` when the value is not an object (so the caller can
+/// answer -32600 without a second parse). Every cursor access can fail on malformed JSON, and
+/// the caller turns that into -32700.
+fn parse_request(body: [u8], want_token: bool) -> Option<Request> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    if c.kind()? != .Object { return Option.None }
+    let method: str = c.opt_str("method")? ?? ""
+    let id_json = match c.get_field("id")? {
+        .Some(cur) => raw_copy(cur.raw()?),
+        .None => "null".clone(),
+    }
+    let params = c.get_field("params")?
+    if params.is_none() {
+        // getVersion and friends take no parameters at all.
+        return Option.Some(Request { method, token: "".clone(), id_json, first_param: "".clone(), uri: "".clone(), dir: Option.None, out: Option.None })
+    }
+    let mut_token = ""
+    let params_cur = match params {
+        .Some(p) => p,
+        .None => c,
+    }
+    if want_token {
+        match params_cur.next_elem()? {
+            .Some(t) => mut_token = t.as_str()?,
+            .None => {}
+        }
+    }
+    let token = mut_token.clone()
+    // First payload positional: gid, or the URI array for addUri.
+    let payload = params_cur.next_elem()?
+    let first_param = match payload {
+        .Some(p) => {
+            if p.kind()? == .Array {
+                let first_elem: Result<std.json.Cursor, ()> = try { .Ok(p.index(0) ?) } catch { _ => .Err(()) }
+                match first_elem {
+                    .Ok(v) => v.as_str() ?? "",
+                    .Err(_) => "",
+                }
+            } else {
+                p.as_str() ?? ""
+            }
+        }
+        .None => "",
+    }
+    let uri = if method == "aria2.addUri" { first_param.clone() } else { "".clone() }
+    let mut_dir = Option<str>.None
+    let mut_out = Option<str>.None
+    if method == "aria2.addUri" {
+        // Mirrors are accepted in the array but only the first is fetched; the option object
+        // (third positional) can name its own dir/out.
+        let options = params_cur.next_elem()?
+        match options {
+            .Some(o) => {
+                if o.kind()? == .Object {
+                    let d = o.opt_str("dir")?
+                    match d {
+                        .Some(v) => mut_dir = Option.Some(v),
+                        .None => {}
+                    }
+                    let f = o.opt_str("out")?
+                    match f {
+                        .Some(v) => mut_out = Option.Some(v),
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    // tellStatus occasionally arrives with the gid as the second element of an array; the
+    // plain string form is what aria2 documents, and that is all this subset accepts.
+    Option.Some(Request { method, token, id_json, first_param, uri, dir: mut_dir, out: mut_out })
+}
+
+fn raw_copy(raw: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    b.push_str(std.text.from_utf8_slice(raw) ?? "null")
+    b.to_str() ?? "null"
+}

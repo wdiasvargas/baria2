@@ -13,6 +13,9 @@ TLSSRV=""
 SEED_PID=""
 SEEDJOB=""
 CHAINJOB=""
+RPC_PID=""
+RPC_SRV=""
+B35_OFF_PID=""
 
 say() { printf '%s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); say "  ok   $*"; }
@@ -30,6 +33,9 @@ cleanup() {
   [ -n "${CHAINJOB:-}" ] && kill "$CHAINJOB" 2>/dev/null
   [ -n "${VF_COUNTER:-}" ] && kill "$VF_COUNTER" 2>/dev/null
   [ -n "${TLSB34:-}" ] && kill "$TLSB34" 2>/dev/null
+  [ -n "${RPC_PID:-}" ] && kill "$RPC_PID" 2>/dev/null
+  [ -n "${RPC_SRV:-}" ] && kill "$RPC_SRV" 2>/dev/null
+  [ -n "${B35_OFF_PID:-}" ] && kill "$B35_OFF_PID" 2>/dev/null
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -2444,6 +2450,166 @@ if [ -x "$BLOOD_BIN" ]; then
     bad "B-27: the bad piece list formats wrongly"
     tail -n 4 "$VF/unit.log" | sed 's/^/       /'
   fi
+fi
+
+say "== B-35: JSON-RPC subset =="
+# A dedicated server on its own ports so the RPC transfer can be slow enough to observe
+# `active` and a nonzero downloadSpeed; ?delay= is per-chunk on /file.bin.
+RPC_SRV_PORT=$(free_port)
+RPC_PORT=$(free_port)
+RPC_URL="http://127.0.0.1:$RPC_PORT/jsonrpc"
+RPC_DIR="$WORK/rpc"
+python3 tests/server.py --port "$RPC_SRV_PORT" --size 4194304 --chunk-delay 0.15 >"$WORK/rpc-srv.log" 2>&1 &
+RPC_SRV=$!
+for _ in $(seq 1 60); do
+  curl -sS -o /dev/null "http://127.0.0.1:$RPC_SRV_PORT/missing" 2>/dev/null && break
+  sleep 0.1
+done
+curl -sS "http://127.0.0.1:$RPC_SRV_PORT/file.bin" -o "$WORK/rpc-ref.bin"
+RPC_REF=$(shasum -a 256 "$WORK/rpc-ref.bin" | cut -d' ' -f1)
+RPC_TOKEN="b35-secret"
+"$BIN" -q --enable-rpc --rpc-listen-port="$RPC_PORT" --rpc-secret="$RPC_TOKEN" -d "$RPC_DIR" >"$WORK/rpc.log" 2>&1 &
+RPC_PID=$!
+for _ in $(seq 1 100); do
+  curl -s -X POST -H 'Content-Type: application/json' \
+    --data '{"jsonrpc":"2.0","id":1,"method":"aria2.getVersion","params":["token:'"$RPC_TOKEN"'"]}' \
+    "$RPC_URL" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+
+rpc_call() { curl -s -X POST -H 'Content-Type: application/json' --data "$1" "$RPC_URL"; }
+
+# A version answer is a JSON-RPC 2.0 object with the token accepted.
+RPC_VER=$(rpc_call '{"jsonrpc":"2.0","id":1,"method":"aria2.getVersion","params":["token:'"$RPC_TOKEN"'"]}')
+if printf '%s' "$RPC_VER" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["jsonrpc"]=="2.0" and d["id"]==1 and d["result"]["version"]' 2>/dev/null; then
+  ok "B-35: aria2.getVersion answers JSON-RPC 2.0"
+else
+  bad "B-35: getVersion did not answer JSON-RPC 2.0 ($RPC_VER)"
+fi
+
+# aria2's auth convention: the token is the first positional parameter.
+RPC_BAD=$(rpc_call '{"jsonrpc":"2.0","id":2,"method":"aria2.getVersion","params":["token:wrong"]}')
+if printf '%s' "$RPC_BAD" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["id"]==2 and d["error"]["code"]==1' 2>/dev/null; then
+  ok "B-35: a wrong rpc-secret is rejected (JSON-RPC error 1)"
+else
+  bad "B-35: a wrong rpc-secret was accepted ($RPC_BAD)"
+fi
+RPC_NONE=$(rpc_call '{"jsonrpc":"2.0","id":3,"method":"aria2.getVersion"}')
+if printf '%s' "$RPC_NONE" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert "error" in d and "result" not in d' 2>/dev/null; then
+  ok "B-35: a missing token is rejected too"
+else
+  bad "B-35: a request without a token was accepted ($RPC_NONE)"
+fi
+
+# addUri returns a 16-hex gid, exactly the shape aria2 clients expect.
+RPC_ADD=$(rpc_call '{"jsonrpc":"2.0","id":4,"method":"aria2.addUri","params":["token:'"$RPC_TOKEN"'",["http://127.0.0.1:'"$RPC_SRV_PORT"'/file.bin?delay=0.15"]]}')
+RPC_GID=$(printf '%s' "$RPC_ADD" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("result",""))' 2>/dev/null)
+if printf '%s' "$RPC_GID" | grep -Eq '^[0-9a-f]{16}$'; then
+  ok "B-35: addUri returns a 16-hex gid ($RPC_GID)"
+else
+  bad "B-35: addUri did not return a gid ($RPC_ADD)"
+fi
+
+# While it runs: tellStatus says active with bytes moving, and getGlobalStat counts it.
+RPC_SAW_ACTIVE=0
+RPC_SAW_SPEED=0
+for _ in $(seq 1 60); do
+  RPC_ST=$(rpc_call '{"jsonrpc":"2.0","id":5,"method":"aria2.tellStatus","params":["token:'"$RPC_TOKEN"'","'"$RPC_GID"'"]}')
+  RPC_OUT=$(printf '%s' "$RPC_ST" | python3 -c 'import sys,json; r=json.load(sys.stdin)["result"]; print(r["status"], r["completedLength"], r["downloadSpeed"], r["totalLength"], r["connections"])' 2>/dev/null)
+  set -- $RPC_OUT
+  [ "${1:-}" = "active" ] && RPC_SAW_ACTIVE=1
+  [ "${3:-0}" -gt 0 ] 2>/dev/null && RPC_SAW_SPEED=1
+  case "${1:-}" in complete|error|removed) break ;; esac
+  sleep 0.1
+done
+if [ "$RPC_SAW_ACTIVE" = 1 ]; then
+  ok "B-35: tellStatus reports active while the bytes are moving"
+else
+  bad "B-35: tellStatus never reported active ($RPC_ST)"
+fi
+if [ "$RPC_SAW_SPEED" = 1 ]; then
+  ok "B-35: tellStatus reports a nonzero downloadSpeed"
+else
+  bad "B-35: tellStatus reported no download speed ($RPC_ST)"
+fi
+
+# getGlobalStat during a transfer. Start a second one so this is not a race with completion.
+RPC_ADD2=$(rpc_call '{"jsonrpc":"2.0","id":6,"method":"aria2.addUri","params":["token:'"$RPC_TOKEN"'",["http://127.0.0.1:'"$RPC_SRV_PORT"'/file.bin?delay=0.15"]]}')
+RPC_GID2=$(printf '%s' "$RPC_ADD2" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("result",""))' 2>/dev/null)
+RPC_ACTIVE_STAT=0
+for _ in $(seq 1 40); do
+  RPC_STAT=$(rpc_call '{"jsonrpc":"2.0","id":7,"method":"aria2.getGlobalStat","params":["token:'"$RPC_TOKEN"'"]}')
+  RPC_N=$(printf '%s' "$RPC_STAT" | python3 -c 'import sys,json; r=json.load(sys.stdin)["result"]; print(r["numActive"])' 2>/dev/null)
+  if [ "${RPC_N:-0}" -ge 1 ] 2>/dev/null; then RPC_ACTIVE_STAT=1; break; fi
+  sleep 0.1
+done
+if [ "$RPC_ACTIVE_STAT" = 1 ]; then
+  ok "B-35: getGlobalStat reports numActive>=1 during a transfer"
+else
+  bad "B-35: getGlobalStat never saw the active download ($RPC_STAT)"
+fi
+
+# Poll to completion and assert byte-exactness (query string must not leak into the file name).
+RPC_FINAL=""
+for _ in $(seq 1 120); do
+  RPC_ST=$(rpc_call '{"jsonrpc":"2.0","id":8,"method":"aria2.tellStatus","params":["token:'"$RPC_TOKEN"'","'"$RPC_GID"'"]}')
+  RPC_FINAL=$(printf '%s' "$RPC_ST" | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"]["status"])' 2>/dev/null)
+  [ "$RPC_FINAL" = "complete" ] && break
+  sleep 0.1
+done
+if [ "$RPC_FINAL" = "complete" ]; then
+  ok "B-35: tellStatus reaches complete"
+else
+  bad "B-35: the RPC download never completed ($RPC_ST)"
+fi
+if [ -f "$RPC_DIR/file.bin" ] && [ "$(shasum -a 256 "$RPC_DIR/file.bin" | cut -d' ' -f1)" = "$RPC_REF" ]; then
+  ok "B-35: the RPC download is byte-exact"
+else
+  bad "B-35: the RPC download bytes differ"
+fi
+
+# An unknown method is a JSON-RPC error, not a silent success.
+RPC_UNKNOWN=$(rpc_call '{"jsonrpc":"2.0","id":9,"method":"aria2.notAMethod","params":["token:'"$RPC_TOKEN"'"]}')
+if printf '%s' "$RPC_UNKNOWN" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["id"]==9 and d["error"]["code"]==-32601' 2>/dev/null; then
+  ok "B-35: an unknown method returns JSON-RPC error -32601"
+else
+  bad "B-35: an unknown method did not return a JSON-RPC error ($RPC_UNKNOWN)"
+fi
+
+# remove/forceRemove cancels: the status turns removed and no complete file appears.
+RPC_ADD3=$(rpc_call '{"jsonrpc":"2.0","id":10,"method":"aria2.addUri","params":["token:'"$RPC_TOKEN"'",["http://127.0.0.1:'"$RPC_SRV_PORT"'/file.bin?delay=0.15"]]}')
+RPC_GID3=$(printf '%s' "$RPC_ADD3" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("result",""))' 2>/dev/null)
+sleep 0.3
+RPC_RM=$(rpc_call '{"jsonrpc":"2.0","id":11,"method":"aria2.forceRemove","params":["token:'"$RPC_TOKEN"'","'"$RPC_GID3"'"]}')
+sleep 0.3
+RPC_ST3=$(rpc_call '{"jsonrpc":"2.0","id":12,"method":"aria2.tellStatus","params":["token:'"$RPC_TOKEN"'","'"$RPC_GID3"'"]}')
+if printf '%s' "$RPC_RM" | grep -qF "$RPC_GID3" && printf '%s' "$RPC_ST3" | grep -q '"removed"'; then
+  ok "B-35: forceRemove cancels the download (status removed)"
+else
+  bad "B-35: forceRemove did not mark the download removed ($RPC_RM / $RPC_ST3)"
+fi
+
+# With --enable-rpc absent, --rpc-listen-port binds nothing: the old CLI behaviour is intact.
+kill "$RPC_PID" 2>/dev/null
+RPC_PID=""
+OFF_PORT=$(free_port)
+OFF_DIR="$WORK/rpc-off"
+"$BIN" -q -x 2 -s 2 --rpc-listen-port="$OFF_PORT" -d "$OFF_DIR" \
+  "http://127.0.0.1:$RPC_SRV_PORT/file.bin?delay=0.05" >"$WORK/rpc-off.log" 2>&1 &
+B35_OFF_PID=$!
+sleep 0.6
+if curl -s --max-time 1 -o /dev/null "http://127.0.0.1:$OFF_PORT/jsonrpc"; then
+  bad "B-35: --rpc-listen-port bound a listener without --enable-rpc"
+else
+  ok "B-35: RPC is off by default (--rpc-listen-port alone starts no listener)"
+fi
+wait "$B35_OFF_PID" 2>/dev/null
+expect_code "B-35: a normal download still works next to the RPC flags" 0 $?
+B35_OFF_PID=""
+if [ -f "$OFF_DIR/file.bin" ] && [ "$(shasum -a 256 "$OFF_DIR/file.bin" | cut -d' ' -f1)" = "$RPC_REF" ]; then
+  ok "B-35: that plain download is byte-exact"
+else
+  bad "B-35: the plain download with RPC flags lost its bytes"
 fi
 
 say ""
