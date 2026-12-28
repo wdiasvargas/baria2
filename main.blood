@@ -42,7 +42,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     }
 }
 
-fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     // B-25: --log is opened once before anything transfers, so a path that cannot be written
     // fails the run (exit 9, the write/disk code) instead of quietly losing every record.
     match cfg.log.clone() {
@@ -108,7 +108,7 @@ fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Net, std
 }
 
 /// `-i <FILE>` / `-i -`: read the list, parse it, hand the entries to the queue.
-fn run_batch(source: str, cfg: baria2.cli.Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+fn run_batch(source: str, cfg: baria2.cli.Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     let text: Result<str, ()> = try {
         if source == "-" {
             let bytes = std.sys.Stdio.read_all_bytes(8388608u64)?

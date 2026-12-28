@@ -18,6 +18,39 @@ pub fn percent(bytes: u64, total: u64) -> u64 {
 /// surprises; keys are emitted in a fixed order so a diff of two runs stays readable.
 pub fn json_line(status: str, bytes: u64, total: u64, speed_bps: u64, conns: u64, error: Option<u16>) -> str {
     let b = std.bytes.Bytes.with_capacity(160)
+    body(mut b, status, bytes, total, speed_bps, conns, error)
+    b.push_str("}\n")
+    b.to_str() ?? ""
+}
+
+/// B-20: the same record with a `workers` array of `{"id","bytes","speed"}` rows, so a
+/// supervisor can tell which connection of a multi-connection transfer is the slow one. Fewer
+/// than two rows means there is nothing the aggregate does not already say, and the record keeps
+/// exactly the shape `json_line` writes.
+pub fn json_line_workers(status: str, bytes: u64, total: u64, speed_bps: u64, conns: u64, error: Option<u16>, workers: Vec<(u64, u64, u64)>) -> str {
+    if workers.len() < 2 { return json_line(status, bytes, total, speed_bps, conns, error) }
+    let b = std.bytes.Bytes.with_capacity(200 + workers.len() * 48)
+    body(mut b, status, bytes, total, speed_bps, conns, error)
+    b.push_str(",\"workers\":[")
+    let i: u64 = 0
+    while i < workers.len() {
+        if i > 0 { b.push_byte(44) }
+        b.push_str("{\"id\":")
+        b.push_u64(workers[i].0)
+        b.push_str(",\"bytes\":")
+        b.push_u64(workers[i].1)
+        b.push_str(",\"speed\":")
+        b.push_u64(workers[i].2)
+        b.push_byte(125)
+        i += 1
+    }
+    b.push_str("]}\n")
+    b.to_str() ?? ""
+}
+
+/// Everything up to (not including) the closing brace; both record shapes share it so the key
+/// order can never drift between them.
+fn body(mut b: std.bytes.Bytes, status: str, bytes: u64, total: u64, speed_bps: u64, conns: u64, error: Option<u16>) {
     b.push_str("{\"status\":\"")
     b.push_str(status)
     b.push_str("\",\"bytes\":")
@@ -37,8 +70,6 @@ pub fn json_line(status: str, bytes: u64, total: u64, speed_bps: u64, conns: u64
         }
         .None => {}
     }
-    b.push_str("}\n")
-    b.to_str() ?? ""
 }
 
 /// The human half of a summary record: the same numbers as the JSON line, in the shape the
@@ -79,7 +110,13 @@ pub fn writable(path: str) -> bool needs { std.sys.Fs } {
 /// A summary record: one human line and one JSON object, in one append so two workers' records
 /// can never interleave inside a line.
 pub fn record(path: str, status: str, bytes: u64, total: u64, speed_bps: u64, conns: u64, error: Option<u16>) needs { std.sys.Fs } {
+    record_with(path, status, bytes, total, speed_bps, conns, error, Vec.new())
+}
+
+/// B-20: the same record, plus the per-connection rows in its JSON half when there are two or
+/// more of them. The human line is unchanged: the terminal already shows the detail inline.
+pub fn record_with(path: str, status: str, bytes: u64, total: u64, speed_bps: u64, conns: u64, error: Option<u16>, workers: Vec<(u64, u64, u64)>) needs { std.sys.Fs } {
     // `json_line` carries its own trailing newline; the human line needs one of its own.
-    let text = "${human(status, bytes, total, speed_bps, conns)}\n${json_line(status, bytes, total, speed_bps, conns, error)}"
+    let text = "${human(status, bytes, total, speed_bps, conns)}\n${json_line_workers(status, bytes, total, speed_bps, conns, error, workers)}"
     append(path, text)
 }

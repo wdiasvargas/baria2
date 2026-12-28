@@ -2803,6 +2803,151 @@ else
   bad "B-35: the plain download with RPC flags lost its bytes"
 fi
 
+say "== per-connection progress and a friendly SIGINT (B-20) =="
+# Ctrl-C is a stop, not a crash: the .part and the control file stay behind, the run says how to
+# resume it, and the exit code is the project's incomplete one (7) — the same code a cancelled
+# RPC job and --lowest-speed-limit use — never the shell's 130.
+json_workers() { # log-file min-rows -> "<rows> <bytes>" for the richest workers array
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+path, want = sys.argv[1], int(sys.argv[2])
+best = None
+for line in open(path, encoding="utf-8"):
+    if line.startswith("{"):
+        rec = json.loads(line)
+        if "workers" in rec:
+            best = rec["workers"]
+if best is None:
+    sys.exit("no record carried a workers array")
+if len(best) < want:
+    sys.exit(f"{len(best)} worker row(s), wanted {want}: {best}")
+for row in best:
+    for key in ("id", "bytes", "speed"):
+        if not isinstance(row.get(key), int) or isinstance(row.get(key), bool):
+            sys.exit(f"{key} is not an integer in {row}")
+    if row["bytes"] <= 0:
+        sys.exit(f"a worker row reported no bytes: {row}")
+print(len(best), sum(row["bytes"] for row in best))
+PY
+}
+json_interrupted() { # log-file -> the last record is an error record with code 7
+  python3 - "$1" <<'PY'
+import json, sys
+lines = [l for l in open(sys.argv[1], encoding="utf-8") if l.startswith("{")]
+if not lines:
+    sys.exit("no JSON record")
+rec = json.loads(lines[-1])
+if rec.get("status") != "error" or rec.get("error") != 7:
+    sys.exit(f"not an interrupted record: {rec}")
+PY
+}
+
+B20="$WORK/b20"
+mkdir -p "$B20"
+"$BIN" -x 4 -s 4 -d "$B20" -o f.bin --log="$B20/run.log" \
+  "$BASE/file.bin?delay=0.2" >"$B20/out" 2>"$B20/err" &
+B20_PID=$!
+sleep 2
+kill -INT "$B20_PID" 2>/dev/null
+wait "$B20_PID" 2>/dev/null
+expect_code "B-20: one SIGINT exits with the incomplete code" 7 $?
+if [ -f "$B20/f.bin.part" ] && [ -f "$B20/f.bin.baria2" ]; then
+  ok "B-20: the .part and control file are left behind"
+else
+  bad "B-20: the interrupted run left no resumable state"
+fi
+if grep -q "rerun with -c to resume" "$B20/err"; then
+  ok "B-20: the run says the state is resumable and how to resume it"
+else
+  bad "B-20: the resume hint is missing ($(tail -n 1 "$B20/err"))"
+fi
+if [ -s "$B20/run.log" ] && json_interrupted "$B20/run.log"; then
+  ok "B-20: --log still ends with an interrupted record carrying code 7"
+else
+  bad "B-20: the interrupted log's final record is wrong ($(tail -n 1 "$B20/run.log"))"
+fi
+if B20_ROWS=$(json_workers "$B20/run.log" 2); then
+  ok "B-20: the --log record names each connection (${B20_ROWS%% *} rows, ${B20_ROWS#* } bytes)"
+else
+  bad "B-20: the --log record carried no per-connection rows ($(tail -n 1 "$B20/run.log"))"
+fi
+if tr '\r' '\n' < "$B20/out" | grep -q '#1='; then
+  ok "B-20: the progress line names each connection's rate"
+else
+  bad "B-20: the progress line showed no per-connection detail"
+fi
+if tr '\r' '\n' < "$B20/out" | grep -q 'conns='; then
+  ok "B-20: the aggregate line is kept next to the detail"
+else
+  bad "B-20: the aggregate progress line went missing"
+fi
+
+stats_reset /file.bin
+"$BIN" -q -c -x 4 -s 4 -d "$B20" -o f.bin "$BASE/file.bin?delay=0.2"
+expect_code "B-20: -c resumes after the SIGINT" 0 $?
+cmp_hash "B-20: the resumed file is byte-exact" "$B20/f.bin"
+if [ ! -f "$B20/f.bin.baria2" ]; then ok "B-20: the control file is removed after the resume"; else bad "B-20: the control file survived the resume"; fi
+
+# Uninterrupted runs are untouched: same bytes, same exit code, no leftovers.
+B20OK="$WORK/b20ok"
+mkdir -p "$B20OK"
+"$BIN" -q -x 4 -s 4 -d "$B20OK" -o f.bin --log="$B20OK/run.log" "$BASE/file.bin"
+expect_code "B-20: a normal multi-connection download still exits 0" 0 $?
+cmp_hash "B-20: a normal multi-connection download is byte-exact" "$B20OK/f.bin"
+if [ ! -f "$B20OK/f.bin.baria2" ] && [ ! -f "$B20OK/f.bin.part" ]; then
+  ok "B-20: a normal download leaves no resume state"
+else
+  bad "B-20: a normal download left a .part or control file"
+fi
+if B20OK_ROWS=$(json_workers "$B20OK/run.log" 2) && [ "${B20OK_ROWS#* }" = "$BODY_SIZE" ]; then
+  ok "B-20: the complete record's worker rows add up to $BODY_SIZE bytes"
+else
+  bad "B-20: the complete record's worker rows do not add up ($B20OK_ROWS)"
+fi
+
+# One connection and the aggregate line already says everything: no detail, same record shape.
+B20ONE="$WORK/b20one"
+mkdir -p "$B20ONE"
+"$BIN" -x 1 -s 1 -d "$B20ONE" -o f.bin --log="$B20ONE/run.log" "$BASE/file.bin" >"$B20ONE/out" 2>&1
+expect_code "B-20: a single-connection download exits 0" 0 $?
+if tr '\r' '\n' < "$B20ONE/out" | grep -q '#0='; then
+  bad "B-20: one connection still printed per-connection detail"
+else
+  ok "B-20: one connection keeps the aggregate line only"
+fi
+if tail -n 1 "$B20ONE/run.log" | grep -q '"workers"'; then
+  bad "B-20: a one-connection record grew a workers array"
+else
+  ok "B-20: a one-connection record keeps the B-25 shape"
+fi
+
+# The second SIGINT is the user insisting: the run must be gone, not finishing a slow transfer.
+B20KILL="$WORK/b20kill"
+mkdir -p "$B20KILL"
+"$BIN" -x 4 -s 4 -d "$B20KILL" -o f.bin "$BASE/file.bin?delay=0.5" >/dev/null 2>&1 &
+B20K_PID=$!
+sleep 1.5
+kill -INT "$B20K_PID" 2>/dev/null
+sleep 0.1
+kill -INT "$B20K_PID" 2>/dev/null
+B20K_ALIVE=1
+for _ in $(seq 1 40); do
+  if ! kill -0 "$B20K_PID" 2>/dev/null; then B20K_ALIVE=0; break; fi
+  sleep 0.1
+done
+wait "$B20K_PID" 2>/dev/null
+B20K_CODE=$?
+if [ "$B20K_ALIVE" = 0 ]; then
+  ok "B-20: a second SIGINT ends the run at once"
+else
+  bad "B-20: a second SIGINT left the run alive"
+fi
+if [ "$B20K_CODE" = 130 ] || [ "$B20K_CODE" = 7 ]; then
+  ok "B-20: the second SIGINT leaves with 130 (or 7 if the checkpoint had already finished)"
+else
+  bad "B-20: the second SIGINT exited $B20K_CODE"
+fi
+
 say ""
 say "passed: $PASS   failed: $FAIL"
 [ "$FAIL" -eq 0 ]

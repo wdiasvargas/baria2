@@ -26,10 +26,12 @@ struct Outcome {
 /// Runs one URL end to end and returns its aria2c-compatible exit code, the file it actually
 /// wrote, and whether this run produced that payload (`--checksum` has to hash the renamed
 /// target, not the name the URL implies).
-pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits) -> (u16, Option<str>, bool) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> (u16, Option<str>, bool) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // The plain command line watches nothing, so it gets a board with no reader (B-35).
+    // B-20: Ctrl-C is friendly for a command-line transfer; the watcher is armed inside the
+    // transfer itself, on the thread that forks its workers.
     let board = baria2.progress.new_board()
-    let (code, out) = run_detailed(text, cfg, policy, limits, board, "".clone())
+    let (code, out) = run_detailed(text, cfg, policy, limits, board, "".clone(), true, stop)
     baria2.progress.release_board(move board)
     match out {
         .Some(o) => (code, Option.Some(o.path), o.payload),
@@ -39,15 +41,19 @@ pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, 
 
 /// B-35: the same transfer, with its progress published to a board under `gid` so a JSON-RPC
 /// client can watch it and cancel it. `board` is borrowed: the caller owns the handle.
-pub fn run_tracked(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> (u16, Option<str>, bool) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
-    let (code, out) = run_detailed(text, cfg, policy, limits, board, gid)
+pub fn run_tracked(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> (u16, Option<str>, bool) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    // B-20: the RPC server owns the process's Ctrl-C. A job running inside it must not install a
+    // watcher of its own, or it would swallow the keypress the server is supposed to die on.
+    let stop = baria2.sigint.new_run()
+    let (code, out) = run_detailed(text, cfg, policy, limits, board, gid, false, stop)
+    baria2.sigint.release_run(move stop)
     match out {
         .Some(o) => (code, Option.Some(o.path), o.payload),
         .None => (code, Option.None, false),
     }
 }
 
-fn run_detailed(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> (u16, Option<Outcome>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn run_detailed(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str, friendly: bool, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> (u16, Option<Outcome>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // SOCKS5 in this build tunnels TCP/HTTP only; DHT, udp trackers and peer
     // connections would bypass the proxy, so BitTorrent over any configured
     // proxy is refused (B-15, B-34) instead of silently leaking traffic.
@@ -61,7 +67,7 @@ fn run_detailed(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy,
         std.sys.Stdio.eprintln("baria2: --no-proxy cannot reach an .onion host; it needs a SOCKS5 proxy")
         return (2, Option.None)
     }
-    let outcome: Result<Outcome, baria2.worker.Failure> = try { .Ok(attempt(text, cfg, policy, limits, board, gid)?) } catch {
+    let outcome: Result<Outcome, baria2.worker.Failure> = try { .Ok(attempt(text, cfg, policy, limits, board, gid, friendly, stop)?) } catch {
         baria2.worker.Failure { code, message } => .Err(baria2.worker.failure_public(code, message)),
         std.Malformed { .. } => .Err(baria2.worker.failure_public(3, "malformed URL: ${text}")),
     }
@@ -169,7 +175,7 @@ pub fn retry_from(cfg: baria2.cli.Config) -> baria2.worker.Retry {
 
 /// Drains the command line in batches of `-j` connections.
 /// The plain command line: one entry per URL, global settings.
-pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     let entries: Vec<baria2.batch.Entry> = Vec.with_capacity(cfg.urls.len())
     let i: u64 = 0
     while i < cfg.urls.len() {
@@ -196,7 +202,7 @@ fn socks_refuses_torrent(cfg: baria2.cli.Config, entries: Vec<baria2.batch.Entry
     false
 }
 
-pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     if socks_refuses_torrent(cfg.clone(), entries.clone()) {
         note(cfg, "baria2: a proxy cannot carry BitTorrent (DHT/udp/peers bypass it); refusing this torrent")
         return 2
@@ -222,17 +228,21 @@ pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u1
         ul_overall: if cfg.max_overall_upload > 0 { Option.Some(baria2.limit.make(cfg.max_overall_upload)) } else { Option.None },
         ul_local: Option.None,
     }
+    // B-20: one Ctrl-C stops the queue, not only the transfer that was running when it arrived.
+    let stop_run = baria2.sigint.new_run()
     let worst: u16 = 0
     let start: u64 = 0
     let count = entries.len()
     while start < count {
+        if baria2.sigint.requested(stop_run) { break }
         let stop = std.num.min(start + cfg.max_concurrent, count)
         let codes = Vec.new()
         scope {
             let i = start
             while i < stop {
-                let code = run_entry(entries[i], cfg, policy.clone(), overall)
+                let code = run_entry(entries[i], cfg, policy.clone(), overall, stop_run)
                 codes.push(code)
+                if baria2.sigint.requested(stop_run) { break }
                 i += 1
             }
         }
@@ -245,11 +255,13 @@ pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u1
         start = stop
     }
     baria2.limit.close(move overall)
-    worst
+    let interrupted = baria2.sigint.requested(stop_run)
+    baria2.sigint.release_run(move stop_run)
+    if interrupted { 7 } else { worst }
 }
 
 /// Applies the entry's overrides, then tries its mirrors in order.
-fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, overall: baria2.limit.Limits) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, overall: baria2.limit.Limits, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     let eff = cfg.clone()
     match entry.dir.clone() {
         .Some(d) => eff.dir = d,
@@ -310,10 +322,16 @@ fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.n
     let code: u16 = 0
     let i: u64 = 0
     while i < entry.urls.len() {
+        // B-20: an interrupted transfer does not try its next mirror, and an interrupted queue
+        // does not start another entry.
+        if baria2.sigint.requested(stop) {
+            if code == 0 { code = 7 }
+            break
+        }
         if i > 0 && !eff.quiet {
             note(eff, "baria2: trying mirror ${i + 1}/${entry.urls.len()}")
         }
-        let (c, placed, produced) = run_one(entry.urls[i].clone(), eff, policy.clone(), limits)
+        let (c, placed, produced) = run_one(entry.urls[i].clone(), eff, policy.clone(), limits, stop)
         if c == 0 {
             baria2.limit.close(move limits)
             let code = check_output(placed.clone(), entry.urls[i].clone(), eff.clone(), entry.checksum.clone())
@@ -449,7 +467,10 @@ pub fn effective_ua(cfg: baria2.cli.Config) -> str {
     }
 }
 
-fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {
+fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str, friendly: bool, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {
+    // B-20: the friendly Ctrl-C is installed by the transfer's own poll loop, once the `.part`
+    // and the control file exist to save. A keypress during the probe or the dial before that
+    // keeps its default meaning: the process dies at once and there is nothing to resume yet.
     let u = baria2.url.parse(text)?
     let creds = baria2.auth.for_url(cfg.clone(), u.host.clone())
     let headers = cfg.headers.clone()
@@ -499,10 +520,10 @@ fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limi
     let saved = resume_state(p, cfg.resume, meta.total, meta.etag.clone(), meta.last_modified.clone())
     let placed = p.target.clone()
     if meta.ranges && have_length && total > 0 {
-        segmented(u, p, meta, total, saved, cfg, policy, limits, creds.clone(), retry, board, gid)?
+        segmented(u, p, meta, total, saved, cfg, policy, limits, creds.clone(), retry, board, gid, friendly, stop)?
         return Outcome { path: placed, payload: true }
     }
-    streamed(u, p, meta, total, have_length, saved, cfg, policy, limits, creds, retry, board, gid)?
+    streamed(u, p, meta, total, have_length, saved, cfg, policy, limits, creds, retry, board, gid, friendly, stop)?
     Outcome { path: placed, payload: true }
 }
 
@@ -621,7 +642,9 @@ fn segmented(
     retry: baria2.worker.Retry,
     board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>,
     gid: str,
-) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { baria2.worker.Failure } {
+    friendly: bool,
+    stop: std.sync.Shared<std.sync.Mutex<bool>>,
+) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { baria2.worker.Failure } {
     // Many small work units over a fixed pool (B-03): a connection that ends a unit takes
     // the next one from the queue, so a fast connection does more of the file and a
     // connection the server throttles holds only its own unit. A resumed run keeps the
@@ -653,6 +676,12 @@ fn segmented(
     let ua = effective_ua(cfg.clone())
     prepare_part(p.part, total, resumed)?
 
+    // B-20: from here to the end of the poll loop a Ctrl-C is a friendly interrupt. The watcher
+    // is opened on this thread *before* the workers are forked — on Linux a watched signal is
+    // blocked per thread, so a worker spawned first would still die on the keypress — and it is
+    // spent as soon as the loop leaves, which gives a second Ctrl-C back to the kernel.
+    let watch: Option<std.sys.SignalWatcher> = if friendly { baria2.sigint.arm() } else { Option.None }
+
     let base = std.sync.Shared.new_mutex(baria2.progress.new_counters())
     let seg_base = std.sync.Shared.new_mutex(segments.clone())
     let dig_base = std.sync.Shared.new_mutex(known)
@@ -679,7 +708,7 @@ fn segmented(
                 let rt = retry.clone()
                 let bd = board.share()
                 let g = gid.clone()
-                bridge(part, url, counters, segs, q, nseg, errs, tls, limits, h, uas, creds_task, rt, bd, g)
+                bridge(part, url, k, counters, segs, q, nseg, errs, tls, limits, h, uas, creds_task, rt, bd, g)
                 std.sync.Shared.release_mutex(move bd)
             })
             k += 1
@@ -695,10 +724,18 @@ fn segmented(
         let sum_ns = started
         let sum_bytes = 0
         while true {
-            let snap = baria2.progress.read(base)
-            stopped = baria2.progress.board_cancelled(board, gid)
-            if snap.failed != 0 || snap.segs >= nseg || stopped { break }
+            // B-20: the first Ctrl-C asks the workers to stop; they leave at their next chunk or
+            // unit boundary, so the sidecar this loop keeps writing stays truthful.
+            if baria2.sigint.fired(watch) {
+                baria2.progress.request_stop(base)
+                baria2.sigint.request(stop)
+            }
             let now = std.perf.now_ns()
+            // B-20: per-connection rates are measured over the render window, not over one chunk.
+            baria2.progress.sample(base, now)
+            let snap = baria2.progress.read(base)
+            stopped = baria2.progress.board_cancelled(board, gid) || snap.stop
+            if snap.failed != 0 || snap.segs >= nseg || stopped { break }
             let elapsed = if now > last_ns { now - last_ns } else { 1 }
             let speed = (snap.bytes - last_bytes) * 1000000000 / elapsed
             baria2.progress.board_update(board, gid, snap.bytes, total, speed, snap.conns)
@@ -707,7 +744,7 @@ fn segmented(
             let due = last_render == 0 || now - last_render >= 120000000
             if due {
                 if !cfg.quiet {
-                    out("\r${baria2.progress.render(snap.bytes, total, speed, snap.conns)}")
+                    out("\r${baria2.progress.render_detail(snap.bytes, total, speed, snap.conns, snap.per)}")
                 }
                 last_ns = now
                 last_render = now
@@ -722,7 +759,7 @@ fn segmented(
                 if last_summary == 0 || now - last_summary >= every {
                     let span = if now > sum_ns { now - sum_ns } else { 1 }
                     let rate = (snap.bytes - sum_bytes) * 1000000000 / span
-                    log_record(cfg, "active", snap.bytes, total, rate, snap.conns, Option.None)
+                    log_record(cfg, "active", snap.bytes, total, rate, snap.conns, Option.None, snap.per)
                     last_summary = now
                     sum_ns = now
                     sum_bytes = snap.bytes
@@ -730,11 +767,28 @@ fn segmented(
             }
             let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(15))?) } catch { _ => .Ok(()) }
         }
-        join_all(tasks)
+        join_all_watched(tasks, watch, base)
         (baria2.progress.read(base), read_errors(err_base))
     }
+    baria2.sigint.disarm(move watch)
     let snap = summary.0
     let failures = summary.1
+
+    // B-20: the first Ctrl-C. The loop has already checkpointed (and the workers stopped at
+    // their boundary), so what is on disk is exactly what `-c` can resume from: say so and
+    // leave with the project's incomplete code (7) — the same code `--lowest-speed-limit` and
+    // the RPC cancel use for a transfer that did not finish.
+    if snap.stop {
+        checkpoint(p, total, meta, seg_base, dig_base)
+        std.sync.Shared.release_mutex(move base)
+        std.sync.Shared.release_mutex(move seg_base)
+        std.sync.Shared.release_mutex(move dig_base)
+        std.sync.Shared.release_mutex(move queue_base)
+        std.sync.Shared.release_mutex(move err_base)
+        if !cfg.quiet { out("\n") }
+        log_record(cfg, "error", snap.bytes, total, 0, snap.conns, Option.Some(7), baria2.progress.settled(snap.per))
+        fail baria2.worker.failure_public(7, "interrupted; the .part and control file are kept — rerun with -c to resume")
+    }
 
     // B-35: a cancel from the RPC server ends the run where it is; nothing is finalized, and
     // the `.part` plus its sidecar stay on disk exactly as an interrupted run leaves them.
@@ -757,10 +811,11 @@ fn segmented(
         std.sync.Shared.release_mutex(move err_base)
         if !cfg.quiet { out("\n") }
         let code = snap.failed.to_u16()
-        log_record(cfg, "error", snap.bytes, total, 0, snap.conns, Option.Some(code))
+        log_record(cfg, "error", snap.bytes, total, 0, snap.conns, Option.Some(code), baria2.progress.settled(snap.per))
         fail first_failure(failures, code)
     }
 
+    let rows = baria2.progress.settled(snap.per)
     std.sync.Shared.release_mutex(move base)
     std.sync.Shared.release_mutex(move seg_base)
     std.sync.Shared.release_mutex(move dig_base)
@@ -770,9 +825,9 @@ fn segmented(
         out("\r${baria2.progress.render(total, total, 0, 0)}\n")
     }
     match finalize(p, total, cfg, meta) {
-        .Ok(_) => log_record(cfg, "complete", total, total, 0, 0, Option.None),
+        .Ok(_) => log_record(cfg, "complete", total, total, 0, 0, Option.None, rows),
         .Err(f) => {
-            log_record(cfg, "error", snap.bytes, total, 0, snap.conns, Option.Some(f.code))
+            log_record(cfg, "error", snap.bytes, total, 0, snap.conns, Option.Some(f.code), rows)
             fail f
         }
     }
@@ -829,11 +884,16 @@ fn streamed(
     retry: baria2.worker.Retry,
     board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>,
     gid: str,
-) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { baria2.worker.Failure } {
+    friendly: bool,
+    stop: std.sync.Shared<std.sync.Mutex<bool>>,
+) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { baria2.worker.Failure } {
     let part_bytes = size_of(p.part) ?? { 0 }
     let start_at = if saved.is_some() { part_bytes } else { 0 }
     let headers = cfg.headers.clone()
     let ua = effective_ua(cfg.clone())
+    // B-20: the watcher is opened before the stream worker is forked, for the same reason as
+    // the segmented path; `disarm` after the loop hands a second Ctrl-C back to the kernel.
+    let watch: Option<std.sys.SignalWatcher> = if friendly { baria2.sigint.arm() } else { Option.None }
     let base = std.sync.Shared.new_mutex(baria2.progress.new_counters())
     let err_base = std.sync.Shared.new_mutex(Vec.new())
     let started = std.perf.now_ns()
@@ -850,7 +910,7 @@ fn streamed(
             let d1 = baria2.limit.take(limits.dl_overall)
             let d2 = baria2.limit.take(limits.dl_local)
             let rt = retry.clone()
-            let r = baria2.worker.download_stream(part, url, start_at, meta.total, counters, tls, d1, d2, headers.clone(), ua.clone(), creds.clone(), rt)
+            let r = baria2.worker.download_stream(part, url, start_at, meta.total, 0, counters, tls, d1, d2, headers.clone(), ua.clone(), creds.clone(), rt)
             match r {
                 .Ok(_) => baria2.progress.finish_segment(counters)
                 .Err(f) => {
@@ -869,10 +929,15 @@ fn streamed(
         let sum_ns = started
         let sum_bytes = 0
         while true {
-            let snap = baria2.progress.read(base)
-            stopped = baria2.progress.board_cancelled(board, gid)
-            if snap.failed != 0 || snap.segs >= 1 || stopped { break }
+            if baria2.sigint.fired(watch) {
+                baria2.progress.request_stop(base)
+                baria2.sigint.request(stop)
+            }
             let now = std.perf.now_ns()
+            baria2.progress.sample(base, now)
+            let snap = baria2.progress.read(base)
+            stopped = baria2.progress.board_cancelled(board, gid) || snap.stop
+            if snap.failed != 0 || snap.segs >= 1 || stopped { break }
             let elapsed = if now > last_ns { now - last_ns } else { 1 }
             let speed = (snap.bytes - last_bytes) * 1000000000 / elapsed
             baria2.progress.board_update(board, gid, start_at + snap.bytes, if have_length { total } else { 0 }, speed, 1)
@@ -896,7 +961,7 @@ fn streamed(
                 if last_summary == 0 || now - last_summary >= every {
                     let span = if now > sum_ns { now - sum_ns } else { 1 }
                     let rate = (snap.bytes - sum_bytes) * 1000000000 / span
-                    log_record(cfg, "active", start_at + snap.bytes, total, rate, 1, Option.None)
+                    log_record(cfg, "active", start_at + snap.bytes, total, rate, 1, Option.None, snap.per)
                     last_summary = now
                     sum_ns = now
                     sum_bytes = snap.bytes
@@ -904,11 +969,29 @@ fn streamed(
             }
             let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(15))?) } catch { _ => .Ok(()) }
         }
-        join_all(tasks)
+        join_all_watched(tasks, watch, base)
         (baria2.progress.read(base), read_errors(err_base))
     }
+    baria2.sigint.disarm(move watch)
     let snap = summary.0
     let failures = summary.1
+
+    // B-20: the first Ctrl-C keeps what is on disk and says how to resume it; the stream's
+    // single-segment control file is written here, exactly like the cancel path does.
+    if snap.stop {
+        if have_length {
+            let done = std.num.min(total, start_at + snap.bytes)
+            let segs = Vec.new()
+            segs.push(baria2.segment.Segment { index: 0, start: 0, end: total - 1, done })
+            let text = baria2.segment.encode(total, meta.etag.clone(), meta.last_modified.clone(), segs.view_of())
+            persist(p.state, text)
+        }
+        std.sync.Shared.release_mutex(move base)
+        std.sync.Shared.release_mutex(move err_base)
+        if !cfg.quiet { out("\n") }
+        log_record(cfg, "error", start_at + snap.bytes, total, 0, 1, Option.Some(7), baria2.progress.settled(snap.per))
+        fail baria2.worker.failure_public(7, "interrupted; the .part and control file are kept — rerun with -c to resume")
+    }
 
     // B-35: cancelled from the RPC server — the stream worker is already joined and the
     // `.part` stays where it is, like any interrupted run.
@@ -938,9 +1021,10 @@ fn streamed(
         }
         if !cfg.quiet { out("\n") }
         let code = snap.failed.to_u16()
-        log_record(cfg, "error", start_at + snap.bytes, total, 0, 1, Option.Some(code))
+        log_record(cfg, "error", start_at + snap.bytes, total, 0, 1, Option.Some(code), baria2.progress.settled(snap.per))
         fail first_failure(failures, code)
     }
+    let rows = baria2.progress.settled(snap.per)
     std.sync.Shared.release_mutex(move base)
     std.sync.Shared.release_mutex(move err_base)
     // Without a declared length the finished file is the only source of truth.
@@ -949,9 +1033,9 @@ fn streamed(
         out("\r${baria2.progress.render(real_total, real_total, 0, 0)}\n")
     }
     match finalize(p, real_total, cfg, meta) {
-        .Ok(_) => log_record(cfg, "complete", real_total, real_total, 0, 0, Option.None),
+        .Ok(_) => log_record(cfg, "complete", real_total, real_total, 0, 0, Option.None, rows),
         .Err(f) => {
-            log_record(cfg, "error", start_at + snap.bytes, real_total, 0, 1, Option.Some(f.code))
+            log_record(cfg, "error", start_at + snap.bytes, real_total, 0, 1, Option.Some(f.code), rows)
             fail f
         }
     }
@@ -977,6 +1061,7 @@ fn size_of(path: str) -> Option<u64> needs { std.sys.Fs } {
 fn bridge(
     part: str,
     u: baria2.url.Url,
+    id: u64,
     move counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>,
     move segs: std.sync.Shared<std.sync.Mutex<Vec<baria2.segment.Segment>>>,
     move queue: std.sync.Shared<std.sync.Mutex<u64>>,
@@ -992,10 +1077,14 @@ fn bridge(
     gid: str,
 ) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let conn: Option<http.Socket> = Option.None
+    // B-20: one row per worker for as long as the worker lives, so the progress line and the
+    // --log record can show which connection is slow instead of only the sum of all of them.
+    baria2.progress.conn_begin(counters, id)
     while true {
         // B-35: a removed download stops at the next work-unit boundary instead of pulling
-        // another unit the server is about to throw away.
-        if baria2.progress.board_cancelled(board, gid) { break }
+        // another unit the server is about to throw away. B-20: the same boundary is where a
+        // Ctrl-C ends this worker.
+        if baria2.progress.board_cancelled(board, gid) || baria2.progress.stop_requested(counters) { break }
         let idx = std.sync.Shared.with_mutex(queue, { mut c => {
             let v = c
             c += 1
@@ -1005,7 +1094,7 @@ fn bridge(
         let seg = segment_at(segs, idx) ?? { break }
         let d1 = baria2.limit.take(limits.dl_overall)
         let d2 = baria2.limit.take(limits.dl_local)
-        let out = baria2.worker.download_segment(part, u, seg, counters, segs, policy.clone(), d1, d2, headers.clone(), ua.clone(), creds.clone(), retry.clone(), move conn)
+        let out = baria2.worker.download_segment(part, u, seg, id, counters, segs, policy.clone(), d1, d2, headers.clone(), ua.clone(), creds.clone(), retry.clone(), move conn)
         conn = out.reuse
         match out.outcome {
             .Ok(_) => {}
@@ -1017,6 +1106,7 @@ fn bridge(
         }
     }
     // One connection served every segment this worker pulled (B-02).
+    baria2.progress.conn_end(counters, id)
     baria2.net.close_optional(move conn)
     std.sync.Shared.release_mutex(move segs)
     std.sync.Shared.release_mutex(move queue)
@@ -1039,6 +1129,20 @@ pub fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { 
     std.Vec.drain_with(move tasks, { move t => { let _ = std.tasks.Task.join_ok(move t) } })
 }
 
+/// Joins every worker. B-20: the Ctrl-C watcher stays armed while they wind down — the first
+/// keypress is the graceful stop, a second one is the user insisting, and that one leaves at
+/// once instead of waiting for a worker blocked on a slow read.
+fn join_all_watched(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>, watch: Option<std.sys.SignalWatcher>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>) needs { std.tasks.Tasks, std.sys.Signals, std.sys.Process } {
+    std.Vec.drain_with(move tasks, { move t => {
+        if baria2.sigint.fired(watch) {
+            if baria2.progress.stop_requested(counters) { baria2.sigint.bail() }
+            baria2.progress.request_stop(counters)
+        }
+        let _ = std.tasks.Task.join_ok(move t)
+        if baria2.progress.stop_requested(counters) && baria2.sigint.fired(watch) { baria2.sigint.bail() }
+    } })
+}
+
 /// Progress output: a failing stdout must never fail the download itself.
 pub fn out(s: str) needs { std.sys.Stdio } {
     let r: Result<(), ()> = try { .Ok(std.sys.Stdio.write_out(s)?) } catch { _ => .Err(()) }
@@ -1059,9 +1163,18 @@ fn note(cfg: baria2.cli.Config, line: str) needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 /// B-25: one summary record (human line + JSON object) in the log; a no-op without `--log`.
-fn log_record(cfg: baria2.cli.Config, status: str, bytes: u64, total: u64, speed: u64, conns: u64, error: Option<u16>) needs { std.sys.Fs } {
+/// B-20: the JSON half carries the per-connection rows when there are two or more of them.
+fn log_record(cfg: baria2.cli.Config, status: str, bytes: u64, total: u64, speed: u64, conns: u64, error: Option<u16>, per: Vec<baria2.progress.ConnStat>) needs { std.sys.Fs } {
     match cfg.log.clone() {
-        .Some(path) => baria2.runlog.record(path, status, bytes, total, speed, conns, error),
+        .Some(path) => {
+            let rows: Vec<(u64, u64, u64)> = Vec.with_capacity(per.len())
+            let i: u64 = 0
+            while i < per.len() {
+                rows.push((per[i].id, per[i].bytes, per[i].speed))
+                i += 1
+            }
+            baria2.runlog.record_with(path, status, bytes, total, speed, conns, error, rows)
+        }
         .None => {}
     }
 }

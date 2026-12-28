@@ -1,5 +1,17 @@
 namespace baria2.progress
 
+/// B-20: one row per worker, so a multi-connection transfer can say which connection is
+/// slow instead of only how fast the sum is. `speed` is filled by `sample`, which the
+/// renderer calls every frame; the bytes themselves are updated by the worker on every
+/// chunk it reads.
+pub struct ConnStat {
+    pub id: u64,
+    pub bytes: u64,
+    pub speed: u64,
+    pub mark_bytes: u64,
+    pub mark_ns: u64,
+}
+
 /// Counters guarded by one mutex: updates happen once per socket chunk and readers only
 /// need a consistent snapshot for rendering and for the control file.
 pub struct Counters {
@@ -7,6 +19,11 @@ pub struct Counters {
     pub segs: u64,
     pub conns: u64,
     pub failed: u64,
+    /// B-20: the first Ctrl-C sets this; the workers stop at their next check and the poll
+    /// loop leaves with the `.part` and the control file in place.
+    pub stop: bool,
+    /// B-20: per-connection rows. Empty for the paths that do not report the detail.
+    pub per: Vec<ConnStat>,
 }
 
 pub struct Progress {
@@ -14,11 +31,95 @@ pub struct Progress {
 }
 
 pub fn new_counters() -> Counters {
-    Counters { bytes: 0, segs: 0, conns: 0, failed: 0 }
+    Counters { bytes: 0, segs: 0, conns: 0, failed: 0, stop: false, per: Vec.new() }
 }
 
 pub fn new_progress() -> Progress {
-    Progress { state: std.sync.Shared.new_mutex(Counters { bytes: 0, segs: 0, conns: 0, failed: 0 }) }
+    Progress { state: std.sync.Shared.new_mutex(new_counters()) }
+}
+
+pub fn request_stop(h: std.sync.Shared<std.sync.Mutex<Counters>>) {
+    std.sync.Shared.with_mutex(h, { mut c => { c.stop = true } })
+}
+
+pub fn stop_requested(h: std.sync.Shared<std.sync.Mutex<Counters>>) -> bool {
+    std.sync.Shared.with_mutex(h, { c => c.stop })
+}
+
+/// Registers a worker's row before it starts moving bytes.
+pub fn conn_begin(h: std.sync.Shared<std.sync.Mutex<Counters>>, id: u64) {
+    let now = std.perf.now_ns()
+    std.sync.Shared.with_mutex(h, { mut c => {
+        let i: u64 = 0
+        while i < c.per.len() {
+            if c.per[i].id == id {
+                c.per[i].bytes = 0
+                c.per[i].speed = 0
+                c.per[i].mark_bytes = 0
+                c.per[i].mark_ns = now
+                return
+            }
+            i += 1
+        }
+        c.per.push(ConnStat { id, bytes: 0, speed: 0, mark_bytes: 0, mark_ns: now })
+    } })
+}
+
+/// A finished worker reports no speed: the row stays for the final record, the line does not
+/// keep claiming bytes per second for a connection that is gone.
+pub fn conn_end(h: std.sync.Shared<std.sync.Mutex<Counters>>, id: u64) {
+    std.sync.Shared.with_mutex(h, { mut c => {
+        let i: u64 = 0
+        while i < c.per.len() {
+            if c.per[i].id == id { c.per[i].speed = 0 }
+            i += 1
+        }
+    } })
+}
+
+/// B-20: the same update as `add_bytes`, plus the worker's own row. Called once per socket
+/// chunk, so the aggregate and the per-connection numbers can never disagree.
+pub fn add_worker_bytes(h: std.sync.Shared<std.sync.Mutex<Counters>>, id: u64, n: u64) {
+    if n == 0 { return }
+    std.sync.Shared.with_mutex(h, { mut c => {
+        c.bytes += n
+        let i: u64 = 0
+        while i < c.per.len() {
+            if c.per[i].id == id { c.per[i].bytes += n }
+            i += 1
+        }
+    } })
+}
+
+/// Recomputes each row's speed over the window since its last sample. The renderer calls it,
+/// so the number a terminal shows is measured over half a second of transfer rather than over
+/// one burst of chunks (a server that sleeps between reads would otherwise flap between full
+/// speed and zero).
+pub fn sample(h: std.sync.Shared<std.sync.Mutex<Counters>>, now: u64) {
+    std.sync.Shared.with_mutex(h, { mut c => {
+        let i: u64 = 0
+        while i < c.per.len() {
+            let span = now - c.per[i].mark_ns
+            if span >= 500000000 {
+                let moved = c.per[i].bytes - c.per[i].mark_bytes
+                c.per[i].speed = moved * 1000000000 / span
+                c.per[i].mark_bytes = c.per[i].bytes
+                c.per[i].mark_ns = now
+            }
+            i += 1
+        }
+    } })
+}
+
+/// Rows with the speed zeroed, for a record that describes a transfer that is over.
+pub fn settled(per: Vec<ConnStat>) -> Vec<ConnStat> {
+    let out = Vec.with_capacity(per.len())
+    let i: u64 = 0
+    while i < per.len() {
+        out.push(ConnStat { id: per[i].id, bytes: per[i].bytes, speed: 0, mark_bytes: per[i].bytes, mark_ns: per[i].mark_ns })
+        i += 1
+    }
+    out
 }
 
 pub fn release(move p: Progress) {
@@ -51,7 +152,7 @@ pub fn fail_with(h: std.sync.Shared<std.sync.Mutex<Counters>>, code: u64) {
 }
 
 pub fn read(h: std.sync.Shared<std.sync.Mutex<Counters>>) -> Counters {
-    std.sync.Shared.with_mutex(h, { c => Counters { bytes: c.bytes, segs: c.segs, conns: c.conns, failed: c.failed } })
+    std.sync.Shared.with_mutex(h, { c => Counters { bytes: c.bytes, segs: c.segs, conns: c.conns, failed: c.failed, stop: c.stop, per: c.per.clone() } })
 }
 
 // B-35: a download can run on behalf of the JSON-RPC server, which has to answer `tellStatus`
@@ -176,7 +277,7 @@ pub fn board_snapshot(board: std.sync.Shared<std.sync.Mutex<Vec<Job>>>) -> Vec<J
 }
 
 pub fn snapshot(p: Progress) -> Counters {
-    std.sync.Shared.with_mutex(p.state, { c => Counters { bytes: c.bytes, segs: c.segs, conns: c.conns, failed: c.failed } })
+    std.sync.Shared.with_mutex(p.state, { c => Counters { bytes: c.bytes, segs: c.segs, conns: c.conns, failed: c.failed, stop: c.stop, per: c.per.clone() } })
 }
 
 /// Fixed-width progress line: bar, percent, done/total, speed, live connections.
@@ -204,6 +305,41 @@ pub fn render(done: u64, total: u64, speed_bps: u64, live: u64) -> str {
     b.push_str("/s  conns=")
     b.push_u64(live)
     b.to_str() ?? ""
+}
+
+/// B-20: the aggregate line plus, when two or more connections have moved bytes, each one's
+/// current rate. With one connection the aggregate already says everything, so the line stays
+/// exactly as it was.
+pub fn render_detail(done: u64, total: u64, speed_bps: u64, live: u64, per: Vec<ConnStat>) -> str {
+    let base = render(done, total, speed_bps, live)
+    let more = detail(per)
+    if more.len() == 0 { return base }
+    "${base}${more}"
+}
+
+/// `  #0=1.2 MiB/s  #1=3.4 MiB/s` for every connection that has moved bytes, or "" when there
+/// are fewer than two of them (`#0=` alone would just repeat the aggregate).
+pub fn detail(per: Vec<ConnStat>) -> str {
+    let shown: u64 = 0
+    let i: u64 = 0
+    while i < per.len() {
+        if per[i].bytes > 0 { shown += 1 }
+        i += 1
+    }
+    if shown < 2 { return "".clone() }
+    let b = std.bytes.Bytes.with_capacity(per.len() * 20 + 8)
+    let j: u64 = 0
+    while j < per.len() {
+        if per[j].bytes > 0 {
+            b.push_str("  #")
+            b.push_u64(per[j].id)
+            b.push_str("=")
+            b.push_str(scale(per[j].speed))
+            b.push_str("/s")
+        }
+        j += 1
+    }
+    b.to_str() ?? { "".clone() }
 }
 
 pub fn scale(n: u64) -> str {
