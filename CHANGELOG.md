@@ -25,6 +25,9 @@ phase lands with tests that prove the behaviour end to end.
   socket and reconnect. Upload benchmark: 571/572/568 -> 561/801/798 MiB/s at concurrency 1/2/4;
   downloads drop from 17 to 5 TCP connections for 8 ranges over 2 workers (plain and TLS).
   14 new suite cases (192 total).
+- B-19: CI matrix now runs on `ubuntu-latest` and `ubuntu-24.04-arm`; both jobs are green
+  (ARM64 2m56s, x86_64 3m05s). Windows is not possible yet: the Blood installer publishes only
+  macos-arm64, linux-x86_64 and linux-arm64.
 
 ## [0.17.0] - 2026-12-27
 

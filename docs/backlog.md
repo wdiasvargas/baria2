@@ -124,8 +124,13 @@ instead of leaving "Tor is slow" as the whole story.
 (`256` MiB, `1,8` connections, `7` runs) and the CSV/JSON artifacts are retained for 90 days, so
 each run can be compared with the previous one. The bench command itself was verified locally.
 
-### B-19 — Windows and ARM Linux in CI (P2, M)
+### B-19 — Windows and ARM Linux in CI (P2, M) — PARTIAL (ARM done; Windows blocked)
 CI is `ubuntu-latest` x86-64 only; the toolchain claims other targets and nobody checks them.
+
+Status: the CI matrix now includes `ubuntu-24.04-arm` next to `ubuntu-latest`; both jobs pass
+(ARM64 2m56s, x86_64 3m05s on the same suite). Windows is blocked by the toolchain, not by the
+workflow: the official Blood installer supports only macos-arm64, linux-x86_64 and linux-arm64
+and exits for any other platform. The Windows job can be added when Blood ships a Windows build.
 
 ### B-20 — Per-connection progress and a friendly SIGINT (P2, S)
 One aggregate line today, and Ctrl-C kills the process without saying whether the state on disk is
