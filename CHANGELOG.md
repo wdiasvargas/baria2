@@ -164,6 +164,12 @@ phase lands with tests that prove the behaviour end to end.
   refused. The download reports `Outcome.follow` and `run_entry` (which owns Env) follows it; an
   RPC job refuses with the file saved. `--follow-metalink=true` exits 2, `=false` is accepted. 24
   suite checks (577 total).
+- B-21: streaming md5 — new `src/md5.blood` implements RFC 1321 incrementally (`State` with
+  a,b,c,d,total,fill,buf[64], update/finish/hex, 32-bit wrap arithmetic, correct 0x80+length
+  padding across two blocks); unit tests match `std.crypto.md5` for every length 0..255 and a 3 MiB
+  body fed at cuts of 1..1048576 bytes, plus the RFC vectors. `checksum.blood` hashes md5 through it
+  in the same 1 MiB loop as sha-1/sha-256, so the 512 MiB refusal and read-whole path are gone; a
+  600 MiB sparse file verifies (and a wrong digest exits 32). 11 suite checks (609 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

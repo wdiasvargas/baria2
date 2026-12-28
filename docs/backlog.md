@@ -188,9 +188,16 @@ registers `{id,bytes,speed}` sampled every ~500 ms: the human line appends `#0=�
 two or more connections moved bytes (aggregate kept, single connection unchanged), and the `--log`
 record gains a `workers` array with 2+ rows, keeping the exact B-25 shape otherwise.
 
-### B-21 — Streaming `md5` (P2, M)
-`--checksum=md5` reads the file whole and refuses anything over 512 MiB. `sha-1`/`sha-256` already
-stream in 1 MiB chunks; md5 needs the same treatment or should be dropped honestly.
+### B-21 — Streaming `md5` (P2, M) — DONE
+
+`src/md5.blood` is an incremental RFC 1321 implementation: `State` holds a,b,c,d, the total length,
+the fill and a 64-byte buffer; `update`/`finish`/`hex` use 32-bit wrap arithmetic, the standard K/ROT
+tables and correct 0x80+length padding, including the two-block case when the message lands at
+56..63 mod 64. Unit tests match `std.crypto.md5` for every length 0..255 and for a 3 MiB+37 body fed
+at cuts of 1, 63, 64, 65, 1000, 65537 and 1048576 bytes, plus the RFC vectors. `checksum.blood`
+hashes md5 through this state in the same 1 MiB `read_chunk` loop as sha-1/sha-256; the
+`MD5_MAX_BYTES`/`read_whole` 512 MiB refusal is gone. The suite verifies a 600 MiB sparse file in
+about a second (wrong digest → exit 32), plus sha-256/sha-1 regressions.
 
 ## Portable from aria2
 
