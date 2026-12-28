@@ -677,15 +677,58 @@ pub fn run_magnet(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolic
     }
 
     let limit = std.num.min(peers.len(), 12)
-    let meta = fetch_metadata(peers, limit, link.info_hash, peer_id, link.trackers.clone(), cfg.quiet)
-    let resolved = match meta {
-        .Ok(m) => m,
+    let fetched = fetch_metadata(peers, limit, link.info_hash, peer_id, link.trackers.clone(), cfg.quiet)
+    let resolved = match fetched {
+        .Ok(found) => found,
         .Err(e) => {
             std.sys.Stdio.eprintln("baria2: ${e.why}")
             return 7u16
         }
     }
-    run_meta(resolved, cfg, policy)
+    let (meta, info_raw) = resolved
+
+    // B-28: the info dictionary is a product of its own. `--bt-metadata-only` stops here —
+    // no payload piece is requested and no payload file is created — while
+    // `--bt-save-metadata` caches the metainfo and lets the download continue.
+    if cfg.bt_save_metadata || cfg.bt_metadata_only {
+        match save_metadata(meta.clone(), info_raw, cfg.dir.clone(), cfg.out.clone()) {
+            .Ok(path) => {
+                if !cfg.quiet { std.sys.Stdio.eprintln("baria2: metadata saved to ${path}") }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("baria2: ${e.why}")
+                return 9u16
+            }
+        }
+    }
+    if cfg.bt_metadata_only {
+        if !cfg.quiet {
+            std.sys.Stdio.eprintln("baria2: metadata only: ${meta.info.files.len()} file(s), ${baria2.progress.scale(meta.info.total_length)} — nothing else requested")
+        }
+        return 0u16
+    }
+    run_meta(meta, cfg, policy)
+}
+
+/// Writes a magnet's metainfo as a `.torrent`: `<infohash>.torrent` under `dir`, or `out`
+/// when the user named one. Returns the path written.
+fn save_metadata(meta: baria2.torrent.Meta, info_raw: Vec<u8>, dir: str, out: Option<str>) -> Result<str, EngineError> needs { std.sys.Fs } {
+    let made: Result<(), ()> = try { .Ok(std.sys.Fs.make_dir_all(dir.clone())?) } catch { _ => .Err(()) }
+    match made {
+        .Ok(_) => {}
+        .Err(_) => return .Err(bad("cannot create ${dir}")),
+    }
+    let name = match out {
+        .Some(n) => n,
+        .None => "${baria2.torrent.hex_hash(meta.info_hash)}.torrent",
+    }
+    let path = std.path.join(dir, name)
+    let bytes = baria2.torrent.to_torrent(meta, info_raw)
+    let wrote: Result<(), ()> = try { .Ok(std.sys.Fs.write(path.clone(), bytes)?) } catch { _ => .Err(()) }
+    match wrote {
+        .Ok(_) => .Ok(path),
+        .Err(_) => .Err(bad("cannot write ${path}")),
+    }
 }
 
 /// Bootstraps and runs the iterative `get_peers`; the DHT socket is closed before returning.
@@ -699,8 +742,9 @@ fn look_up_dht(move d: baria2.dht.Dht, info_hash: [u8; 20], bootstrap: Option<st
 }
 
 /// Metadata from the first peer that answers: several peers are tried at once, since a
-/// magnet often lists peers that are dead, choked, or do not speak ut_metadata.
-fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 20], peer_id: [u8; 20], move trackers: Vec<str>, quiet: bool) -> Result<baria2.torrent.Meta, baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+/// magnet often lists peers that are dead, choked, or do not speak ut_metadata. The raw
+/// info dictionary is returned with the parsed metainfo so it can be re-published verbatim.
+fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 20], peer_id: [u8; 20], move trackers: Vec<str>, quiet: bool) -> Result<(baria2.torrent.Meta, Vec<u8>), baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let slot = std.sync.Shared.new_mutex<Option<Vec<u8>>>(Option.None)
     let last = std.sync.Shared.new_mutex<str>("no peer served the metadata")
     // Magnet peers are frequently behind NAT, so try them in waves instead of one by one.
@@ -756,9 +800,9 @@ fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 2
 
     match taken {
         .Some(raw) => {
-            let built = baria2.torrent.from_info(raw, info_hash, trackers)
+            let built = baria2.torrent.from_info(raw.clone(), info_hash, trackers)
             match built {
-                .Ok(m) => .Ok(m),
+                .Ok(m) => .Ok((m, raw)),
                 .Err(e) => .Err(baria2.metadata.bad_public(e.why)),
             }
         }

@@ -228,6 +228,39 @@ pub fn piece_count(t: Meta) -> u64 {
     t.info.pieces.len()
 }
 
+/// A complete `.torrent` around a magnet's metainfo: `announce`, `announce-list` and the
+/// `info` dictionary byte-for-byte as it was fetched, so the info hash is unchanged.
+pub fn to_torrent(m: Meta, info_raw: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(info_raw.len() + 512)
+    out.push_byte(100) // 'd'
+    if m.trackers.len() > 0 {
+        out.push_str("8:announce")
+        put_text(mut out, m.trackers[0].clone())
+        // One URL per tier keeps every announce target reachable for the next run.
+        out.push_str("13:announce-listl")
+        let i: u64 = 0
+        while i < m.trackers.len() {
+            out.push_byte(108) // 'l'
+            put_text(mut out, m.trackers[i].clone())
+            out.push_byte(101) // 'e'
+            i += 1
+        }
+        out.push_byte(101) // 'e'
+    }
+    out.push_str("4:info")
+    // The raw info dictionary is already a complete bencoded value: copy it, do not wrap it
+    // in a string or the file would describe the metainfo as a blob instead of a dict.
+    out.push_bytes(info_raw.view_of())
+    out.push_byte(101) // 'e'
+    out.into_vec()
+}
+
+fn put_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u64(text.len())
+    out.push_byte(58)
+    out.push_str(text)
+}
+
 /// Byte length of one piece (the last may be shorter).
 pub fn piece_len(t: Meta, index: u64) -> u64 {
     let start = index * t.info.piece_length
