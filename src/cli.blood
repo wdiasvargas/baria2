@@ -56,6 +56,10 @@ pub struct Config {
     pub max_uploads: u64,
     /// `--select-file`: which files of a multi-file torrent to fetch (`1,3-5`, `all`).
     pub select_file: Option<str>,
+    /// `--bt-metadata-only`: fetch a magnet's info dictionary and stop before any payload.
+    pub bt_metadata_only: bool,
+    /// `--bt-save-metadata`: write the metainfo as `<infohash>.torrent`.
+    pub bt_save_metadata: bool,
     /// Merge an external tracker list into every torrent/magnet.
     pub default_trackers: bool,
     /// Where that list comes from (URL or local file); None means the built-in default.
@@ -145,6 +149,12 @@ usage: baria2 [options] <url...>
       --max-uploads=<N>                peers unchoked at once (default 4)
       --select-file=<INDEX,...>        fetch only these files of a multi-file torrent
                                        (1-based; commas and ranges: 1,3-5; all = default)
+      --bt-metadata-only=<true|false>  for a magnet link: fetch the info dictionary and stop
+                                       (no payload piece is requested); the metainfo is
+                                       written into --dir as <infohash>.torrent
+      --bt-save-metadata=<true|false>  write a magnet's metainfo as <infohash>.torrent
+                                       (with no --bt-metadata-only, the payload is still
+                                       downloaded; --out renames the file)
       --tracker-list=<URL|FILE>        extra trackers for every torrent (default: the
                                        community list at cf.trackerslist.com)
       --no-default-trackers            keep only the torrent's own trackers
@@ -222,6 +232,8 @@ pub fn default_config() -> Config {
         seed_time: 0,
         max_uploads: 4,
         select_file: Option<str>.None,
+        bt_metadata_only: false,
+        bt_save_metadata: false,
         default_trackers: true,
         tracker_list: Option<str>.None,
         dht_announce: true,
@@ -415,6 +427,18 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                     match baria2.selection.syntax(value.clone()) {
                         .None => cfg.select_file = Option.Some(value),
                         .Some(why) => { return .Err("baria2: ${why}") }
+                    }
+                }
+                .Some(.BtMetadataOnly) => {
+                    match parse_bool(value) {
+                        .Some(b) => cfg.bt_metadata_only = b,
+                        .None => { return .Err(bad_bool("--bt-metadata-only", value)) }
+                    }
+                }
+                .Some(.BtSaveMetadata) => {
+                    match parse_bool(value) {
+                        .Some(b) => cfg.bt_save_metadata = b,
+                        .None => { return .Err(bad_bool("--bt-save-metadata", value)) }
                     }
                 }
                 .Some(.MaxPeers) => {
@@ -712,6 +736,8 @@ pub enum Target {
     SeedTime,
     MaxUploads,
     SelectFile,
+    BtMetadataOnly,
+    BtSaveMetadata,
 }
 
 fn flag_target(name: str) -> Option<Target> {
@@ -761,6 +787,8 @@ fn flag_target(name: str) -> Option<Target> {
         "--seed-time" => .Some(.SeedTime),
         "--max-uploads" => .Some(.MaxUploads),
         "--select-file" => .Some(.SelectFile),
+        "--bt-metadata-only" => .Some(.BtMetadataOnly),
+        "--bt-save-metadata" => .Some(.BtSaveMetadata),
         _ => .None,
     }
 }
@@ -829,6 +857,19 @@ fn parse_positive(text: str) -> Option<u64> {
     let n = std.num.parse_u64(text.trim()) ?? 0
     if n == 0 { return .None }
     .Some(n)
+}
+
+/// aria2's boolean options take an explicit `true`/`false`, so a typo is a usage error
+/// instead of a silently enabled feature.
+fn parse_bool(text: str) -> Option<bool> {
+    let t = text.trim()
+    if t == "true" { return .Some(true) }
+    if t == "false" { return .Some(false) }
+    .None
+}
+
+fn bad_bool(flag: str, value: str) -> str {
+    "baria2: invalid value for ${flag}: '${value}' (expected true or false)"
 }
 
 fn bad_value(flag: str, value: str) -> str {

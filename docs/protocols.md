@@ -59,6 +59,9 @@ pieces are announced with `have` during keep-alive handling.
 `xt=urn:btih:` accepts 40 hex or 32 base32 characters. Peers are found through `tr=` trackers
 and, when those fail, through the DHT. Metadata is fetched with the `ut_metadata` extension in
 16 KiB pieces; the assembled dictionary is accepted only if its SHA-1 equals the link's hash.
+`--bt-metadata-only` stops there: the info dictionary is written back as a bencoded `.torrent`
+(embedded byte-for-byte, so the info hash is unchanged) and no payload piece is requested.
+`--bt-save-metadata` writes the same file and lets the download continue.
 
 ### DHT (BEP 5)
 KRPC queries over UDP: `find_node` against the routers, then closest-first `get_peers` (nodes

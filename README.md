@@ -106,6 +106,10 @@ baria2 -d /tmp/iso https://host/file.torrent
 # a magnet link (trackers first, DHT when they fail)
 baria2 -d /tmp/dl "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10"
 
+# what is in this swarm? fetch the metadata only and keep the .torrent, no payload
+baria2 -d /tmp/dl --bt-metadata-only=true \
+  "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10"
+
 # seed what you have: verify from disk, serve for an hour
 baria2 -d /tmp/iso --seed-time 60 --listen-port 6881 debian.torrent
 
@@ -160,6 +164,8 @@ baria2 --upload=http://10.0.0.5:9000/bucket/big.iso --file=big.iso \
 | `--seed-time=<MIN>` | 0 | keep seeding this long after completion |
 | `--max-uploads=<N>` | 4 | peers unchoked at once |
 | `--select-file=<INDEX,...>` | all | fetch only these files of a multi-file torrent (1-based; `1,3-5` or `all`) |
+| `--bt-metadata-only=<true\|false>` | false | for a magnet link: fetch the info dictionary and stop, no payload piece requested |
+| `--bt-save-metadata=<true\|false>` | false | write a magnet's metainfo as `<infohash>.torrent` (`--out` renames it) |
 | `--dht-bootstrap=<host:port,...>` | public routers | DHT entry points |
 | `--tracker-list=<URL\|FILE>` | `cf.trackerslist.com` | extra trackers merged into every torrent |
 | `--no-default-trackers` | off | keep only the torrent's own trackers |
@@ -379,6 +385,7 @@ checksums — no mocks, no assertions on log text.
 | Magnet + tracker | metadata via `ut_metadata`, bytes identical |
 | Magnet, DHT only (no tracker) | `get_peers` finds the peer, download identical |
 | Magnet with an invalid hash | rejected, exit 3 |
+| Magnet with `--bt-metadata-only` | `.torrent` written with the magnet's info hash, no payload file, exit 0 |
 | Seeding to a second peer | 16/16 pieces served, SHA-256 identical to the source |
 | Seeding a torrent already on disk | verified from disk and served, no re-download |
 | Community tracker list | 140 entries parsed, 139 usable (HTTP + UDP) trackers merged, 37 peers on a live torrent |

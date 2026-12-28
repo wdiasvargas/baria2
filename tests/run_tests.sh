@@ -1213,6 +1213,173 @@ stop_seed
 $BIN -q -d "$TOR/out6" "magnet:?xt=urn:btih:zzzz&dn=x" >/dev/null 2>&1
 expect_code "invalid magnet hash" 3 $?
 
+say "== magnet metadata only (B-28) =="
+# The seeder also serves the info dictionary over ut_metadata, so a magnet can stop right
+# after the metadata: what triage ("what is in this swarm?") and a warm cache need. The
+# ports sit apart from the fixtures above so the section never races them.
+start_seed "$TOR/md.bin" "$TOR/md.torrent" --size 524288 --piece 16384 --multi --tracker-port 49640 --peer-port 49641
+MD_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)
+MD_SRC=$(shasum -a 256 "$TOR/md.bin" | cut -d' ' -f1)
+MD_MAG="magnet:?xt=urn:btih:${MD_HASH}&dn=md.bin&tr=http://127.0.0.1:49640/announce"
+
+$BIN -q -d "$TOR/mdonly" --bt-metadata-only=true "$MD_MAG"
+expect_code "B-28: --bt-metadata-only exits 0" 0 $?
+if [ -f "$TOR/mdonly/${MD_HASH}.torrent" ]; then
+  ok "B-28: the metainfo is written as <infohash>.torrent"
+else
+  bad "B-28: ${MD_HASH}.torrent was not written"
+fi
+# The file has to be a real .torrent — parse it, hash the info dictionary it carries and
+# compare the file list with the fixture — and the directory must hold nothing else, so
+# no payload piece was requested or created.
+if python3 - "$TOR/mdonly" "$MD_HASH" <<'PY'
+import hashlib, os, sys
+
+folder, want_hash = sys.argv[1], sys.argv[2]
+path = os.path.join(folder, want_hash + ".torrent")
+names = sorted(os.listdir(folder))
+if names != [want_hash + ".torrent"]:
+    sys.exit("metadata-only directory holds %r" % (names,))
+
+raw = open(path, "rb").read()
+
+def decode(b, at):
+    start = at
+    tag = b[at:at+1]
+    if tag == b"i":
+        end = b.index(b"e", at)
+        return int(b[at + 1:end]), end + 1, start
+    if tag == b"l":
+        at += 1
+        out = []
+        while b[at:at+1] != b"e":
+            value, at, _ = decode(b, at)
+            out.append(value)
+        return out, at + 1, start
+    if tag == b"d":
+        at += 1
+        out = {}
+        while b[at:at+1] != b"e":
+            key, at, _ = decode(b, at)
+            value, at, _ = decode(b, at)
+            out[key] = value
+        return out, at + 1, start
+    colon = b.index(b":", at)
+    size = int(b[at:colon])
+    return b[colon + 1:colon + 1 + size], colon + 1 + size, start
+
+doc, end, _ = decode(raw, 0)
+if end != len(raw):
+    sys.exit("trailing bytes after the .torrent")
+if sorted(doc) != [b"announce", b"announce-list", b"info"]:
+    sys.exit("unexpected root keys: %r" % (sorted(doc),))
+# The info dictionary must be embedded byte-for-byte: its hash is the magnet's infohash.
+# Take the span from a real parse of the root dict, not a byte search that a tracker URL
+# could satisfy by accident.
+at = 1
+span = None
+while raw[at:at+1] != b"e":
+    key, at, _ = decode(raw, at)
+    vstart = at
+    _, at, _ = decode(raw, at)
+    if key == b"info":
+        span = (vstart, at)
+if span is None:
+    sys.exit("no 'info' entry in the root dictionary")
+start, info_end = span
+info, _, _ = decode(raw, start)
+if hashlib.sha1(raw[start:info_end]).hexdigest() != want_hash:
+    sys.exit("info hash is %s, wanted %s" % (
+        hashlib.sha1(raw[start:info_end]).hexdigest(), want_hash))
+if not isinstance(info, dict):
+    sys.exit("'info' is not a dictionary")
+if info.get(b"name") != b"md.bin":
+    sys.exit("name is %r" % (info.get(b"name"),))
+if info.get(b"piece length") != 16384 or len(info.get(b"pieces", b"")) // 20 != 32:
+    sys.exit("piece layout changed")
+files = [(b"/".join(f[b"path"]).decode(), f[b"length"]) for f in info[b"files"]]
+if files != [("part1.bin", 174762), ("sub/part2.bin", 174763), ("part3.bin", 174763)]:
+    sys.exit("file list is %r" % (files,))
+announce = doc[b"announce"]
+if announce != b"http://127.0.0.1:49640/announce":
+    sys.exit("announce is %r" % (announce,))
+if [announce] not in doc[b"announce-list"] and announce not in doc[b"announce-list"]:
+    sys.exit("announce is missing from announce-list")
+PY
+then
+  ok "B-28: the saved metainfo parses, hashes and lists the fixture's files"
+else
+  bad "B-28: the saved metainfo is not a valid .torrent"
+fi
+
+# And it has to be usable: a normal run on the saved file downloads byte-exact.
+$BIN -q -d "$TOR/mdfrom" --listen-port 49642 --no-dht-announce "$TOR/mdonly/${MD_HASH}.torrent"
+expect_code "B-28: the saved .torrent downloads" 0 $?
+if [ -f "$TOR/mdfrom/md.bin/part1.bin" ] && [ -f "$TOR/mdfrom/md.bin/sub/part2.bin" ] && [ -f "$TOR/mdfrom/md.bin/part3.bin" ]; then
+  cat "$TOR/mdfrom/md.bin/part1.bin" "$TOR/mdfrom/md.bin/sub/part2.bin" "$TOR/mdfrom/md.bin/part3.bin" > "$TOR/md.joined"
+  if [ "$(shasum -a 256 "$TOR/md.joined" | cut -d' ' -f1)" = "$MD_SRC" ]; then
+    ok "B-28: the payload from the saved .torrent is byte-exact"
+  else
+    bad "B-28: the payload from the saved .torrent differs"
+  fi
+else
+  bad "B-28: the saved .torrent produced the wrong file set"
+fi
+
+# --bt-save-metadata without metadata-only keeps downloading and caches the metainfo.
+$BIN -q -d "$TOR/mdsave" --listen-port 49643 --no-dht-announce --bt-save-metadata=true "$MD_MAG"
+expect_code "B-28: --bt-save-metadata downloads the payload" 0 $?
+if [ -f "$TOR/mdsave/md.bin/part1.bin" ] && [ -f "$TOR/mdsave/md.bin/sub/part2.bin" ] && [ -f "$TOR/mdsave/md.bin/part3.bin" ]; then
+  cat "$TOR/mdsave/md.bin/part1.bin" "$TOR/mdsave/md.bin/sub/part2.bin" "$TOR/mdsave/md.bin/part3.bin" > "$TOR/mdsave.joined"
+  if [ "$(shasum -a 256 "$TOR/mdsave.joined" | cut -d' ' -f1)" = "$MD_SRC" ]; then
+    ok "B-28: --bt-save-metadata leaves the payload download untouched"
+  else
+    bad "B-28: --bt-save-metadata changed the payload bytes"
+  fi
+else
+  bad "B-28: --bt-save-metadata did not download the payload"
+fi
+if [ -f "$TOR/mdsave/${MD_HASH}.torrent" ]; then
+  ok "B-28: --bt-save-metadata also cached the metainfo"
+else
+  bad "B-28: --bt-save-metadata wrote no .torrent"
+fi
+
+# A plain magnet is exactly what it was: payload only, no metainfo dropped on disk.
+$BIN -q -d "$TOR/mdplain" --listen-port 49644 --no-dht-announce "$MD_MAG"
+expect_code "B-28: a plain magnet still downloads" 0 $?
+if [ -f "$TOR/mdplain/md.bin/part1.bin" ] && [ -f "$TOR/mdplain/md.bin/sub/part2.bin" ] && [ -f "$TOR/mdplain/md.bin/part3.bin" ]; then
+  cat "$TOR/mdplain/md.bin/part1.bin" "$TOR/mdplain/md.bin/sub/part2.bin" "$TOR/mdplain/md.bin/part3.bin" > "$TOR/mdplain.joined"
+  if [ "$(shasum -a 256 "$TOR/mdplain.joined" | cut -d' ' -f1)" = "$MD_SRC" ]; then
+    ok "B-28: the plain magnet payload is byte-exact"
+  else
+    bad "B-28: the plain magnet payload differs"
+  fi
+else
+  bad "B-28: the plain magnet no longer downloads"
+fi
+if [ ! -e "$TOR/mdplain/${MD_HASH}.torrent" ]; then
+  ok "B-28: a plain magnet writes no .torrent"
+else
+  bad "B-28: a plain magnet wrote a .torrent unasked"
+fi
+
+# --out names the metainfo file; metadata-only still writes nothing else.
+$BIN -q -d "$TOR/mdout" --bt-metadata-only=true --out=pick.torrent "$MD_MAG"
+expect_code "B-28: --bt-metadata-only with --out" 0 $?
+if [ -f "$TOR/mdout/pick.torrent" ] && [ "$(ls -A "$TOR/mdout" | wc -l | tr -d ' ')" = "1" ]; then
+  ok "B-28: --out names the metainfo and nothing else is written"
+else
+  bad "B-28: --out wrote the wrong file set"
+fi
+
+# aria2's boolean flags demand true/false: a typo is a usage error before any network I/O.
+for bad_b28 in "--bt-metadata-only=yes" "--bt-metadata-only=2" "--bt-save-metadata=maybe"; do
+  $BIN -q -d "$TOR/mdbad" "$bad_b28" "$MD_MAG" >/dev/null 2>&1
+  expect_code "B-28: ${bad_b28} is a usage error" 2 $?
+done
+stop_seed
+
 say "== seeding =="
 start_seed "$TOR/sw.bin" "$TOR/sw.torrent" --size 393216 --piece 32768 --tracker-port 49360 --peer-port 49361
 SW_SRC=$(shasum -a 256 "$TOR/sw.bin" | cut -d' ' -f1)
