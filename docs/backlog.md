@@ -223,13 +223,16 @@ piece hash from being read twice.
 transferring. We have the hashing and the piece verification; what is missing is the entry point
 that uses them as the whole job, which is what a scheduled integrity sweep wants.
 
-### B-28 — Magnet metadata without the payload (P1, S) — PARTIAL (metadata-only + save done)
+### B-28 — Magnet metadata without the payload (P1, S) — DONE
 
 `--bt-metadata-only` fetches the info dictionary, writes `<infohash>.torrent` (or `--out`) and exits
 0 without requesting payload; `--bt-save-metadata` keeps downloading and also caches the .torrent.
 `torrent.to_torrent` rebuilds announce/announce-list plus the byte-identical info dict, so the info
-hash is unchanged; the saved file can be downloaded normally. `--bt-load-saved-metadata` (reuse a
-cached .torrent for a later magnet and skip the DHT walk) is the remaining piece.
+hash is unchanged; the saved file can be downloaded normally. `--bt-load-saved-metadata` reuses a cached `<infohash>.torrent` (`--dir`, then
+`~/.cache/baria2`) when its parsed infohash matches, going straight to the engine and merging the
+link's trackers, so a magnet with a dead tracker still reaches the swarm; misses, I/O errors,
+corruption and infohash mismatches fall back to the network, and a metadata-only hit returns 0
+without I/O. 23 suite cases cover the cache, the fallbacks, the config key and the invalid values.
 
 ### B-29 — Selecting files inside a torrent (P1, M) — DONE
 

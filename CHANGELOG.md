@@ -80,8 +80,11 @@ phase lands with tests that prove the behaviour end to end.
   `<infohash>.torrent` (or `--out`) without requesting payload; `--bt-save-metadata` keeps
   downloading and also caches the .torrent. `torrent.to_torrent` rebuilds announce/announce-list
   plus the byte-identical info dict (same infohash). Tests cover .torrent validity, the saved
-  torrent downloading byte-exact, and the payload being untouched. `--bt-load-saved-metadata` is
-  the remaining hook.
+  torrent downloading byte-exact, and the payload being untouched. `--bt-load-saved-metadata`
+  reuses a cached `<infohash>.torrent` (in `--dir`, then `~/.cache/baria2`) when the parsed infohash
+  matches, skipping the tracker/DHT metadata walk; misses, I/O errors, corruption and infohash
+  mismatches fall back to the network, and a metadata-only hit returns 0 without I/O. 23 new suite
+  cases (370 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and
