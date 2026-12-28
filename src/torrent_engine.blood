@@ -5,6 +5,17 @@ const CLAIMED: u8 = baria2.pieces.CLAIMED
 const DONE: u8 = baria2.pieces.DONE
 const SKIP: u8 = baria2.pieces.SKIP
 
+/// B-13: the id we use inside `ut_pex` messages. The peer picks its own id in its
+/// handshake, so this is only what we declare and expect for messages sent to us.
+const UT_PEX_ID: u8 = 1
+/// B-13: endgame starts when this few pieces are still missing.
+const ENDGAME_LAST: u64 = 4
+/// B-13: the roster ceiling, so a pex-flooding peer cannot grow it without bound.
+const ROSTER_MAX: u64 = 200
+/// 127.0.0.1 as a 32-bit address, used to recognise ourselves in a pex message.
+const LOOPBACK: u64 = 2130706433
+const NONE_IDX: u64 = 18446744073709551615
+
 
 /// Everything a worker needs; cloned per peer.
 pub struct Ctx {
@@ -23,6 +34,13 @@ pub struct Ctx {
     pub inorder: bool,
     /// `--disable-ipv6` inverted: false refuses an IPv6 literal peer.
     pub ipv6: bool,
+    /// B-13: speak `ut_pex` (BEP 11) on every connection — off with `--no-ut-pex` or
+    /// `ut-pex = false`, which leaves the wire exactly as it was before.
+    pub ut_pex: bool,
+    /// B-13: our own listening port, so a peer that advertises us to ourselves is skipped.
+    pub listen_port: u16,
+    /// B-13: more than one peer is in play, so endgame duplication can pay off.
+    pub endgame: bool,
 }
 
 @derive(std.Show)
@@ -121,7 +139,7 @@ fn set_bit(mut bits: Vec<u8>, piece: u64) {
 }
 
 /// Waits until the peer unchokes us, folding in its bitfield and any `have`.
-fn await_unchoke(mut w: baria2.peer.Wire, mut bits: Vec<u8>, deadline: u64) -> Result<(), baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn await_unchoke(mut w: baria2.peer.Wire, mut bits: Vec<u8>, deadline: u64, mut ex: Exchange, roster: std.sync.Shared<std.sync.Mutex<Roster>>) -> Result<(), baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let rounds: u64 = 0
     while rounds < 200 {
         rounds += 1
@@ -139,8 +157,6 @@ fn await_unchoke(mut w: baria2.peer.Wire, mut bits: Vec<u8>, deadline: u64) -> R
                 bits[i] = body[i]
                 i += 1
             }
-            let all = std.num.min(body.len(), bits.len())
-            let _ = all
             continue
         }
         if msg.id == baria2.peer.ID_HAVE {
@@ -150,11 +166,256 @@ fn await_unchoke(mut w: baria2.peer.Wire, mut bits: Vec<u8>, deadline: u64) -> R
             }
             continue
         }
+        // B-13: the peer's extended handshake names the id it wants used for `ut_pex`, and
+        // its first roster often arrives before the unchoke — reading both here means the
+        // roster is already populated when the first piece is claimed.
+        if msg.id == baria2.peer.ID_EXTENDED {
+            pex_absorb(mut ex, msg, roster)
+        }
     }
     .Err(baria2.peer.timed_out())
 }
 
-fn claim_next(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, bitfield: Vec<u8>, has_any: bool, index_wanted: u64, lead: Vec<u64>, inorder: bool) -> Option<u64> {
+/// B-13: the peers a run knows about — the tracker's answer, the DHT's, and every address
+/// a connected peer named over `ut_pex`. Workers take entries in order, so a peer that
+/// arrives mid-download is dialled by the next worker that comes free.
+pub struct Roster {
+    pub peers: Vec<baria2.tracker.Peer>,
+    /// The first entry no worker has taken yet.
+    pub at: u64,
+    /// Every `(host, port)` ever queued: the tracker, the DHT and a pex message can all name
+    /// the same peer, and dialling it twice only wastes a connection.
+    pub seen: Vec<(str, u16)>,
+}
+
+pub fn roster_new(peers: Vec<baria2.tracker.Peer>) -> Roster {
+    let r = Roster { peers: Vec.new(), at: 0, seen: Vec.new() }
+    let i: u64 = 0
+    while i < peers.len() {
+        let p = peers[i].clone()
+        let _ = roster_queue(mut r, p.host, p.port, 0)
+        i += 1
+    }
+    r
+}
+
+/// Queues one peer; false when it was already known, is ourselves, or the roster is full.
+fn roster_queue(mut r: Roster, host: str, port: u16, self_port: u16) -> bool {
+    if port == 0 || host.len() == 0 { return false }
+    if r.peers.len() >= ROSTER_MAX { return false }
+    // Ourselves: a pex message is a peer's view of the swarm and often contains the
+    // connection it is talking to. The port alone cannot tell — a real peer may listen on
+    // the same number — so a loopback or unspecified address on our own port is skipped.
+    if port == self_port {
+        let ip = match baria2.pex.ip_of(host.clone()) {
+            .Some(v) => v,
+            .None => 1u64,
+        }
+        if ip == LOOPBACK || ip == 0 { return false }
+    }
+    let i: u64 = 0
+    while i < r.seen.len() {
+        let (h, p) = r.seen[i]
+        if p == port && h == host { return false }
+        i += 1
+    }
+    r.seen.push((host.clone(), port))
+    r.peers.push(baria2.tracker.Peer { host: host.clone(), port })
+    true
+}
+
+pub fn roster_add(shared: std.sync.Shared<std.sync.Mutex<Roster>>, host: str, port: u16, self_port: u16) -> bool {
+    std.sync.Shared.with_mutex(shared, { mut r => roster_queue(mut r, host, port, self_port) })
+}
+
+/// The next address to dial, or None when every known peer has been tried.
+fn roster_take(shared: std.sync.Shared<std.sync.Mutex<Roster>>) -> Option<baria2.tracker.Peer> {
+    std.sync.Shared.with_mutex(shared, { mut r => {
+        if r.at >= r.peers.len() { return Option.None }
+        let p = r.peers[r.at].clone()
+        r.at += 1
+        Option.Some(p)
+    } })
+}
+
+/// How many queued peers no worker has dialled yet.
+fn roster_pending(shared: std.sync.Shared<std.sync.Mutex<Roster>>) -> u64 {
+    std.sync.Shared.with_mutex(shared, { r => if r.peers.len() > r.at { r.peers.len() - r.at } else { 0 } })
+}
+
+/// BEP 11 `dropped`: forget a queued address. An entry a worker already took keeps its
+/// connection and fails or completes on its own.
+fn roster_forget(shared: std.sync.Shared<std.sync.Mutex<Roster>>, host: str, port: u16) {
+    std.sync.Shared.with_mutex(shared, { mut r => {
+        let kept: Vec<baria2.tracker.Peer> = Vec.with_capacity(r.peers.len())
+        let i: u64 = 0
+        while i < r.peers.len() {
+            let p = r.peers[i].clone()
+            if i < r.at || p.host != host || p.port != port { kept.push(p) }
+            i += 1
+        }
+        r.peers = kept
+    } })
+}
+
+/// B-13: the `ut_pex` state of one connection. `their_id` is the message id the peer named
+/// for itself (0 = it never declared ut_pex, so we stay quiet), `sent` is who it already
+/// knows about, and `last_ns` paces the periodic update.
+pub struct Exchange {
+    pub enabled: bool,
+    pub their_id: u8,
+    pub sent: Vec<(str, u16)>,
+    pub last_ns: u64,
+    pub self_port: u16,
+}
+
+fn sent_has(sent: Vec<(str, u16)>, host: str, port: u16) -> bool {
+    let i: u64 = 0
+    while i < sent.len() {
+        let (h, p) = sent[i]
+        if p == port && h == host { return true }
+        i += 1
+    }
+    false
+}
+
+/// Our side of the BEP 10 handshake: "I understand ut_pex, message id 1".
+fn pex_hello(mut w: baria2.peer.Wire, deadline: u64) -> Result<(), baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hello = baria2.pex.handshake(UT_PEX_ID)
+    baria2.peer.send(mut w, baria2.peer.ID_EXTENDED, hello.view_of(), deadline)
+}
+
+/// Reads the peer's extended handshake and remembers the id it wants used for ut_pex.
+fn pex_learn(mut ex: Exchange, body: std.bytes.Bytes) {
+    if body.len() < 3 { return () }
+    let raw = body.view_of()
+    let dict = std.bytes.Bytes.with_capacity(raw.len() - 1)
+    dict.push_bytes(raw[1..])
+    let doc = match baria2.bencode.parse(dict.into_vec()) {
+        .Ok(d) => d,
+        .Err(_) => return (),
+    }
+    let root = doc.root.clone()
+    let m = match baria2.bencode.dict_get(doc, root, "m") {
+        .Some(v) => v,
+        .None => return (),
+    }
+    match baria2.bencode.dict_get_int(doc, m, "ut_pex") {
+        .Some(n) => { if n > 0 && n < 255 { ex.their_id = n.to_u8() } }
+        .None => {}
+    }
+}
+
+/// One extended message from the peer: its handshake (id 0) or its roster.
+fn pex_absorb(mut ex: Exchange, msg: baria2.peer.Msg, roster: std.sync.Shared<std.sync.Mutex<Roster>>) {
+    if !ex.enabled || msg.id != baria2.peer.ID_EXTENDED || msg.body.len() < 2 { return () }
+    if msg.body.view_of()[0] == 0 {
+        pex_learn(mut ex, msg.body)
+        return ()
+    }
+    if ex.their_id == 0 || msg.body.view_of()[0] != ex.their_id { return () }
+    let update = match baria2.pex.decode(msg.body) {
+        .Some(u) => u,
+        .None => return (),
+    }
+    let i: u64 = 0
+    while i < update.added.len() {
+        let (ip, port) = update.added[i]
+        let _ = roster_add(roster, baria2.pex.ip_text(ip), port.to_u16(), ex.self_port)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < update.dropped.len() {
+        let (ip, port) = update.dropped[j]
+        roster_forget(roster, baria2.pex.ip_text(ip), port.to_u16())
+        j += 1
+    }
+}
+
+/// B-13: waits a few seconds for a peer to name more of the swarm. A peer that only knows
+/// other peers is useless for pieces but priceless for the roster, so it is worth a short
+/// pause before the worker moves on. True when an address showed up.
+fn wait_for_roster(mut w: baria2.peer.Wire, mut ex: Exchange, roster: std.sync.Shared<std.sync.Mutex<Roster>>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rounds: u64 = 0
+    while rounds < 3 {
+        rounds += 1
+        let wait = http.read_deadline(std.sys.Clock.now(), 1200)
+        let heard = baria2.peer.recv(mut w, wait)
+        match heard {
+            .Ok(m) => pex_absorb(mut ex, m, roster),
+            .Err(_) => return false,
+        }
+        if roster_pending(roster) > 0 { return true }
+    }
+    false
+}
+
+/// Tells this peer about roster entries it has not seen yet — BEP 11 wants new names, not a
+/// repeat of the last message — and paces the next one.
+fn pex_announce(mut w: baria2.peer.Wire, mut ex: Exchange, roster: std.sync.Shared<std.sync.Mutex<Roster>>, peer_host: str, peer_port: u16, deadline: u64) -> Result<(), baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    ex.last_ns = std.sys.Clock.now()
+    if !ex.enabled || ex.their_id == 0 { return .Ok(()) }
+    let known: Vec<(str, u16)> = std.sync.Shared.with_mutex(roster, { r => {
+        let out: Vec<(str, u16)> = Vec.with_capacity(r.peers.len())
+        let i: u64 = 0
+        while i < r.peers.len() {
+            let p = r.peers[i].clone()
+            out.push((p.host, p.port))
+            i += 1
+        }
+        out
+    } })
+    let update = baria2.pex.empty()
+    let i: u64 = 0
+    while i < known.len() && update.added.len() < baria2.pex.MAX_ENTRIES {
+        let (host, port) = known[i]
+        i += 1
+        let ip = match baria2.pex.ip_of(host.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if ip == 0 { continue }
+        if port == ex.self_port && (ip == LOOPBACK || ip == 0) { continue }
+        // A peer does not need its own address back.
+        if port == peer_port && host == peer_host { continue }
+        if sent_has(ex.sent.clone(), host.clone(), port) { continue }
+        update.added.push((ip, port.to_u64()))
+        update.flags.push(0)
+    }
+    if update.added.len() == 0 { return .Ok(()) }
+    let body = baria2.pex.encode(ex.their_id, update)
+    let sent = baria2.peer.send(mut w, baria2.peer.ID_EXTENDED, body.view_of(), deadline)
+    match sent {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let k: u64 = 0
+    while k < update.added.len() {
+        let (ip, port) = update.added[k]
+        ex.sent.push((baria2.pex.ip_text(ip), port.to_u16()))
+        k += 1
+    }
+    .Ok(())
+}
+
+/// B-13: how many of the wanted pieces are still missing.
+fn remaining(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>) -> u64 {
+    std.sync.Shared.with_mutex(shared, { s => if s.need > s.done { s.need - s.done } else { 0 } })
+}
+
+fn piece_done(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, index: u64) -> bool {
+    std.sync.Shared.with_mutex(shared, { s => s.pieces[index] == DONE })
+}
+
+fn avail_snapshot(avail: std.sync.Shared<std.sync.Mutex<baria2.pieces.Avail>>) -> Vec<u32> {
+    std.sync.Shared.with_mutex(avail, { a => a.counts.clone() })
+}
+
+fn avail_leave(avail: std.sync.Shared<std.sync.Mutex<baria2.pieces.Avail>>, bits: Vec<u8>) {
+    std.sync.Shared.with_mutex(avail, { mut a => baria2.pieces.avail_drop(mut a, bits) })
+}
+
+fn claim_next(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counts: Vec<u32>, bitfield: Vec<u8>, has_any: bool, index_wanted: u64, lead: Vec<u64>, inorder: bool, allow_dupes: bool) -> Option<u64> {
     std.sync.Shared.with_mutex(shared, { mut s => {
         let n = s.pieces.len()
         // B-31: the streaming ranges go first — the head pieces, then the tail ones. A
@@ -171,22 +432,52 @@ fn claim_next(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, bitf
             }
             k += 1
         }
-        // Everything else: `head` streams in order from the lowest free piece, `default`
-        // keeps the ring that starts where this peer last left off.
+        // B-13 rarest-first: among the free pieces this peer has, take the one the fewest
+        // connected peers advertise. The scan follows the cursor ring and only a strictly
+        // lower count displaces the current best, so a swarm where every peer has every
+        // piece keeps the old request order exactly.
+        let best: u64 = NONE_IDX
+        let best_score: u64 = 0
         let i: u64 = 0
         while i < n {
             let idx = if inorder { i } else { (index_wanted + i) % n }
-            if s.pieces[idx] == FREE {
-                if !has_any || bit_at(bitfield.clone(), idx) {
-                    s.pieces[idx] = CLAIMED
-                    return .Some(idx)
+            if s.pieces[idx] == FREE && (!has_any || bit_at(bitfield.clone(), idx)) {
+                let score = if idx < counts.len() { counts[idx].to_u64() } else { 0 }
+                if best == NONE_IDX || score < best_score {
+                    best = idx
+                    best_score = score
                 }
             }
             i += 1
         }
+        if best != NONE_IDX {
+            s.pieces[best] = CLAIMED
+            return .Some(best)
+        }
+        // B-13 endgame: with only a handful of pieces left, a piece another peer is already
+        // fetching is worth asking for twice. The first copy to arrive completes it, and the
+        // loser cancels the blocks still in flight as soon as it sees that (fetch_piece).
+        if allow_dupes {
+            let dupe: u64 = NONE_IDX
+            let dupe_score: u64 = 0
+            let j: u64 = 0
+            while j < n {
+                let idx = if inorder { j } else { (index_wanted + j) % n }
+                if s.pieces[idx] == CLAIMED && (!has_any || bit_at(bitfield.clone(), idx)) {
+                    let score = if idx < counts.len() { counts[idx].to_u64() } else { 0 }
+                    if dupe == NONE_IDX || score < dupe_score {
+                        dupe = idx
+                        dupe_score = score
+                    }
+                }
+                j += 1
+            }
+            if dupe != NONE_IDX { return .Some(dupe) }
+        }
         .None
     } })
 }
+
 
 fn release(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, index: u64) {
     std.sync.Shared.with_mutex(shared, { mut s => {
@@ -215,7 +506,7 @@ pub fn done_count(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>) 
 }
 
 /// Downloads one piece from a peer, pipelining a few block requests.
-fn fetch_piece(mut w: baria2.peer.Wire, meta: baria2.torrent.Meta, index: u64, deadline: u64, dl1: Option<baria2.limit.Gate>, dl2: Option<baria2.limit.Gate>) -> Result<Vec<u8>, baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+fn fetch_piece(mut w: baria2.peer.Wire, meta: baria2.torrent.Meta, index: u64, deadline: u64, dl1: Option<baria2.limit.Gate>, dl2: Option<baria2.limit.Gate>, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, mut ex: Exchange, roster: std.sync.Shared<std.sync.Mutex<Roster>>) -> Result<Vec<u8>, baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let len = baria2.torrent.piece_len(meta, index)
     if len == 0 { return .Ok(Vec.new()) }
     let data = Vec.filled(len, 0u8)
@@ -223,6 +514,7 @@ fn fetch_piece(mut w: baria2.peer.Wire, meta: baria2.torrent.Meta, index: u64, d
     let next_block: u64 = 0
     let in_flight: u64 = 0
     let received: u64 = 0
+    let cancelled = false
 
     while received < blocks {
         // keep up to 4 requests outstanding
@@ -236,6 +528,9 @@ fn fetch_piece(mut w: baria2.peer.Wire, meta: baria2.torrent.Meta, index: u64, d
         }
         let msg = baria2.peer.recv(mut w, deadline)?
         if msg.id == baria2.peer.ID_CHOKE { return .Err(baria2.peer.choked()) }
+        // B-13: a connected peer may hand us more of the swarm in the middle of a piece; those
+        // addresses join the roster the moment they arrive.
+        pex_absorb(mut ex, msg, roster)
         if msg.id == baria2.peer.ID_PIECE {
             let decoded = baria2.peer.decode_piece(msg.body) ?? { continue }
             let (got_index, begin, block) = decoded
@@ -254,10 +549,33 @@ fn fetch_piece(mut w: baria2.peer.Wire, meta: baria2.torrent.Meta, index: u64, d
             }
             received += 1
             if in_flight > 0 { in_flight -= 1 }
+            // B-13 endgame: the other copy of this piece landed while our blocks were still
+            // in flight, so cancel the rest instead of paying twice for the same bytes.
+            if !cancelled && piece_done(shared, index) {
+                cancelled = true
+                cancel_outstanding(mut w, index, next_block, in_flight, len, deadline)
+            }
         }
         // have / bitfield / unchoke / keep-alive are ignored here
     }
     .Ok(data)
+}
+
+/// B-13: cancels the block requests still outstanding for one piece.
+fn cancel_outstanding(mut w: baria2.peer.Wire, index: u64, next_block: u64, in_flight: u64, len: u64, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if in_flight == 0 || in_flight > next_block { return () }
+    let first = next_block - in_flight
+    let b = first
+    while b < next_block {
+        let begin = b * baria2.peer.BLOCK
+        let block_len = std.num.min(baria2.peer.BLOCK, len - begin)
+        let payload = baria2.peer.request_payload(index, begin, block_len)
+        match baria2.peer.send(mut w, baria2.peer.ID_CANCEL, payload.view_of(), deadline) {
+            .Ok(_) => {}
+            .Err(_) => return (),
+        }
+        b += 1
+    }
 }
 
 /// Counts a worker that will not fetch anything else, so the caller can stop waiting.
@@ -269,23 +587,10 @@ fn finished_count(h: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
     std.sync.Shared.with_mutex(h, { c => c })
 }
 
-/// One peer: handshake, interested, then claim and download pieces until none are left.
-pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, finished: std.sync.Shared<std.sync.Mutex<u64>>, peer: baria2.tracker.Peer, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
-    defer worker_finished_later(finished)
-    let dl1 = baria2.limit.take(limits.dl_overall)
-    let dl2 = baria2.limit.take(limits.dl_local)
-    defer baria2.limit.drop_opt(move dl1)
-    defer baria2.limit.drop_opt(move dl2)
-    let connected = baria2.peer.connect(peer.host, peer.port, ctx.meta.info_hash, ctx.peer_id, ctx.ipv6)
-    let w = match connected {
-        .Ok(w) => w,
-        .Err(e) => {
-            if !ctx.quiet {
-                std.sys.Stdio.eprintln("baria2: peer ${peer.host}:${peer.port} dropped: ${e.why}")
-            }
-            return ()
-        }
-    }
+/// One connection: interested, `ut_pex`, unchoke, then claim and download pieces until this
+/// peer has nothing left that we want. Everything a connection owns is deferred here, so
+/// leaving early is the same path as finishing.
+fn work_peer(ctx: Ctx, move w: baria2.peer.Wire, host: str, port: u16, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, avail: std.sync.Shared<std.sync.Mutex<baria2.pieces.Avail>>, roster: std.sync.Shared<std.sync.Mutex<Roster>>, dl1: Option<baria2.limit.Gate>, dl2: Option<baria2.limit.Gate>) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     baria2.progress.conn_open(counters)
     defer baria2.progress.conn_close(counters)
     defer baria2.peer.close(move w)
@@ -297,39 +602,84 @@ pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.piece
         .Err(_) => return (),
     }
 
+    // B-13: declare ut_pex right after the handshake. The peer answers with its own extended
+    // handshake, which names the id we must use when we send it our roster.
+    let ex = Exchange {
+        enabled: ctx.ut_pex,
+        their_id: 0u8,
+        sent: Vec.new(),
+        last_ns: std.sys.Clock.now(),
+        self_port: ctx.listen_port,
+    }
+    if ex.enabled {
+        match pex_hello(mut w, deadline) {
+            .Ok(_) => {}
+            .Err(_) => return (),
+        }
+    }
+
     let bits: Vec<u8> = Vec.filled((ctx.meta.info.pieces.len() + 7) / 8, 0u8)
-    let ready = await_unchoke(mut w, mut bits, deadline)
+    let ready = await_unchoke(mut w, mut bits, deadline, mut ex, roster)
     match ready {
         .Ok(_) => {}
         .Err(e) => {
             if !ctx.quiet {
-                std.sys.Stdio.eprintln("baria2: peer ${peer.host}:${peer.port} dropped: ${e.why}")
+                std.sys.Stdio.eprintln("baria2: peer ${host}:${port} dropped: ${e.why}")
             }
             return ()
         }
     }
     let has_any = true
+    // B-13: the handshake is done, so answer it with the addresses we know. A peer that never
+    // declared ut_pex gets nothing.
+    if ex.enabled && ex.their_id != 0 {
+        match pex_announce(mut w, mut ex, roster, host.clone(), port, deadline) {
+            .Ok(_) => {}
+            .Err(_) => return (),
+        }
+    }
+    // B-13: register this peer's bitfield so rarest-first sees it, and drop it again when the
+    // connection ends.
+    std.sync.Shared.with_mutex(avail, { mut a => baria2.pieces.avail_add(mut a, bits.clone()) })
+    defer avail_leave(avail, bits.clone())
+
     let cursor: u64 = 0
 
     while !all_done(shared) {
-        let claimed = claim_next(shared, bits.clone(), has_any, cursor, ctx.lead.clone(), ctx.inorder)
+        let counts = avail_snapshot(avail)
+        // Endgame only pays when a second peer could answer first; a duplicate claim is
+        // otherwise pure waste.
+        let dupes = ctx.endgame && remaining(shared) <= ENDGAME_LAST
+        let claimed = claim_next(shared, counts, bits.clone(), has_any, cursor, ctx.lead.clone(), ctx.inorder, dupes)
         let index = match claimed {
             .Some(i) => i,
-            .None => break,
+            .None => {
+                // B-13: a peer with nothing we want can still be the one that knows the swarm.
+                // Wait a moment for its roster instead of hanging up at once — but only while
+                // nobody else is queued, and never for a peer that does not speak ut_pex.
+                if ctx.ut_pex && ex.their_id != 0 && roster_pending(roster) == 0 {
+                    wait_for_roster(mut w, mut ex, roster)
+                }
+                break
+            },
         }
         cursor = index + 1
-        let outcome = fetch_piece(mut w, ctx.meta.clone(), index, deadline, dl1, dl2)
+        let outcome = fetch_piece(mut w, ctx.meta.clone(), index, deadline, dl1, dl2, shared, mut ex, roster)
         match outcome {
             .Ok(data) => {
                 let hash = std.crypto.sha1(data.view_of())
                 let expected = ctx.meta.info.pieces[index]
                 if hash == expected {
-                    match write_piece(ctx.meta.clone(), ctx.dir.clone(), index, data, ctx.pick) {
-                        .Ok(_) => mark_done(shared, index, ctx.piece_bytes[index], counters),
-                        .Err(_) => {
-                            release(shared, index)
-                            baria2.progress.fail_with(counters, 9)
-                            return ()
+                    if piece_done(shared, index) {
+                        // B-13 endgame: the other copy arrived first and wrote this piece.
+                    } else {
+                        match write_piece(ctx.meta.clone(), ctx.dir.clone(), index, data, ctx.pick) {
+                            .Ok(_) => mark_done(shared, index, ctx.piece_bytes[index], counters),
+                            .Err(_) => {
+                                release(shared, index)
+                                baria2.progress.fail_with(counters, 9)
+                                return ()
+                            }
                         }
                     }
                 } else {
@@ -339,10 +689,48 @@ pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.piece
             .Err(e) => {
                 release(shared, index)
                 if !ctx.quiet {
-                    std.sys.Stdio.eprintln("baria2: peer ${peer.host}:${peer.port} stopped: ${e.why}")
+                    std.sys.Stdio.eprintln("baria2: peer ${host}:${port} stopped: ${e.why}")
                 }
                 // Peer stopped cooperating: put the piece back and leave this peer.
                 return ()
+            }
+        }
+        // B-13: keep the peer's view of the swarm fresh without a timer thread: after every
+        // piece, tell it about anyone it has not heard of yet, at most once a minute.
+        if ex.enabled && ex.their_id != 0 {
+            let now = std.sys.Clock.now()
+            if now >= ex.last_ns + 60000000000 {
+                match pex_announce(mut w, mut ex, roster, host.clone(), port, deadline) {
+                    .Ok(_) => {}
+                    .Err(_) => return (),
+                }
+            }
+        }
+    }
+}
+
+/// One worker: dial the next peer the roster has, download from it, then move on. The roster
+/// keeps growing — the tracker's answer is only the start, and `ut_pex` adds peers while the
+/// download runs — so a free worker always has somewhere to go until the swarm is drained.
+pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, finished: std.sync.Shared<std.sync.Mutex<u64>>, roster: std.sync.Shared<std.sync.Mutex<Roster>>, avail: std.sync.Shared<std.sync.Mutex<baria2.pieces.Avail>>, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    defer worker_finished_later(finished)
+    let dl1 = baria2.limit.take(limits.dl_overall)
+    let dl2 = baria2.limit.take(limits.dl_local)
+    defer baria2.limit.drop_opt(move dl1)
+    defer baria2.limit.drop_opt(move dl2)
+    while !all_done(shared) {
+        let next = roster_take(roster)
+        let peer = match next {
+            .Some(p) => p,
+            .None => break,
+        }
+        let connected = baria2.peer.connect(peer.host, peer.port, ctx.meta.info_hash, ctx.peer_id, ctx.ipv6)
+        match connected {
+            .Ok(w) => work_peer(ctx, move w, peer.host.clone(), peer.port, shared, counters, avail, roster, dl1, dl2),
+            .Err(e) => {
+                if !ctx.quiet {
+                    std.sys.Stdio.eprintln("baria2: peer ${peer.host}:${peer.port} dropped: ${e.why}")
+                }
             }
         }
     }
@@ -462,6 +850,10 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     }
     let target_pieces = need
     let shared = std.sync.Shared.new_mutex(baria2.pieces.State { pieces, done: 0, bytes: 0, need })
+    // B-13: the roster grows while the download runs (a `ut_pex` peer can name anyone), and
+    // rarest-first needs to know how many connections advertise each piece.
+    let roster = std.sync.Shared.new_mutex(roster_new(peers.clone()))
+    let avail = std.sync.Shared.new_mutex(baria2.pieces.avail_new(meta.info.pieces.len()))
 
     // Anything already on disk counts as done: a restart becomes a resume, and a complete
     // torrent can be seeded without downloading it again.
@@ -481,6 +873,8 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     if !complete && peers.len() == 0 {
         std.sys.Stdio.eprintln("baria2: no peers for this torrent")
         std.sync.Shared.release_mutex(move shared)
+        std.sync.Shared.release_mutex(move roster)
+        std.sync.Shared.release_mutex(move avail)
         return 7u16
     }
     if !cfg.quiet && peers.len() > 0 {
@@ -575,18 +969,24 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
             }
         }
 
+        // B-13: `endgame` is only worth it when a second peer could answer first.
+        let endgame = peers.len() > 1
         let k: u64 = 0
         while k < workers {
             tasks.push_linear(fork {
                 let peer = peers[k].clone()
-                let ctx = Ctx { meta: meta.clone(), dir: cfg.dir.clone(), peer_id, quiet: cfg.quiet, pick: pick.clone(), piece_bytes: piece_bytes.clone(), lead: plan.lead.clone(), inorder: plan.inorder, ipv6: !cfg.disable_ipv6 }
+                let ctx = Ctx { meta: meta.clone(), dir: cfg.dir.clone(), peer_id, quiet: cfg.quiet, pick: pick.clone(), piece_bytes: piece_bytes.clone(), lead: plan.lead.clone(), inorder: plan.inorder, ipv6: !cfg.disable_ipv6, ut_pex: cfg.bt_ut_pex, listen_port: cfg.listen_port, endgame }
                 let sh = shared.share()
                 let cnt = baria2.progress.handle(prog)
                 let fin = finish.share()
-                peer_worker(ctx, sh, cnt, fin, peer, limits)
+                let ros = roster.share()
+                let av = avail.share()
+                peer_worker(ctx, sh, cnt, fin, ros, av, limits)
                 std.sync.Shared.release_mutex(move sh)
                 std.sync.Shared.release_mutex(move cnt)
                 std.sync.Shared.release_mutex(move fin)
+                std.sync.Shared.release_mutex(move ros)
+                std.sync.Shared.release_mutex(move av)
             })
             k += 1
         }
@@ -675,6 +1075,8 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     }
     baria2.progress.release(move prog)
     std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move roster)
+    std.sync.Shared.release_mutex(move avail)
     std.sync.Shared.release_mutex(move finish)
     std.sync.Shared.release_mutex(move stop)
     std.sync.Shared.release_mutex(move slots)

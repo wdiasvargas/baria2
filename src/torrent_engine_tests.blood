@@ -16,12 +16,12 @@ test "the priority list is claimed before the cursor ring" {
     lead.push(6)
 
     // The peer's cursor is at 0 (piece 0 would be next), yet the tail piece 5 comes first.
-    let first = claim_next(shared, bits, true, 0, lead, false).unwrap_or(99)
+    let first = claim_next(shared, Vec.new(), bits, true, 0, lead, false, false).unwrap_or(99)
     assert first == 5
-    let second = claim_next(shared, bits, true, 0, lead, false).unwrap_or(99)
+    let second = claim_next(shared, Vec.new(), bits, true, 0, lead, false, false).unwrap_or(99)
     assert second == 6
     // The list is exhausted, so the ring picks up from the cursor as before.
-    let third = claim_next(shared, bits, true, 0, lead, false).unwrap_or(99)
+    let third = claim_next(shared, Vec.new(), bits, true, 0, lead, false, false).unwrap_or(99)
     assert third == 0
     std.sync.Shared.release_mutex(move shared)
 }
@@ -37,10 +37,10 @@ test "a done or skipped priority piece is passed over" {
         s.pieces[2] = DONE
         s.pieces[3] = SKIP
     } })
-    let got = claim_next(shared, bits, true, 0, lead, false).unwrap_or(99)
+    let got = claim_next(shared, Vec.new(), bits, true, 0, lead, false, false).unwrap_or(99)
     assert got == 1
     // The DONE and SKIP entries are never reused: the only free piece left is 0.
-    let rest = claim_next(shared, bits, true, 0, lead, false).unwrap_or(99)
+    let rest = claim_next(shared, Vec.new(), bits, true, 0, lead, false, false).unwrap_or(99)
     assert rest == 0
     std.sync.Shared.release_mutex(move shared)
 }
@@ -50,7 +50,7 @@ test "head selector ignores the cursor and walks from the lowest free piece" {
     let bits: Vec<u8> = Vec.filled(1, 255u8)
     let no_lead: Vec<u64> = Vec.new()
     // The cursor says 4, `head` still hands out 0 first.
-    let got = claim_next(shared, bits, true, 4, no_lead, true).unwrap_or(99)
+    let got = claim_next(shared, Vec.new(), bits, true, 4, no_lead, true, false).unwrap_or(99)
     assert got == 0
     std.sync.Shared.release_mutex(move shared)
 }
@@ -73,4 +73,167 @@ test "the bad piece list is comma separated and bounded" {
         i += 1
     }
     assert index_list(many) == "0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, ..."
+}
+
+/// B-13: the peer's extended handshake is the only place it names the id we must use when we
+/// send it our roster, so reading it is the first half of the exchange.
+fn test_exchange() -> Exchange {
+    Exchange { enabled: true, their_id: 0u8, sent: Vec.new(), last_ns: 0, self_port: 0 }
+}
+
+test "a BEP 10 handshake names the peer's ut_pex id" {
+    let ex = test_exchange()
+    let body = std.bytes.Bytes.with_capacity(32)
+    body.push_byte(0)
+    body.push_str("d1:md6:ut_pexi3eee")
+    pex_learn(mut ex, body)
+    assert ex.their_id == 3
+}
+
+test "a handshake without ut_pex leaves the exchange silent" {
+    let ex = test_exchange()
+    let body = std.bytes.Bytes.with_capacity(32)
+    body.push_byte(0)
+    body.push_str("d1:md11:ut_metadatai1eee")
+    pex_learn(mut ex, body)
+    assert ex.their_id == 0
+}
+
+/// B-13: a synthetic swarm — the counts are what `baria2.pieces.Avail` would hold after a few
+/// peers registered their bitfields.
+fn counts_of(values: Vec<u64>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(values.len())
+    let i: u64 = 0
+    while i < values.len() {
+        out.push(values[i].to_u32())
+        i += 1
+    }
+    out
+}
+
+test "rarest-first takes the piece the fewest peers advertise" {
+    let shared = b31_state(4)
+    // Piece 3 has no copy at all, 1 has one, 2 has two, 0 has three.
+    let counts = counts_of({
+        let v: Vec<u64> = Vec.new()
+        v.push(3)
+        v.push(1)
+        v.push(2)
+        v.push(0)
+        v
+    })
+    let bits: Vec<u8> = Vec.filled(1, 255u8)
+    let no_lead: Vec<u64> = Vec.new()
+
+    let first = claim_next(shared, counts.clone(), bits.clone(), true, 0, no_lead.clone(), false, false).unwrap_or(99)
+    assert first == 3
+    let second = claim_next(shared, counts.clone(), bits.clone(), true, 0, no_lead.clone(), false, false).unwrap_or(99)
+    assert second == 1
+    let third = claim_next(shared, counts.clone(), bits.clone(), true, 0, no_lead.clone(), false, false).unwrap_or(99)
+    assert third == 2
+    let fourth = claim_next(shared, counts.clone(), bits.clone(), true, 0, no_lead.clone(), false, false).unwrap_or(99)
+    assert fourth == 0
+    std.sync.Shared.release_mutex(move shared)
+}
+
+test "a tie in the rarest-first scan falls back to the cursor ring" {
+    let shared = b31_state(6)
+    let counts = counts_of({
+        let v: Vec<u64> = Vec.new()
+        let i: u64 = 0
+        while i < 6 { v.push(2); i += 1 }
+        v
+    })
+    let bits: Vec<u8> = Vec.filled(1, 255u8)
+    let no_lead: Vec<u64> = Vec.new()
+    // Every piece has two copies: the cursor decides, exactly as before B-13.
+    let first = claim_next(shared, counts.clone(), bits.clone(), true, 4, no_lead.clone(), false, false).unwrap_or(99)
+    assert first == 4
+    let second = claim_next(shared, counts.clone(), bits.clone(), true, 4, no_lead.clone(), false, false).unwrap_or(99)
+    assert second == 5
+    let third = claim_next(shared, counts.clone(), bits.clone(), true, 4, no_lead.clone(), false, false).unwrap_or(99)
+    assert third == 0
+    std.sync.Shared.release_mutex(move shared)
+}
+
+test "rarest-first only claims pieces this peer actually has" {
+    let shared = b31_state(4)
+    let counts = counts_of({
+        let v: Vec<u64> = Vec.new()
+        v.push(5)
+        v.push(5)
+        v.push(0)   // rarest, but this peer does not have it
+        v.push(5)
+        v
+    })
+    // Bits for pieces 0, 1 and 3 only: 0b1101, top bit first.
+    let bits: Vec<u8> = Vec.filled(1, 208u8)
+    let no_lead: Vec<u64> = Vec.new()
+    let got = claim_next(shared, counts, bits, true, 0, no_lead, false, false).unwrap_or(99)
+    assert got == 0
+    std.sync.Shared.release_mutex(move shared)
+}
+
+test "the B-31 priority list still wins over rarest-first" {
+    let shared = b31_state(4)
+    let counts = counts_of({
+        let v: Vec<u64> = Vec.new()
+        v.push(9)
+        v.push(0)
+        v.push(9)
+        v.push(9)   // the priority piece, and the most common one
+        v
+    })
+    let bits: Vec<u8> = Vec.filled(1, 255u8)
+    let lead: Vec<u64> = Vec.new()
+    lead.push(3)
+    let got = claim_next(shared, counts, bits, true, 1, lead, false, true).unwrap_or(99)
+    assert got == 3
+    std.sync.Shared.release_mutex(move shared)
+}
+
+test "endgame claims a piece another peer already has in flight" {
+    let shared = b31_state(3)
+    let counts = counts_of({
+        let v: Vec<u64> = Vec.new()
+        v.push(2)
+        v.push(1)
+        v.push(3)
+        v
+    })
+    let bits: Vec<u8> = Vec.filled(1, 255u8)
+    let no_lead: Vec<u64> = Vec.new()
+    // Every piece is already being fetched by someone else.
+    std.sync.Shared.with_mutex(shared, { mut s => {
+        s.pieces[0] = CLAIMED
+        s.pieces[1] = CLAIMED
+        s.pieces[2] = CLAIMED
+    } })
+    // Without endgame there is nothing to do at all.
+    let idle = claim_next(shared, counts.clone(), bits.clone(), true, 0, no_lead.clone(), false, false)
+    assert idle.is_none()
+    // In endgame the rarest of the in-flight pieces is worth a second request.
+    let dupe = claim_next(shared, counts.clone(), bits.clone(), true, 0, no_lead.clone(), false, true).unwrap_or(99)
+    assert dupe == 1
+    std.sync.Shared.release_mutex(move shared)
+}
+
+test "endgame leaves a finished piece alone and never revives a skip" {
+    let shared = b31_state(3)
+    let counts = counts_of({
+        let v: Vec<u64> = Vec.new()
+        v.push(0)
+        v.push(0)
+        v.push(0)
+        v
+    })
+    let bits: Vec<u8> = Vec.filled(1, 255u8)
+    let no_lead: Vec<u64> = Vec.new()
+    std.sync.Shared.with_mutex(shared, { mut s => {
+        s.pieces[0] = DONE
+        s.pieces[1] = SKIP
+    } })
+    let dupe = claim_next(shared, counts, bits, true, 0, no_lead, false, true).unwrap_or(99)
+    assert dupe == 2
+    std.sync.Shared.release_mutex(move shared)
 }

@@ -2502,6 +2502,136 @@ else
   say "  skip B-31 unit tests: no blood toolchain at $BLOOD_BIN"
 fi
 
+say "== peer exchange (B-13) =="
+# Peer A holds no piece at all but speaks ut_pex: its extended handshake declares the
+# extension and its first pex message names peer B, which does hold the payload. A downloader
+# that honours BEP 11 reaches B and finishes byte-exact; one that does not stays stuck at A.
+# The fixture logs every extended message either peer receives, so what crossed the wire is
+# asserted instead of guessed.
+B13_DIR="$TOR/b13"; mkdir -p "$B13_DIR/home"
+pex_start() { # announce log
+  local mode="$1" log="$2"
+  local tp pa pb
+  tp=$(free_port); pa=$(free_port); pb=$(free_port)
+  python3 tests/torrent_pex.py --payload "$B13_DIR/src.bin" --torrent "$B13_DIR/t.torrent" \
+    --size 262144 --piece 16384 --tracker-port "$tp" --pex-port "$pa" --data-port "$pb" \
+    --announce "$mode" --log "$log" >"$B13_DIR/srv.log" 2>&1 &
+  SEED_PID=$!
+  for _ in $(seq 1 50); do grep -q "pex:" "$B13_DIR/srv.log" 2>/dev/null && break; sleep 0.1; done
+  wait_port "$tp"; wait_port "$pa"; wait_port "$pb"
+}
+b13_hash() { shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; }
+
+pex_start pex "$B13_DIR/pex.log"
+B13_SRC=$(b13_hash "$B13_DIR/src.bin")
+$BIN -q -d "$B13_DIR/out-pex" --listen-port "$(free_port)" --no-default-trackers \
+  --no-dht-announce "$B13_DIR/t.torrent"
+expect_code "B-13: a ut_pex torrent downloads" 0 $?
+if [ "$(b13_hash "$B13_DIR/out-pex/src.bin")" = "$B13_SRC" ]; then
+  ok "B-13: the peer named over ut_pex served the payload byte-exact"
+else
+  bad "B-13: the pex download differs (the named peer was not used)"
+fi
+if grep -q "^B pex added=" "$B13_DIR/pex.log"; then
+  ok "B-13: baria2 sent the connected peer a ut_pex message"
+else
+  bad "B-13: baria2 never sent a ut_pex message ($(tr '\n' ';' < "$B13_DIR/pex.log"))"
+fi
+if grep -q "^A ext-handshake" "$B13_DIR/pex.log"; then
+  ok "B-13: baria2 declared ut_pex in its extended handshake"
+else
+  bad "B-13: no extended handshake reached the ut_pex peer"
+fi
+stop_seed
+
+# The tracker points straight at the payload peer here, so the download succeeds without any
+# peer exchange at all — and the log proves whether an extended message was sent.
+pex_start data "$B13_DIR/on.log"
+$BIN -q -d "$B13_DIR/out-on" --listen-port "$(free_port)" --no-default-trackers \
+  --no-dht-announce "$B13_DIR/t.torrent"
+expect_code "B-13: the same torrent without pex discovery downloads" 0 $?
+if [ "$(b13_hash "$B13_DIR/out-on/src.bin")" = "$B13_SRC" ]; then
+  ok "B-13: the plain download is byte-exact"
+else
+  bad "B-13: the plain download differs"
+fi
+if grep -q "^B ext-handshake" "$B13_DIR/on.log"; then
+  ok "B-13: ut_pex is on by default"
+else
+  bad "B-13: no extended handshake was sent by default"
+fi
+stop_seed
+
+pex_start data "$B13_DIR/off.log"
+$BIN -q -d "$B13_DIR/out-off" --listen-port "$(free_port)" --no-default-trackers \
+  --no-dht-announce --no-ut-pex "$B13_DIR/t.torrent"
+expect_code "B-13: --no-ut-pex still downloads" 0 $?
+if [ "$(b13_hash "$B13_DIR/out-off/src.bin")" = "$B13_SRC" ]; then
+  ok "B-13: --no-ut-pex download is byte-exact"
+else
+  bad "B-13: --no-ut-pex download differs"
+fi
+if [ -s "$B13_DIR/off.log" ]; then
+  bad "B-13: --no-ut-pex still sent an extended message ($(tr '\n' ';' < "$B13_DIR/off.log"))"
+else
+  ok "B-13: --no-ut-pex sends no extended message"
+fi
+stop_seed
+
+pex_start data "$B13_DIR/cfg.log"
+printf 'ut-pex = false\n' > "$B13_DIR/home/.baria2.toml"
+HOME="$B13_DIR/home" $BIN -q -d "$B13_DIR/out-cfg" --listen-port "$(free_port)" \
+  --no-default-trackers --no-dht-announce "$B13_DIR/t.torrent"
+expect_code "B-13: config ut-pex = false still downloads" 0 $?
+if [ "$(b13_hash "$B13_DIR/out-cfg/src.bin")" = "$B13_SRC" ]; then
+  ok "B-13: the config-key download is byte-exact"
+else
+  bad "B-13: the config-key download differs"
+fi
+if [ -s "$B13_DIR/cfg.log" ]; then
+  bad "B-13: config ut-pex = false still sent an extended message"
+else
+  ok "B-13: config ut-pex = false silences the exchange"
+fi
+stop_seed
+printf 'ut-pex = maybe\n' > "$B13_DIR/home/.baria2.toml"
+HOME="$B13_DIR/home" $BIN -q -d "$B13_DIR/out-cfgbad" "$B13_DIR/t.torrent" >/dev/null 2>&1
+expect_code "B-13: a bad ut-pex value is a usage error" 2 $?
+
+if $BIN --help 2>&1 | grep -q -- "--no-ut-pex"; then
+  ok "B-13: --no-ut-pex is in --help"
+else
+  bad "B-13: --help does not document --no-ut-pex"
+fi
+
+# The wire format and the scheduler branches no wall-clock test pins down.
+if [ -x "$BLOOD_BIN" ]; then
+  for b13_case in "baria2.pex.ut_pex encodes the BEP 11 fixture byte for byte" \
+                   "baria2.pex.ut_pex decodes the BEP 11 fixture" \
+                   "baria2.pex.a ut_pex message without dropped still decodes" \
+                   "baria2.pex.a ut_pex message with a flag count that disagrees is refused" \
+                   "baria2.pex.a non-pex or truncated ut_pex body is refused" \
+                   "baria2.pex.the added list is bounded, so one message cannot flood the roster" \
+                   "baria2.pex.the extended handshake names ut_pex with the message id we chose" \
+                   "baria2.pex.ip text and value round trip" \
+                   "baria2.torrent_engine.rarest-first takes the piece the fewest peers advertise" \
+                   "baria2.torrent_engine.a tie in the rarest-first scan falls back to the cursor ring" \
+                   "baria2.torrent_engine.rarest-first only claims pieces this peer actually has" \
+                   "baria2.torrent_engine.the B-31 priority list still wins over rarest-first" \
+                   "baria2.torrent_engine.endgame claims a piece another peer already has in flight" \
+                   "baria2.torrent_engine.endgame leaves a finished piece alone and never revives a skip" \
+                   "baria2.torrent_engine.a BEP 10 handshake names the peer's ut_pex id"; do
+    if "$BLOOD_BIN" test "$b13_case" --engine native > "$WORK/b13-unit.log" 2>&1; then
+      ok "B-13: ${b13_case#baria2.*.}"
+    else
+      bad "B-13: ${b13_case#baria2.*.}"
+      tail -n 4 "$WORK/b13-unit.log" | sed 's/^/       /'
+    fi
+  done
+else
+  say "  skip B-13 unit tests: no blood toolchain at $BLOOD_BIN"
+fi
+
 say "== dht announce + node table =="
 start_seed "$TOR/ap.bin" "$TOR/ap.torrent" --size 262144 --piece 32768 --tracker-port 49390 --peer-port 49391 --dht-port 49392
 AP_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)

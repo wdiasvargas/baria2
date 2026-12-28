@@ -1,0 +1,193 @@
+namespace baria2.pex
+
+/// BEP 11: one `ut_pex` message may carry at most this many peers in `added`/`dropped`,
+/// so a single message cannot grow the roster without bound.
+pub const MAX_ENTRIES: u64 = 50
+
+/// The extended handshake this peer sends: "I understand ut_pex, message id `id`".
+/// `d1:md11:ut_pexi<id>eee` — the same shape `baria2.metadata` sends for ut_metadata,
+/// so a peer that speaks both only needs one handshake.
+pub fn handshake(ut_pex: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(24)
+    b.push_byte(0)
+    b.push_str("d1:md6:ut_pexi")
+    b.push_u64(ut_pex.to_u64())
+    b.push_str("eee")
+    b
+}
+
+/// One `ut_pex` payload. Addresses are IPv4 only: BEP 11 carries the 6-byte compact
+/// `ip:port` form, so a peer known by a host name is simply not advertised.
+pub struct Update {
+    /// Peers the sender offers, `(ip, port)` with the IP as a 32-bit value.
+    pub added: Vec<(u64, u64)>,
+    /// One flags byte per added peer (BEP 11 `added.f`, bit 0 = prefers encryption).
+    pub flags: Vec<u8>,
+    /// Peers the sender lost, `(ip, port)`.
+    pub dropped: Vec<(u64, u64)>,
+}
+
+pub fn empty() -> Update {
+    Update { added: Vec.new(), flags: Vec.new(), dropped: Vec.new() }
+}
+
+fn put_key(mut out: std.bytes.Bytes, key: str) {
+    out.push_u64(key.len())
+    out.push_byte(58)
+    out.push_str(key)
+}
+
+/// Writes one compact `ip:port` entry: four IP bytes, then two big-endian port bytes.
+fn put_compact(mut out: std.bytes.Bytes, ip: u64, port: u64) {
+    out.push_byte((ip / 16777216 % 256).to_u8())
+    out.push_byte((ip / 65536 % 256).to_u8())
+    out.push_byte((ip / 256 % 256).to_u8())
+    out.push_byte((ip % 256).to_u8())
+    out.push_byte((port / 256 % 256).to_u8())
+    out.push_byte((port % 256).to_u8())
+}
+
+/// The wire body of a `ut_pex` message: our declared extension id, then the bencoded
+/// dictionary BEP 11 specifies. `dropped` is omitted when nothing was lost, which is what
+/// libtorrent sends and what every decoder has to accept.
+pub fn encode(ext: u8, u: Update) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64 + (u.added.len() + u.dropped.len()) * 8)
+    out.push_byte(ext)
+    out.push_str("d")
+    let added = std.bytes.Bytes.with_capacity(u.added.len() * 6 + 1)
+    let flags = std.bytes.Bytes.with_capacity(u.added.len() + 1)
+    let i: u64 = 0
+    while i < u.added.len() && i < MAX_ENTRIES {
+        let (ip, port) = u.added[i]
+        put_compact(mut added, ip, port)
+        if i < u.flags.len() { flags.push_byte(u.flags[i]) } else { flags.push_byte(0) }
+        i += 1
+    }
+    put_key(mut out, "added")
+    out.push_u64(added.len())
+    out.push_byte(58)
+    out.push_bytes(added.view_of())
+    put_key(mut out, "added.f")
+    out.push_u64(flags.len())
+    out.push_byte(58)
+    out.push_bytes(flags.view_of())
+    if u.dropped.len() > 0 {
+        let dropped = std.bytes.Bytes.with_capacity(u.dropped.len() * 6 + 1)
+        let j: u64 = 0
+        while j < u.dropped.len() && j < MAX_ENTRIES {
+            let (ip, port) = u.dropped[j]
+            put_compact(mut dropped, ip, port)
+            j += 1
+        }
+        put_key(mut out, "dropped")
+        out.push_u64(dropped.len())
+        out.push_byte(58)
+        out.push_bytes(dropped.view_of())
+    }
+    out.push_str("e")
+    out
+}
+
+/// Turns a compact `ip:port` run into `(ip, port)` pairs; a length that is not a multiple
+/// of six is not a peer list at all.
+fn compact_pairs(raw: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    if raw.len() == 0 || raw.len() % 6 != 0 { return out }
+    let i: u64 = 0
+    while i < raw.len() {
+        let ip = raw[i].to_u64() * 16777216 + raw[i + 1].to_u64() * 65536 + raw[i + 2].to_u64() * 256 + raw[i + 3].to_u64()
+        let port = raw[i + 4].to_u64() * 256 + raw[i + 5].to_u64()
+        out.push((ip, port))
+        i += 6
+    }
+    out
+}
+
+/// Reads a `ut_pex` body — the extension id byte, then the bencoded dictionary. A message
+/// that does not parse, names no `added` list, or whose flag count disagrees with its
+/// address count is rejected whole: a peer must not corrupt the roster with half a list.
+pub fn decode(body: std.bytes.Bytes) -> Option<Update> {
+    if body.len() < 3 { return .None }
+    let raw = body.view_of()
+    if raw[0] == 0 { return .None }
+    let dict = std.bytes.Bytes.with_capacity(raw.len() - 1)
+    dict.push_bytes(raw[1..])
+    let doc = match baria2.bencode.parse(dict.into_vec()) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let root = doc.root.clone()
+    let added = match baria2.bencode.dict_get_str(doc, root, "added") {
+        .Some(span) => compact_pairs(baria2.bencode.bytes_of(doc, span)),
+        .None => return .None,
+    }
+    let flags: Vec<u8> = Vec.new()
+    match baria2.bencode.dict_get_str(doc, root, "added.f") {
+        .Some(span) => {
+            let raw_flags = baria2.bencode.bytes_of(doc, span)
+            let i: u64 = 0
+            while i < raw_flags.len() {
+                flags.push(raw_flags[i])
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    if flags.len() != added.len() { return .None }
+    let dropped = match baria2.bencode.dict_get_str(doc, root, "dropped") {
+        .Some(span) => compact_pairs(baria2.bencode.bytes_of(doc, span)),
+        .None => Vec.new<(u64, u64)>(),
+    }
+    // A sender that overfills the message is truncated rather than believed whole: the roster
+    // has its own ceiling, and dropping the rest of a real list would lose good peers.
+    let keep: Vec<(u64, u64)> = Vec.new()
+    let keep_flags: Vec<u8> = Vec.new()
+    let k: u64 = 0
+    while k < added.len() && k < MAX_ENTRIES {
+        keep.push(added[k])
+        keep_flags.push(flags[k])
+        k += 1
+    }
+    let keep_dropped: Vec<(u64, u64)> = Vec.new()
+    let d: u64 = 0
+    while d < dropped.len() && d < MAX_ENTRIES {
+        keep_dropped.push(dropped[d])
+        d += 1
+    }
+    .Some(Update { added: keep, flags: keep_flags, dropped: keep_dropped })
+}
+
+/// `a.b.c.d` as a 32-bit value; anything that is not four decimal octets is refused, so a
+/// host name never becomes a bogus address.
+pub fn ip_of(text: str) -> Option<u64> {
+    let parts = text.trim().split(".")
+    if parts.len() != 4 { return .None }
+    let ip: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let part = parts[i].clone().trim()
+        if part.len() == 0 || part.len() > 3 { return .None }
+        let got: Result<u64, ()> = try { .Ok(std.num.parse_u64(part)?) } catch { _ => .Err(()) }
+        let n = match got {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if n > 255 { return .None }
+        ip = ip * 256 + n
+        i += 1
+    }
+    .Some(ip)
+}
+
+/// The dotted-quad text of a 32-bit IPv4 value.
+pub fn ip_text(ip: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u64(ip / 16777216 % 256)
+    b.push_byte(46)
+    b.push_u64(ip / 65536 % 256)
+    b.push_byte(46)
+    b.push_u64(ip / 256 % 256)
+    b.push_byte(46)
+    b.push_u64(ip % 256)
+    b.to_str() ?? ""
+}

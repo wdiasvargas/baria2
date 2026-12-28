@@ -100,6 +100,9 @@ pub struct Config {
     /// B-31: `--stream-piece-selector`: `default` (per-peer cursor ring) or `head` (always
     /// the lowest free piece, so the payload arrives in order from the beginning).
     pub stream_piece_selector: str,
+    /// B-13: exchange peer addresses over `ut_pex` (BEP 11). `--no-ut-pex` or
+    /// `ut-pex = false` turns it off, and then the peer wire is exactly what it was before.
+    pub bt_ut_pex: bool,
     /// Merge an external tracker list into every torrent/magnet.
     pub default_trackers: bool,
     /// Where that list comes from (URL or local file); None means the built-in default.
@@ -269,6 +272,8 @@ usage: baria2 [options] <url...>
                                        default keeps the per-peer cursor ring; head always
                                        claims the lowest free piece, so the payload
                                        arrives in order from its beginning
+      --no-ut-pex                      do not exchange peer addresses with connected peers
+                                       over ut_pex (BEP 11)
       --tracker-list=<URL|FILE>        extra trackers for every torrent (default: the
                                        community list at cf.trackerslist.com)
       --no-default-trackers            keep only the torrent's own trackers
@@ -425,6 +430,8 @@ pub fn default_config() -> Config {
         bt_prioritize_head: 0,
         bt_prioritize_tail: 0,
         stream_piece_selector: "default".clone(),
+        // B-13: peer exchange is on by default, like every mainstream client.
+        bt_ut_pex: true,
         default_trackers: true,
         tracker_list: Option<str>.None,
         dht_announce: true,
@@ -485,6 +492,7 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
         if a == "-q" || a == "--quiet" { cfg.quiet = true; i += 1; continue }
         if a == "--no-default-trackers" { cfg.default_trackers = false; i += 1; continue }
         if a == "--no-dht-announce" { cfg.dht_announce = false; i += 1; continue }
+        if a == "--no-ut-pex" { cfg.bt_ut_pex = false; i += 1; continue }
         if a == "--no-netrc" { cfg.no_netrc = true; i += 1; continue }
         if a == "--" {
             // everything after -- is positional
@@ -1099,6 +1107,11 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
                 }
                 .Err(e) => { return .Err("baria2: ${source}: line ${line_no}: ${e.why}") }
             }
+        } else if key == "ut-pex" {
+            // B-13: the same switch as --no-ut-pex, with the value a config file can hold.
+            cfg.bt_ut_pex = config_bool(raw_value, key, line_no, source)?
+        } else if key == "bt-ut-pex" {
+            cfg.bt_ut_pex = config_bool(raw_value, key, line_no, source)?
         } else if key == "stream-piece-selector" {
             let spec = config_string(raw_value, key, line_no, source)?
             match baria2.priority.selector(spec.clone()) {
