@@ -25,7 +25,7 @@ behind it — the range engine, the peer wire, the DHT — in a language with no
 garbage collector, and no safety net, where every socket and every buffer has to be accounted
 for by hand.
 
-- ~17.6k lines of Blood across 43 modules, no C dependencies, no FFI shims.
+- ~18.2k lines of Blood across 44 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
 - Usenet (MVP): local `.nzb`, one NNTP provider over implicit TLS, AUTHINFO, `BODY` by
