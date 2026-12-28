@@ -354,13 +354,20 @@ fn sha256_hex(path: str, size: u64) -> Option<str> needs { std.sys.Fs } {
         let chunk = std.bytes.Bytes.with_capacity(want)
         let got: Result<u64, ()> = try { .Ok(std.sys.Fs.read_at(fd, at, want, mut chunk)?) } catch { _ => .Err(()) }
         match got {
-            .Ok(_) => std.crypto.Sha256.update(mut h, chunk.view_of()),
+            .Ok(n) => {
+                if n == 0 {
+                    std.sys.Fs.close_quiet(move fd)
+                    return .None
+                }
+                // Advance by the bytes actually read: a short read must not skip the gap.
+                std.crypto.Sha256.update(mut h, chunk.view_of())
+                at += n
+            }
             .Err(_) => {
                 std.sys.Fs.close_quiet(move fd)
                 return .None
             }
         }
-        at += want
     }
     std.sys.Fs.close_quiet(move fd)
     .Some(baria2.checksum.hex_of(std.crypto.Sha256.finish(mut h)))

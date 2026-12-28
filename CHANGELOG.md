@@ -16,7 +16,16 @@ phase lands with tests that prove the behaviour end to end.
   exit 3, all unreachable exit 6); `BARIA2_NNTP_SERVER` (comma list), `BARIA2_NNTP_USER` and
   `BARIA2_NNTP_PASS` fill in when neither flag nor `~/.baria2.toml` supplies them. Measured:
   `pipelined_max` 1 by default, 4 with `=4`; a 2-connection pool issues 2 STARTTLS upgrades. 44 new
-  suite cases (835 total) and a new `tests/nntp_pipelined_check.py` offset verifier.
+  suite cases and a new `tests/nntp_pipelined_check.py` offset verifier.
+
+### Fixed
+- `tests/upload_server.py`: the multipart parser no longer `strip()`s a chunk body, so a body whose
+  last byte is `0x0a` or `0x0d` is no longer shortened by one byte (a 300-byte body arrived as 299
+  and the client failed its digest check with exit 32 — the intermittent `build-and-test
+  (ubuntu-latest)` CI failure). The framing removes exactly one CRLF at each end of a part. Two
+  regression cases pin a body ending in `0x0a` and `0x0d` (suite: 837 total).
+- `src/upload.blood`: the post-upload `sha256_hex` advances by the bytes actually read, so a short
+  read cannot skip a gap and report a false digest mismatch.
 
 ### Changed
 - `install.sh` is now a one-command, idempotent bootstrap. Run from anywhere (`sh` on the downloaded

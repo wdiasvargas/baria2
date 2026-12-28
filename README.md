@@ -31,7 +31,7 @@ for by hand.
 - Usenet: local or `http(s)` `.nzb`, up to 4 NNTP providers in failover order (implicit TLS or
   STARTTLS on 119), AUTHINFO, `BODY` pipelining, streaming yEnc with per-part CRC32, positioned
   writes and resume.
-- 835 black-box tests that assert on bytes and exit codes, against local servers.
+- 837 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 

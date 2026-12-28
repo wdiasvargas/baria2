@@ -50,7 +50,13 @@ def parse_multipart(body, boundary):
     for part in parts:
         if not part or part in (b"--\r\n", b"--"):
             continue
-        part = part.strip(b"\r\n")
+        # The delimiter is surrounded by CRLF on both sides, so exactly one CRLF belongs to the
+        # framing. Never part.strip(b"\r\n"): a binary body may legitimately end in \r or \n,
+        # and strip() ate that byte (a 300-byte body became 299 on a 2/256 roll).
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
         if b"\r\n\r\n" not in part:
             continue
         head, data = part.split(b"\r\n\r\n", 1)

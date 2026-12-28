@@ -1128,6 +1128,25 @@ else
   bad "two-worker stdin upload is wrong: $(sh_json stdin2)"
 fi
 
+# The multipart framing owns exactly one CRLF at each end of a part: a body that itself ends in
+# 0x0a or 0x0d must survive the parser byte-for-byte (the fixture used to strip() it).
+for SH_TAIL in 0a 0d; do
+  python3 - "$WORK/stdin.tail$SH_TAIL" "$SH_TAIL" <<'PY'
+import sys
+open(sys.argv[1], 'wb').write(bytes((i * 7 + 3) % 251 + 1 for i in range(299)) + bytes([int(sys.argv[2], 16)]))
+PY
+  mkdir -p "$WORK/stdin_tail$SH_TAIL"
+  "$BIN" -q --upload="$SHURL" --file="$WORK/stdin.tail$SH_TAIL" --chunk-size=64 \
+    --upload-session="tail$SH_TAIL" -d "$WORK/stdin_tail$SH_TAIL" > /dev/null 2>&1
+  SH_TAIL_RC=$?
+  SH_TAIL_SHA=$(shasum -a 256 "$WORK/stdin.tail$SH_TAIL" | cut -d' ' -f1)
+  if [ "$SH_TAIL_RC" = 0 ] && [ "$(sh_field tail$SH_TAIL sha256)" = "$SH_TAIL_SHA" ]; then
+    ok "a body ending in 0x$SH_TAIL survives the multipart framing"
+  else
+    bad "a body ending in 0x$SH_TAIL was altered (exit $SH_TAIL_RC, $(sh_json tail$SH_TAIL))"
+  fi
+done
+
 # An empty pipe is a usage error, before any network I/O.
 mkdir -p "$WORK/stdin3"
 printf '' | \
