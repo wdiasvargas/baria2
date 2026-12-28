@@ -524,8 +524,29 @@ baria2 --socks=127.0.0.1:9050 http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaft
 
 Verified end to end: a 512 KiB file served from a hidden service came down through Tor and
 matched `curl --socks5-hostname` byte for byte (same SHA-256), and the same URL without
-`--socks` fails at DNS, as it must. Tor is slow and multi-hop, so expect tens of seconds for
-a few hundred kilobytes; the control channel of this feature is not throughput.
+`--socks` fails at DNS, as it must.
+
+Throughput on this lab's Tor path is about 30 KB/s: a 5 MiB transfer did not finish in 90 s even
+with curl, so the bottleneck is the circuit, not baria2 (curl and baria2 agree byte for byte). The
+knobs that move that number live in `torrc`:
+
+- **A dedicated entry guard.** `UseEntryGuards 1` with a small fixed `EntryNodes` set gives a
+  stable, already-warmed guard instead of a shared, queued one — the biggest single win here.
+  A guard you run yourself is the cleanest version of this.
+- **`MaxCircuitDirtiness 1800`** (default 600 s). A real-world download can outlast ten minutes;
+  raising this keeps the stream on one circuit instead of rebuilding mid-transfer. The trade-off
+  is longer exposure on a single circuit.
+- **A non-bottlenecked bridge.** `UseBridges 1` plus an `obfs4` or `snowflake` bridge with real
+  bandwidth: the bridge is often the throttled hop, and a fast bridge beats a slow exit.
+- **One connection.** `-x 1`: baria2 reuses the connection (B-01/B-02), and every extra connection
+  is another circuit.
+
+BitTorrent over the proxy is opt-in (`--allow-torrent-over-socks=true`) and deliberately TCP-only:
+every peer gets its own circuit, which Tor handles poorly, and DHT/`udp://` trackers are disabled
+for that run. Use it for small torrents, not for bulk.
+
+Tor is still multi-hop and high-latency; these knobs turn tens of seconds into seconds for a few
+hundred kilobytes, not into megabytes per second.
 
 `--socks=host:port` in general tunnels any HTTP/HTTPS request:
  Hostnames are handed

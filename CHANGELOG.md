@@ -206,6 +206,11 @@ phase lands with tests that prove the behaviour end to end.
   the local seeder and `tests/proxy.py`: byte-exact download through the proxy with CONNECT logged
   to the peer and tracker, no DHT query, a udp-only tracker exits 7, the refusal without the flag,
   the config key and invalid values (676 total).
+- B-17: documented Tor throughput and knobs in the README — measured ~30 KB/s on this path
+  (5 MiB did not finish in 90 s even with curl, so the circuit is the bottleneck), with a dedicated
+  entry guard (`UseEntryGuards`/`EntryNodes`), `MaxCircuitDirtiness 1800`, a non-bottlenecked
+  obfs4/snowflake bridge and `-x 1`; plus the B-16 note that torrent-over-SOCKS is TCP-only and
+  one circuit per peer. No code change.
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

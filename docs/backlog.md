@@ -177,11 +177,16 @@ not implemented. Tests with the local seeder and `tests/proxy.py` prove a byte-e
 download through the proxy (CONNECT logged for the peer and tracker), no DHT query, a udp-only
 tracker exiting 7, the refusal and exit 2 without the flag, the config key and invalid values.
 
-### B-17 — Tor for realistic file sizes (P2, M)
+### B-17 — Tor for realistic file sizes (P2, M) — DONE (documentation)
+
 Verified end to end (512 KiB through a hidden service, byte-identical to `curl --socks5-hostname`),
-but throughput is ~30 KB/s here and a 5 MiB transfer did not finish in 90 s even with curl. Worth
-documenting the knobs (dedicated entry guard, `MaxCircuitDirtiness`, a non-bottlenecked bridge)
-instead of leaving "Tor is slow" as the whole story.
+and throughput is ~30 KB/s here: a 5 MiB transfer did not finish in 90 s even with curl, so the
+circuit is the bottleneck, not baria2. The README's Tor section now documents the knobs that move
+that number — a dedicated entry guard (`UseEntryGuards`/`EntryNodes`), `MaxCircuitDirtiness 1800`
+against mid-transfer circuit rebuilds, a non-bottlenecked `obfs4`/`snowflake` bridge, and `-x 1`
+because every connection is another circuit — plus the B-16 note that torrent-over-SOCKS is
+TCP-only with one circuit per peer. No code change: the numbers and the parity with curl are the
+finding.
 
 ## Quality and operations
 
