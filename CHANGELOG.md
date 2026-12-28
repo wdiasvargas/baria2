@@ -122,6 +122,13 @@ phase lands with tests that prove the behaviour end to end.
   checksum rejection, verify-only, metadata-only, a 304 or an already-complete torrent), are waited
   for, and a nonzero exit prints a warning without changing the download exit; HTTP/batch/RPC and
   torrent selected files share the runner. An empty value exits 2 (491 total).
+- B-12: upload from stdin — `--file=-` spools stdin to `<dir>/baria2-stdin.bin` with a 1 MiB
+  loop, then runs the normal chunk planner (custom and S3 paths, rate limits and concurrency
+  unchanged); the session derives from the body SHA-256, the name from `--out` or `stdin.bin`, an
+  empty stdin exits 2 before any I/O, and the spool is removed on success / kept with its sidecar on
+  failure for replay-resume. Chunk hashing now reads each chunk from disk through one 1 MiB buffer
+  and computes SHA-256 while appending (custom `X-Chunk-SHA256` and S3 parts use the same bytes);
+  retries rebuild from disk, so an 8 MiB chunk is never held twice. 12 suite checks (507 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

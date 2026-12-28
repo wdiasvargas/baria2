@@ -111,9 +111,19 @@ counters) and 11 suite cases prove a 4-part byte-exact upload with exactly one c
 refused part aborting cleanly, a transient part retrying, and the custom contract remaining the
 default.
 
-### B-12 — Upload from stdin, and chunk hashing on disk (P2, M)
-`--file` requires a path and the size up front. Streaming from a pipe needs a different chunk
-planner (unknown total, `chunk_count` discovered at the end).
+### B-12 — Upload from stdin, and chunk hashing on disk (P2, M) — DONE
+
+`--file=-` spools stdin to `<dir>/baria2-stdin.bin` through a 1 MiB read/write loop and then uses
+the normal chunk planner, so the custom contract, S3 path, rate limits, upload-concurrency and
+resume semantics are unchanged. The spool costs the body's size on disk (memory stays flat);
+`--chunk-size` still bounds each request. The session is derived from the body SHA-256 (a pipe of
+equal length but different bytes starts a new session), the server name comes from `--out` or
+`stdin.bin`, an empty stdin exits 2 before network I/O, and the spool is removed on success or kept
+with its sidecar after a transfer failure for replay-resume. Chunk hashing moved to disk: a single
+1 MiB buffer reads each chunk, computes SHA-256 and appends into the destination body, so the custom
+`X-Chunk-SHA256` and the S3 parts use the same on-disk bytes and an 8 MiB chunk is never allocated
+twice; retries rebuild from disk. 12 suite checks cover byte-exact custom and S3 stdin uploads,
+two-worker stdin, empty stdin and spool cleanup.
 
 ### B-13 — BitTorrent: `ut_pex`, endgame, rarest-first, MSE/PE (P2, L)
 Documented as out of scope in the README. Peer exchange alone would noticeably improve magnet
