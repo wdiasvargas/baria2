@@ -45,6 +45,11 @@ phase lands with tests that prove the behaviour end to end.
   are marked SKIP (never requested, verified, reported or advertised while seeding), progress and
   resume use the selected bytes, and selection works for magnet/ut_metadata downloads too. 19 new
   suite cases (214 total).
+- B-10: per-chunk digests in the resume sidecar. The control file gains a trailing
+  `chunks N` / `chunk <idx> <offset> <len> <sha256>` block (old sidecars still parse and fall back
+  to the size check); a resume re-hashes sealed 1 MiB chunks, rewinds to the first bad chunk and
+  re-fetches from there while keeping the intact prefix. Checkpoints seal new digests every 4
+  ticks. 15 suite cases + 10 `blood test` units (224 total).
 
 ## [0.17.0] - 2026-12-27
 

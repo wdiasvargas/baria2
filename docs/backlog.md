@@ -77,11 +77,16 @@ every knob from the CLI (2/2, 8M over 2M, `-d`, `--user-agent`) and covers the r
 Run a command with `{file}` substituted, as aria2 and onionRush both offer. Small, but it is what
 turns the tool into a pipeline stage.
 
-### B-10 — Per-chunk digests in the resume sidecar (P1, M)
-The download sidecar records which ranges are complete but not what they contain, so a torn write
-or a truncated file is only caught by the whole-file checksum at the end. Storing a digest per
-segment (or per chunk on upload) would catch corruption at resume time instead of after a full
-re-download.
+### B-10 — Per-chunk digests in the resume sidecar (P1, M) — DONE
+
+The sidecar now appends a `chunks N` block of `chunk <idx> <offset> <len> <sha256>` lines after the
+segment table; a sidecar without the block (including one written by an older baria2) still parses
+and falls back to the trust-but-size-check behaviour. On resume every sealed 1 MiB chunk is
+re-hashed (only when all units overlapping it are complete); an unreadable or mismatched chunk
+rewinds the download to that chunk's offset, keeping the intact prefix and re-fetching the rest.
+The checkpoint thread seals new digests every 4 ticks and the failure path persists them. 15 suite
+cases (corrupt chunk re-fetched at exactly 1 MiB, foreign .part replaced, digest-less fallback,
+clean resume does not re-download) plus 10 `blood test` unit tests.
 
 ### B-11 — Standard multipart upload (S3/OpenStack style) (P1, L)
 The current field contract (`session`, `chunk_index`, `chunk_offset`, `chunk_count`, `filename`,
