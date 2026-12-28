@@ -154,6 +154,16 @@ phase lands with tests that prove the behaviour end to end.
   SKIPped pieces, the flagless order is unchanged and nine invalid values exit 2; 8 unit tests (580
   total). Documented caveats: priority is payload-wide rather than per-file, and with the default
   cursor `head=` alone matches the ascending default on a single peer.
+- B-36: follow a URL that is a torrent — `--follow-torrent` (default true, config key) decides on
+  the response `Content-Type: application/x-bittorrent` (media type only), else the `.torrent` URL
+  suffix, else a body starting with `d8:announce`; the finalized body is parsed as metainfo before
+  being handed to the engine (a mislabeled file stays on disk), the followed `.torrent` is removed
+  on success and kept on a failed payload run, `--exec` runs per payload file and `--checksum` is
+  skipped. `--follow-torrent=false` saves the `.torrent` like any download (including .torrent URLs;
+  proxy refusal is gated by the flag), while a torrent detected by Content-Type over a proxy is
+  refused. The download reports `Outcome.follow` and `run_entry` (which owns Env) follows it; an
+  RPC job refuses with the file saved. `--follow-metalink=true` exits 2, `=false` is accepted. 24
+  suite checks (577 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

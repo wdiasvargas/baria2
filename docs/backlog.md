@@ -352,10 +352,19 @@ worker pool, so accepting and answering status never blocks a transfer; a normal
 unchanged. Out of scope in this subset, and documented in the README: XML-RPC, `system.*`,
 pause/seek/resume, notifications and BitTorrent gids. 13 suite checks.
 
-### B-36 — Follow a URL that is a torrent (P2, S)
-`--follow-torrent` / `--follow-metalink`: when the response content type is
-`application/x-bittorrent`, hand the body to the BitTorrent engine instead of saving it. Small, and
-it removes a manual step that catches everyone once.
+### B-36 — Follow a URL that is a torrent (P2, S) — DONE
+
+`--follow-torrent` (default true, config key) follows a response whose `Content-Type` is
+`application/x-bittorrent` (media type only, parameters ignored), else a `.torrent` URL suffix when
+the type is absent, else a body opening with `d8:announce`. The finalized body is parsed as metainfo
+before it is handed over, so a mislabeled file stays on disk with a note; a followed `.torrent` is
+removed on success and kept after a failed payload run for resume; `--exec` runs from the engine on
+each payload file, never on the `.torrent`, and `--checksum` is skipped for a followed torrent.
+`--follow-torrent=false` saves the `.torrent` like any download (including `.torrent` URLs; the
+proxy refusal is gated by the flag), while a torrent detected by Content-Type over a configured
+proxy is refused. Because `torrent_engine.run_meta` needs `std.sys.Env`, the download only reports
+`Outcome.follow` and `run_entry` (which owns Env) follows it; a JSON-RPC job refuses and keeps the
+file. `--follow-metalink=true` exits 2 with a clear message, `=false` is accepted. 24 suite checks.
 
 ### B-37 — Parameterized URIs (P2, S)
 `--parameterized-uri`: expand `http://host/image[001-100].jpg` or `[a-z]` into many downloads. A
