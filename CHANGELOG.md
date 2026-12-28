@@ -16,6 +16,9 @@ phase lands with tests that prove the behaviour end to end.
 - B-15: `--socks` refuses a torrent or magnet with exit 2 and a clear message instead of
   letting DHT/`udp://` trackers and peer traffic bypass the proxy; HTTP(S) downloads keep using
   the proxy. 3 new suite cases.
+- B-18: `.github/workflows/bench.yml` now also runs weekly (`0 6 * * 1`), falls back to the
+  documented defaults when the dispatch inputs are empty, and keeps the CSV/JSON artifacts for
+  90 days. Verified locally with `./tests/bench.sh --size 8 --conns 1 --runs 1`.
 
 ## [0.17.0] - 2026-12-27
 

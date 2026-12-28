@@ -115,9 +115,12 @@ instead of leaving "Tor is slow" as the whole story.
 
 ## Quality and operations
 
-### B-18 — Scheduled benchmark runs (P1, S)
-`.github/workflows/bench.yml` is dispatch-only. A weekly run that stores the CSV would turn the
-benchmark into a regression detector instead of a one-off measurement.
+### B-18 — Scheduled benchmark runs (P1, S) — DONE
+
+`.github/workflows/bench.yml` now runs weekly (`cron: 0 6 * * 1`) in addition to
+`workflow_dispatch`; the dispatch inputs fall back to the documented defaults on a scheduled run
+(`256` MiB, `1,8` connections, `7` runs) and the CSV/JSON artifacts are retained for 90 days, so
+each run can be compared with the previous one. The bench command itself was verified locally.
 
 ### B-19 — Windows and ARM Linux in CI (P2, M)
 CI is `ubuntu-latest` x86-64 only; the toolchain claims other targets and nobody checks them.

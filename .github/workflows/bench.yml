@@ -4,6 +4,10 @@ name: bench
 # The numbers are useful for spotting a regression against a previous run on the same runner,
 # which is why the CSV is kept as an artifact.
 on:
+  # Weekly: the runner is noisy, but a stored CSV per run turns this into a trend line and a
+  # regression detector against the previous artifact (B-18).
+  schedule:
+    - cron: "0 6 * * 1"
   workflow_dispatch:
     inputs:
       size:
@@ -19,6 +23,11 @@ on:
 jobs:
   bench:
     runs-on: ubuntu-latest
+    env:
+      # workflow_dispatch inputs are empty on a schedule, so fall back to the documented defaults.
+      BENCH_SIZE: ${{ github.event.inputs.size || '256' }}
+      BENCH_CONNS: ${{ github.event.inputs.conns || '1,8' }}
+      BENCH_RUNS: ${{ github.event.inputs.runs || '7' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -54,13 +63,14 @@ jobs:
       # the previous artifact of this workflow, not by a threshold in CI.
       - name: Benchmark
         run: |
-          ./tests/bench.sh --size "${{ inputs.size }}" --conns "${{ inputs.conns }}" \
-                           --runs "${{ inputs.runs }}" --out bench-out | tee bench.txt
+          ./tests/bench.sh --size "$BENCH_SIZE" --conns "$BENCH_CONNS" \
+                           --runs "$BENCH_RUNS" --out bench-out | tee bench.txt
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: bench-results
+          retention-days: 90
           path: |
             bench-out/bench.csv
             bench-out/bench.json
