@@ -3433,6 +3433,128 @@ cmp_hash "B-32: localhost fallback bytes match curl" "$V6_WORK/e/f.bin"
 "$BIN" -q -x 1 -s 1 -d "$V6_WORK/f" -o f.bin "http://localhost:$V6_PORT/file.bin"
 expect_code "B-32: a name resolves to AAAA and dials IPv6" 0 $?
 cmp_hash "B-32: localhost IPv6 bytes match curl" "$V6_WORK/f/f.bin"
+
+# --disable-ipv6 is a promise: an IPv6 literal URL is refused with the URL exit code (3),
+# while IPv4 keeps working, and a name is only dialled through its A record.
+"$BIN" -q --disable-ipv6 "$V6BASE/file.bin" >/dev/null 2>&1
+expect_code "B-32: --disable-ipv6 refuses an IPv6 literal URL (exit 3)" 3 $?
+"$BIN" -q -x 1 -s 1 -d "$V6_WORK/g" -o f.bin --disable-ipv6 "$BASE/file.bin"
+expect_code "B-32: --disable-ipv6 keeps IPv4 downloads working" 0 $?
+cmp_hash "B-32: --disable-ipv6 IPv4 bytes match curl" "$V6_WORK/g/f.bin"
+# The v6-only server is reached via localhost's AAAA; with AAAA skipped the A record is
+# refused, so this is a connect failure (6), not a bad URL (3).
+"$BIN" -q --disable-ipv6 "http://localhost:$V6_PORT/file.bin" >/dev/null 2>&1
+expect_code "B-32: --disable-ipv6 skips AAAA answers" 6 $?
+for b32_bad in "--enable-dht6=maybe" "--enable-dht6=" "--disable-ipv6=1" "--disable-ipv6=yes"; do
+  "$BIN" -q "$b32_bad" "$BASE/file.bin" >/dev/null 2>&1
+  expect_code "B-32: ${b32_bad} is a usage error" 2 $?
+done
+if $BIN --help 2>&1 | grep -q -- "--enable-dht6" \
+   && $BIN --help 2>&1 | grep -q -- "--dht-entry-point6" \
+   && $BIN --help 2>&1 | grep -q -- "--disable-ipv6"; then
+  ok "B-32: the IPv6 flags are in --help"
+else
+  bad "B-32: --help does not document the IPv6 flags"
+fi
+
+# An IPv6-only DHT: a single node bound to ::1 answers find_node/get_peers, so a v6 socket
+# is the only way to reach it. A v4 bootstrap on a dead port makes that unambiguous.
+B32_TP=$(free_port); B32_PP=$(free_port); B32_DHT=$(free_port6); B32_LP=$(free_port)
+start_seed "$TOR/v6.bin" "$TOR/v6.torrent" --size 131072 --piece 32768 \
+  --tracker-port "$B32_TP" --peer-port "$B32_PP"
+B32_HASH=$(grep -o 'btih:[0-9a-f]*' "$WORK/seed.log" | head -1 | cut -d: -f2)
+B32_SRC=$(shasum -a 256 "$TOR/v6.bin" | cut -d' ' -f1)
+mkdir -p "$TOR/v6home/.cache/baria2" "$TOR/v6seed"
+cp "$TOR/v6.bin" "$TOR/v6seed/v6.bin"
+rm -f "$TOR/v6home/.cache/baria2/dht-nodes6.txt"
+python3 tests/dht_chain.py --host ::1 --base-port "$B32_DHT" --depth 1 \
+  --info-hash "$B32_HASH" --peer-port "$B32_PP" \
+  --log "$WORK/v6chain.log" --ready "$WORK/v6chain.ready" >"$WORK/v6chain.out" 2>&1 &
+CHAINJOB=$!
+for _ in $(seq 1 50); do [ -f "$WORK/v6chain.ready" ] && break; sleep 0.1; done
+
+HOME="$TOR/v6home" "$BIN" -q -d "$TOR/v6out" --listen-port "$B32_LP" --seed-time 0 \
+  --no-default-trackers --dht-bootstrap 127.0.0.1:1 --enable-dht6 \
+  --dht-entry-point6 "[::1]:$B32_DHT" \
+  "magnet:?xt=urn:btih:${B32_HASH}&dn=v6.bin"
+expect_code "B-32: a magnet resolved through an IPv6-only DHT node" 0 $?
+if [ "$(shasum -a 256 "$TOR/v6out/v6.bin" 2>/dev/null | cut -d' ' -f1)" = "$B32_SRC" ]; then
+  ok "B-32: IPv6 DHT payload is byte-exact"
+else
+  bad "B-32: IPv6 DHT payload differs"
+fi
+if grep -q '^node 0 get_peers' "$WORK/v6chain.log" 2>/dev/null; then
+  ok "B-32: the lookup asked the IPv6-only node"
+else
+  bad "B-32: the IPv6-only node was never asked"
+fi
+
+# The announcement reaches the same v6 node (its get_peers token is what announce needs),
+# and the table it taught us is persisted in the bracketed v6 form on its own file.
+HOME="$TOR/v6home" "$BIN" -q -d "$TOR/v6seed" --seed-time 0 \
+  --listen-port "$B32_LP" --no-default-trackers --dht-bootstrap 127.0.0.1:1 \
+  --enable-dht6 --dht-entry-point6 "[::1]:$B32_DHT" "$TOR/v6.torrent"
+expect_code "B-32: seed-only run with an IPv6 DHT announce" 0 $?
+if grep -q '^node 0 announce_peer' "$WORK/v6chain.log" 2>/dev/null; then
+  ok "B-32: announce_peer reached the IPv6-only node"
+else
+  bad "B-32: announce_peer never reached the IPv6-only node"
+fi
+B32_TABLE="$TOR/v6home/.cache/baria2/dht-nodes6.txt"
+if [ -s "$B32_TABLE" ] && grep -qE "^[0-9a-f]{40} \[::1\]:${B32_DHT}$" "$B32_TABLE"; then
+  ok "B-32: the IPv6 node table persisted with a bracketed literal"
+else
+  bad "B-32: IPv6 node table missing or malformed"
+fi
+B32_LOAD=$(HOME="$TOR/v6home" "$BIN" -d "$TOR/v6seed" --seed-time 0 \
+  --listen-port "$B32_LP" --no-default-trackers --dht-bootstrap 127.0.0.1:1 \
+  --enable-dht6 --dht-entry-point6 "[::1]:$B32_DHT" "$TOR/v6.torrent" 2>&1)
+if printf '%s' "$B32_LOAD" | grep -q "DHT node(s) from the saved table"; then
+  ok "B-32: the next run loaded the IPv6 table"
+else
+  bad "B-32: the IPv6 table was not reused"
+fi
+kill "$CHAINJOB" 2>/dev/null; wait "$CHAINJOB" 2>/dev/null
+CHAINJOB=""
+
+# The seeding listener is dual-stack under --enable-dht6, so an announced v6 peer has
+# somewhere to connect. Prove it with a plain TCP connect to ::1.
+B32_LP3=$(free_port)
+HOME="$TOR/v6home" "$BIN" -q -d "$TOR/v6seed" --seed-time 1 --listen-port "$B32_LP3" \
+  --no-default-trackers --no-dht-announce --enable-dht6 "$TOR/v6.torrent" >/dev/null 2>&1 &
+SEEDJOB=$!
+if python3 -c 'import socket,time,sys
+for _ in range(80):
+    try:
+        socket.create_connection(("::1", int(sys.argv[1])), 0.3).close(); sys.exit(0)
+    except OSError:
+        time.sleep(0.1)
+sys.exit(1)' "$B32_LP3"; then
+  ok "B-32: the seeder accepts a v6 peer on --listen-port"
+else
+  bad "B-32: no v6 listener behind --enable-dht6"
+fi
+kill "$SEEDJOB" 2>/dev/null; wait "$SEEDJOB" 2>/dev/null
+SEEDJOB=""
+stop_seed
+
+# Unit level: the endpoint grammar, nodes6 records, the saved-line extension and a routing
+# table holding both families.
+if [ -x "$BLOOD_BIN" ]; then
+  for b32_case in "baria2.dht.a bootstrap endpoint splits v4, names and bracketed or bare IPv6" \
+                   "baria2.dht.compact nodes6 records decode to IPv6 literals" \
+                   "baria2.dht.the saved node line carries both address families" \
+                   "baria2.dhttable.mixed address families share a table and closest_in splits them"; do
+    if "$BLOOD_BIN" test "$b32_case" --engine native > "$WORK/b32-unit.log" 2>&1; then
+      ok "B-32: ${b32_case#baria2.*.}"
+    else
+      bad "B-32: ${b32_case#baria2.*.}"
+      tail -n 4 "$WORK/b32-unit.log" | sed 's/^/       /'
+    fi
+  done
+else
+  say "  skip B-32 unit tests: no blood toolchain at $BLOOD_BIN"
+fi
 say "== per-connection progress and a friendly SIGINT (B-20) =="
 # Ctrl-C is a stop, not a crash: the .part and the control file stay behind, the run says how to
 # resume it, and the exit code is the project's incomplete one (7) — the same code a cancelled

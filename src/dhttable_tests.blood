@@ -76,6 +76,44 @@ fn node(byte0: u8, port: u16) -> Entry {
     Entry { id, host: "127.0.0.1", port, seen: 0, fails: 0 }
 }
 
+fn node6(byte0: u8, port: u16) -> Entry {
+    let id = [0u8; 20]
+    id[0] = byte0
+    Entry { id, host: "2001:db8::1", port, seen: 0, fails: 0 }
+}
+
+/// One table, both address families: XOR distance is agnostic, and `closest_in` picks the
+/// entries a socket of one family can dial.
+test "mixed address families share a table and closest_in splits them" {
+    assert is_v6_host("2001:db8::1")
+    assert is_v6_host("::1")
+    assert !is_v6_host("127.0.0.1")
+    assert !is_v6_host("router.bittorrent.com")
+    let t = new_table([0u8; 20])
+    assert insert(mut t, node(200u8, 7000))
+    assert insert(mut t, node(201u8, 7001))
+    assert insert(mut t, node6(202u8, 7100))
+    assert insert(mut t, node6(203u8, 7101))
+    assert len(t) == 4
+    // Both families are in the distance order when nothing filters.
+    let all_near = closest(t, [0u8; 20], 4)
+    assert all_near.len() == 4
+    // Each family on its own, still closest first.
+    let v4 = closest_in(t, [0u8; 20], 8, false)
+    assert v4.len() == 2
+    assert v4[0].id[0] == 200
+    assert v4[1].id[0] == 201
+    assert !is_v6_entry(v4[0])
+    let v6 = closest_in(t, [0u8; 20], 8, true)
+    assert v6.len() == 2
+    assert v6[0].id[0] == 202
+    assert v6[1].id[0] == 203
+    assert is_v6_entry(v6[0])
+    // Asking for more than a family holds is capped by the table, not by `want`.
+    assert closest_in(t, [0u8; 20], 1000, true).len() == 2
+    assert closest_in(t, [0u8; 20], 0, true).len() == 0
+}
+
 /// A bucket holds K nodes; a full bucket refuses newcomers until a slot is really free.
 test "a bucket stops at K and evicts only dead nodes" {
     let t = new_table([0u8; 20])

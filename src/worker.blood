@@ -71,7 +71,7 @@ pub fn open_conn(u: baria2.url.Url, policy: baria2.net.TlsPolicy) -> Result<std.
             }
         }
         .None => {
-            let attempt: Result<std.os.Fd, Failure> = try { .Ok(baria2.net.dial(u.host, u.port, policy.connect_ms)?) } catch {
+            let attempt: Result<std.os.Fd, Failure> = try { .Ok(baria2.net.dial(u.host, u.port, policy.connect_ms, policy.ipv6)?) } catch {
                 std.sys.IoError { .. } => .Err(failure(6, "connect to ${u.host}:${u.port} failed")),
                 _ => .Err(failure(6, "DNS resolution failed for ${u.host}")),
             }

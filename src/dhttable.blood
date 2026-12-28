@@ -98,6 +98,19 @@ pub fn same(a: [u8; 20], b: [u8; 20]) -> bool {
     true
 }
 
+/// Is this stored address an IPv6 literal? Every IPv6 literal carries a colon and no IPv4
+/// literal or DNS name does, so the text alone names the family. The table stays family
+/// agnostic — XOR distance does not care about addresses — and a caller picks the entries
+/// its socket can reach with `closest_in`.
+pub fn is_v6_host(host: str) -> bool {
+    host.contains(":")
+}
+
+pub fn is_v6_entry(e: Entry) -> bool {
+    is_v6_host(e.host)
+}
+
+
 fn entry_is(e: Entry, id: [u8; 20]) -> bool {
     same(e.id, id)
 }
@@ -275,6 +288,28 @@ pub fn closest(t: Table, target: [u8; 20], want: u64) -> Vec<Entry> {
         while j < t.buckets[i].entries.len() {
             match t.buckets[i].entries.get_cloned(j) {
                 .Some(e) => place(mut chosen, e, target, want),
+                .None => {}
+            }
+            j += 1
+        }
+        i += 1
+    }
+    chosen
+}
+
+/// The `want` nodes closest to `target` whose address a socket of that family can reach:
+/// `v6 == true` keeps IPv6 literals, `false` keeps IPv4 literals and DNS names.
+pub fn closest_in(t: Table, target: [u8; 20], want: u64, v6: bool) -> Vec<Entry> {
+    let chosen: Vec<Entry> = Vec.new()
+    if want == 0 { return chosen }
+    let i: u64 = 0
+    while i < t.buckets.len() {
+        let j: u64 = 0
+        while j < t.buckets[i].entries.len() {
+            match t.buckets[i].entries.get_cloned(j) {
+                .Some(e) => {
+                    if is_v6_entry(e) == v6 { place(mut chosen, e, target, want) }
+                }
                 .None => {}
             }
             j += 1

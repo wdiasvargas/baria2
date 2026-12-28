@@ -80,6 +80,25 @@ def compact(host, port):
     return socket.inet_aton(host) + struct.pack(">H", port)
 
 
+def is_v6(host):
+    try:
+        socket.inet_pton(socket.AF_INET6, host)
+        return True
+    except OSError:
+        return False
+
+
+def compact6(host, port):
+    return socket.inet_pton(socket.AF_INET6, host) + struct.pack(">H", port)
+
+
+def node_record(host, node_id, port):
+    """`nodes` (26-byte v4) or BEP 32 `nodes6` (38-byte v6), keyed accordingly."""
+    if is_v6(host):
+        return b"6:nodes638:" + node_id + compact6(host, port)
+    return b"5:nodes26:" + node_id + compact("127.0.0.1", port)
+
+
 def log(line):
     with LOG_LOCK:
         with open(ARGS.log, "a") as fh:
@@ -116,13 +135,13 @@ def serve(depth, sock):
             pass
         elif q == b"find_node":
             if not last:
-                r += b"5:nodes26:" + next_id + compact("127.0.0.1", next_port)
+                r += node_record(ARGS.host, next_id, next_port)
         elif q == b"get_peers":
             if last:
                 # The only node that knows the torrent: the seeder's peer address.
                 r += b"5:token4:tokn6:valuesl6:" + PEER + b"e"
             else:
-                r += b"5:nodes26:" + next_id + compact("127.0.0.1", next_port) + b"5:token4:tokn"
+                r += node_record(ARGS.host, next_id, next_port) + b"5:token4:tokn"
         else:
             try:
                 sock.sendto(b"d1:eli201e12:unsupportede1:t" + str(len(tx)).encode() + b":" + tx + b"1:y1:ee", addr)
@@ -139,6 +158,7 @@ def main():
     global ARGS, INFO_HASH, PEER
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-port", type=int, required=True)
+    ap.add_argument("--host", default="127.0.0.1", help="bind address; ::1 makes it an IPv6-only chain")
     ap.add_argument("--depth", type=int, default=40)
     ap.add_argument("--info-hash", required=True)
     ap.add_argument("--peer-port", type=int, required=True, help="the peer the last link announces")
@@ -151,13 +171,14 @@ def main():
     PEER = compact("127.0.0.1", ARGS.peer_port)
 
     open(ARGS.log, "w").close()
+    family = socket.AF_INET6 if is_v6(ARGS.host) else socket.AF_INET
     socks = []
     for depth in range(ARGS.depth):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.bind(("127.0.0.1", ARGS.base_port + depth))
+        sock = socket.socket(family, socket.SOCK_DGRAM)
+        sock.bind((ARGS.host, ARGS.base_port + depth))
         threading.Thread(target=serve, args=(depth, sock), daemon=True).start()
         socks.append(sock)
-    print("chain: %d nodes on udp/%d.." % (ARGS.depth, ARGS.base_port), flush=True)
+    print("chain: %d nodes on udp/%s:%d.." % (ARGS.depth, ARGS.host, ARGS.base_port), flush=True)
     if ARGS.ready:
         with open(ARGS.ready, "w") as fh:
             fh.write("ready\n")
