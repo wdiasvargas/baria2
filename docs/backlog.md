@@ -508,6 +508,17 @@ single-source torrent 2.3 s unthrottled vs 5.1 s at `--max-overall-download-limi
 Out of scope and unchanged: BEP 17 (`httpseeding`), multiple connections per mirror, UDP trackers
 over the webseed, MSE/PE.
 
+### B-40 — Move to Blood 0.0.26 and refresh `package.lock` (P1, S) — OPEN
+
+The 0.19.0 CI run installed Blood 0.0.26 (the installer resolves "latest") and `blood pkg fetch`
+refused the lock: `package.lock: 'http' exceeds its package.blood edge: the ref pin (expected
+refs/tags/v0.0.26 for toolchain 0.0.26; run blood pkg update)`. Every dependency is pinned to
+`refs/tags/v0.0.25`, the compiler the suite was validated on, so `ci.yml` now pins exactly that
+version instead of following HEAD. Moving forward: install 0.0.26, `blood pkg update`, read the
+shipped `UPGRADE.md` and `api-diff.txt`, rebuild, run the full suite on it, then bump the pin in
+`ci.yml` and `BLOOD_PIN` in `install.sh` in one commit, so a bisect lands on a tree that builds
+with the compiler it declares.
+
 ## Not planned, and why
 
 - **Metalink** (9 options): the format is moribund and nobody in this workflow publishes `.meta4`.
