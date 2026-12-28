@@ -54,3 +54,29 @@ jobs:
 
       - name: Functional suite
         run: bash tests/run_tests.sh
+
+  # install.sh is the documented path for a user, so it gets its own clean runners: the
+  # preflight must pass and the installed binary must run from the prefix it chose. Both
+  # architectures are exercised because the script branches on platform and CPU baseline.
+  installer:
+    name: installer (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Preflight
+        run: ./install.sh --check
+
+      - name: Install into a scratch prefix
+        run: ./install.sh --prefix "$RUNNER_TEMP/pfx"
+
+      - name: The installed binary runs
+        run: |
+          set -euo pipefail
+          test -x "$RUNNER_TEMP/pfx/bin/baria2"
+          "$RUNNER_TEMP/pfx/bin/baria2" --version
+

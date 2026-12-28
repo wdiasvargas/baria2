@@ -10,10 +10,15 @@ pinned here to **0.0.25**. Read `AGENTS.md` and, if you are new to the language,
 
 ```sh
 make check     # type/effect checking
-make lint      # advisories
+make lint      # advisories, informational (make lint-strict gates on them)
 make           # release build + strip
 make test      # black-box suite, must end with "failed: 0"
 ```
+
+`blood lint` reports advisories across the tree (mostly needless copies, plus a few silent catches
+and unused grants). `make lint` prints them and succeeds; `make lint-strict` is the same run with
+the exit status left intact, so a cleanup can land in its own change without making `make lint` a
+broken target in the meantime.
 
 A change is ready when:
 

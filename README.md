@@ -25,15 +25,16 @@ behind it — the range engine, the peer wire, the DHT — in a language with no
 garbage collector, and no safety net, where every socket and every buffer has to be accounted
 for by hand.
 
-- ~5.1k lines of Blood across 19 modules, no C dependencies, no FFI shims.
+- ~8.6k lines of Blood across 27 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
-- 119 black-box tests that assert on bytes and exit codes, against local servers.
+- 623 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
 - [Status](#status)
-- [Build](#build)
+- [Install](#install)
+- [Build and test](#build-and-test)
 - [Usage](#usage)
 - [Flags](#flags)
 - [Exit codes](#exit-codes)
@@ -64,28 +65,103 @@ for by hand.
 | 14 | 0.14.0 | SOCKS5 transport: HTTP(S) through a proxy, DNS resolved at the proxy |
 | 15 | 0.15.0 | Benchmarked against aria2c; the benchmark found and fixed a 134 ms floor |
 | 16 | 0.16.0 | Chunked multipart upload with resume and server-side digest verification |
+| 17 | 0.17.0 | Custom request headers (`--header`, `--user-agent`), `~/.baria2.toml` defaults layered under the CLI, and `make bench-upload` |
 
-Working on macOS (arm64) with Blood `0.0.25`. The suite is green:
+Working on macOS (arm64) and Linux x86-64-v3 with Blood `0.0.25`. The suite is green:
 
 ```
 $ make test
-passed: 119   failed: 0
+passed: 623   failed: 0
 ```
 
-## Build
+## Install
 
-Blood is pre-alpha and changes between releases; this tree is pinned to `0.0.25`.
+Two supported shapes: a one-command install into `~/.local` (no root, the default) and an
+optional system install into `/usr/local`.
+
+### Requirements
+
+| Requirement | Why | Notes |
+|---|---|---|
+| macOS 15+ arm64, or Linux x86_64 / arm64 | Blood ships `macos-arm64`, `linux-x86_64` and `linux-arm64` toolchains | 32-bit and Windows are not supported |
+| **Clang >= 16** | Blood emits opaque-pointer IR; Clang 14 (Debian 12's default) rejects it | on Debian/Ubuntu install the *versioned* package: `clang-16 lld-16` |
+| x86-64-v3 on Linux x86_64 | the toolchain and the built binary are compiled for that baseline | Haswell (2013) or newer; some VMs must use CPU type `host` |
+| `make`, `binutils` (`strip`), `git`, `curl` or `wget` | build step, smaller binary, `blood pkg fetch` (dependencies are git checkouts), toolchain download | `install.sh --check` lists what is missing |
+| ~2 GB free disk | toolchain (172 MB) + build cache (~185 MB) + clang (~210 MB) | the binary itself is ~2 MB |
+
+### One command
 
 ```sh
-curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
+git clone https://github.com/wdiasvargas/baria2 && cd baria2
+./install.sh                 # -> ~/.local/bin/baria2
+```
+
+It checks the platform and the CPU baseline, finds a Clang >= 16, installs the pinned Blood
+toolchain in `~/.blood`, fetches the dependencies recorded in `package.lock`, builds, and copies
+the binary into `~/.local/bin`. Every step is skipped when it is already satisfied, so a rerun is
+cheap and safe.
+
+Useful flags:
+
+```sh
+./install.sh --check              # report platform, CPU, clang and tooling; change nothing
+./install.sh --system             # /usr/local/bin/baria2 (needs root)
+./install.sh --prefix "$HOME/bin" # anywhere writable
+./install.sh --refresh-toolchain  # reinstall Blood even if 0.0.25 is present
+./install.sh --no-install         # build only, leave the binary in bin/
+```
+
+When a requirement is missing the script exits 2 and prints the exact package command for
+apt/dnf/pacman/zypper/apk/brew — it never tries to run `sudo` behind your back.
+
+### Manual install
+
+The same steps, done by hand:
+
+```sh
+# 1. toolchain (pinned to the version this tree is tested against)
+curl -fsSLo /tmp/blood-install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+test -s /tmp/blood-install.sh && sh /tmp/blood-install.sh --version 0.0.25
 export PATH="$HOME/.blood/bin:$PATH"
 
-make            # release build + strip -> bin/baria2
-make check      # type and effect checking
-make test       # black-box suite
-make bench      # parametrized, repeated download comparison against aria2c and curl
-make bench-upload  # chunked upload against curl (aria2c has no HTTP upload)
+# 2. dependencies — package.lock carries a provenance receipt per entry, so a fresh
+#    machine must fetch them before check/build
+blood pkg fetch
+
+# 3. build and install
+BLOOD_CC=/usr/bin/clang-16 make      # only needed when your default clang is older than 16
+make install PREFIX="$HOME/.local"
 ```
+
+**Why not `curl … | sh`?** Because a failed download is invisible: `sh` runs an empty script and
+the pipeline still exits 0. `ci.yml` already fetches the installer to a file and tests it with
+`test -s` before running it, for exactly this reason; do the same by hand.
+
+### Uninstall
+
+```sh
+make uninstall PREFIX="$HOME/.local"   # or: rm ~/.local/bin/baria2
+rm -rf ~/.blood ~/.cache/blood         # optional: the toolchain and build cache
+```
+
+## Build and test
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+make               # release build + strip -> bin/baria2
+make check         # type and effect checking
+make test          # black-box suite
+make lint          # style advisories (`blood lint` prints them, never fails)
+make lint-strict   # same, but exits non-zero when an advisory is present
+make bench         # parametrized, repeated download comparison against aria2c and curl
+make bench-upload  # chunked upload against curl (aria2c has no HTTP upload)
+make install PREFIX="$HOME/.local"   # copy bin/baria2 into PREFIX/bin
+```
+
+Build knobs: `BLOOD=` (compiler path, default `$HOME/.blood/bin/blood`), `BLOOD_CC=` (the C
+compiler Blood shells out to), `OUT=` (output path) and `STRIP=true` (keep symbols when
+`binutils` is not installed).
 
 ## Usage
 
@@ -566,9 +642,16 @@ missing.
 - **Blood's TLS stack is pre-alpha and unaudited.** This is a laboratory client; the parsing
   and protocol code is careful, the crypto underneath is not something to trust with secrets.
 - TLS 1.3 only (no 1.2 fallback), no session resumption, so each segment connection pays a
-  handshake; RSA trust anchors only.
+  handshake; RSA trust anchors only. A server that speaks only TLS 1.2 is refused with
+  `Alert { code: 40 }` at ServerHello — the same alert an expired or self-signed certificate
+  produces, because the handshake never reaches validation. `tls-v1-2.badssl.com` is the
+  reproducible case; other clients fetch from it.
 - BitTorrent is v1 only: no v2/hybrid torrents, no WebSocket trackers, no `ut_pex`, no
   endgame, no rarest-first picking, no encryption (MSE/PE).
+- **No webseed support (`url-list`, BEP 19).** A torrent whose swarm is thin but which carries
+  an HTTP webseed — Debian ISO torrents do — downloads zero bytes here while aria2c pulls the
+  same payload from the webseed at link speed. On the Debian 13.8 netinst torrent that is 0 B in
+  120 s against aria2c's 758 MiB at 13 MiB/s in the same window.
 - The DHT node answers queries but keeps no routing table of its own: it replies with the nodes
   it learned this run, and stores announcements in memory only (30-minute TTL). The saved node
   table is capped at 200 entries.
@@ -577,7 +660,9 @@ missing.
   are tried one after the other in resolver order — no Happy Eyeballs (RFC 8305), so an
   unreachable first family costs one connect timeout. The DHT and BitTorrent still use IPv4.
 - Choking is a fixed slot count (`--max-uploads`), not tit-for-tat.
-- No HTTP CONNECT proxy support (only SOCKS5) and no per-proxy credentials.
+- No HTTP CONNECT proxy support (only SOCKS5) and no per-proxy credentials, and `--socks` covers
+  HTTP(S) requests only: a torrent or magnet combined with it is refused with exit 2 (B-15) rather
+  than dialling DHT, `udp://` trackers and peers on the direct network.
 - The JSON-RPC surface (`--enable-rpc`) is a subset: `aria2.addUri`, `aria2.tellStatus`,
   `aria2.getGlobalStat`, `aria2.remove`, `aria2.forceRemove`, `aria2.getVersion`, HTTP
   downloads only. No XML-RPC, `system.*`, pause/seek, notifications or BitTorrent gids.
@@ -598,6 +683,7 @@ package.blood           package metadata, deps and capability grants
 src/                    the engine, one responsibility per module
 tests/                  fixtures (HTTP server, seeder, leecher) and the suite
 docs/                   architecture, protocols, testing, performance
+install.sh              platform/clang checks, toolchain, build, install into PREFIX/bin
 .github/workflows/ci.yml   check + build + suite
 ```
 
