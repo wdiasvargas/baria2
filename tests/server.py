@@ -8,6 +8,8 @@ exercise the fallback paths a downloader needs:
                  GET honours single `Range: bytes=start-end` (incl. open-ended) -> 206
   /norange.bin   same body size, no Accept-Ranges, ignores Range -> always 200 full body
   /redirect     302 -> /file.bin (relative Location, exercises redirect following)
+  /redirect6    302 -> the same file as an absolute URL on the bound host, bracketed when it is
+                 an IPv6 literal (B-32: the next hop must parse and dial `[::1]`)
   /hop?n=3      n chained 302s, then /file.bin (redirect-limit test)
   /missing      404
   /slow.bin     body of --size bytes sent in 64 KiB chunks with --chunk-delay seconds
@@ -45,7 +47,10 @@ exercise the fallback paths a downloader needs:
                   counted by (path, client port), so reuse shows up as fewer connections than
                   requests.
 
-Usage: python3 server.py [--port 8080] [--size 1048576] [--chunk-delay 0.05]
+Usage: python3 server.py [--port 8080] [--host 127.0.0.1] [--size 1048576] [--chunk-delay 0.05]
+
+--host ::1 (or --ipv6) binds a loopback IPv6 address only, which is how the suite proves the
+IPv6 path end to end (B-32). The default stays 127.0.0.1 so IPv4 tests are untouched.
 """
 import argparse
 import base64
@@ -154,6 +159,18 @@ def slow_port_for(path, port):
         if path not in SLOW_PORTS:
             SLOW_PORTS[path] = port
         return SLOW_PORTS[path] == port
+
+
+def bind_host() -> str:
+    """Address the server binds (B-32: IPv4 loopback by default, or an IPv6 one)."""
+    if ARGS.host:
+        return ARGS.host
+    return "::1" if ARGS.ipv6 else "127.0.0.1"
+
+
+def shown_host(host: str) -> str:
+    """A host as a URL writes it: an IPv6 literal is bracketed."""
+    return f"[{host}]" if ":" in host else host
 
 
 def build_body(size: int) -> bytes:
@@ -600,6 +617,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/redirect":
             self._redirect("/file.bin")
             return
+        if path == "/redirect6":
+            # B-32: an absolute Location on this server, `http://[::1]:PORT/file.bin` when it
+            # is bound to IPv6, so the redirect hop has to parse the brackets and dial it.
+            scheme = "https" if ARGS.tls_cert else "http"
+            self._redirect(f"{scheme}://{shown_host(bind_host())}:{ARGS.port}/file.bin")
+            return
         if path == "/hop":
             n = 3
             if "?" in self.path:
@@ -623,6 +646,8 @@ def main():
     global ARGS, BODY, ETAG
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--host", default=None, help="bind address (default 127.0.0.1; `::1` serves IPv6 only)")
+    ap.add_argument("--ipv6", action="store_true", help="bind ::1, i.e. the same as --host ::1 (B-32)")
     ap.add_argument("--size", type=int, default=1024 * 1024)
     ap.add_argument("--chunk-delay", type=float, default=0.05)
     ap.add_argument("--tls-cert", default=None, help="serve HTTPS with this PEM certificate")
@@ -634,15 +659,16 @@ def main():
     ETAG = 'W/"' + hashlib.sha256(BODY).hexdigest()[:16] + '"'
     class Server(ThreadingHTTPServer):
         request_queue_size = 128
+        address_family = socket.AF_INET6 if ":" in bind_host() else socket.AF_INET
 
-    srv = Server(("127.0.0.1", ARGS.port), Handler)
+    srv = Server((bind_host(), ARGS.port), Handler)
     srv.daemon_threads = True
     scheme = "https" if ARGS.tls_cert else "http"
     if ARGS.tls_cert:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(ARGS.tls_cert, ARGS.tls_key or ARGS.tls_cert)
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
-    sys.stderr.write(f"srv: listening on {scheme}://127.0.0.1:{ARGS.port} size={len(BODY)} etag={ETAG}\n")
+    sys.stderr.write(f"srv: listening on {scheme}://{shown_host(bind_host())}:{ARGS.port} size={len(BODY)} etag={ETAG}\n")
     sys.stderr.flush()
     try:
         srv.serve_forever()

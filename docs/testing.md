@@ -45,7 +45,8 @@ one exits 32 **and** leaves no file behind.
 
 ## What is not covered
 
-- IPv6-only networks and Windows.
+- Windows, and IPv6 outside the HTTP path: the DHT and BitTorrent still use IPv4, and the IPv6
+  checks run on loopback (`::1`), never against a live IPv6-only network.
 - HTTP CONNECT proxies: the proxy fixtures speak SOCKS5 (`tests/proxy.py`), which is the only
   transport the client implements. Proxy selection itself (per scheme, `--all-proxy`,
   `--proxy-bypass`, `--no-proxy`) is covered by asserting on the CONNECTs the fixture logs.

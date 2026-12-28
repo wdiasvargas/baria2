@@ -21,17 +21,33 @@ fn connect_budget(ms: u64) -> Option<std.os.Timespec> {
     .Some(std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: ((ms % 1000) * 1000000).to_i64() })
 }
 
-/// Resolves `host` (IP literal or DNS name) and returns the first address that connects.
-/// TCP_NODELAY and SIGPIPE suppression are applied by `std.sys.Net.connect`.
+/// The bare address behind a host: a URL authority brackets an IPv6 literal (`[::1]`), while
+/// `IpAddr.parse` and `Dns.resolve` want it without the brackets. Anything not fully bracketed
+/// is returned unchanged (DNS names and IPv4 literals never are).
+fn bare_host(host: str) -> str {
+    let n = host.len()
+    if n >= 2 && host.byte(0) == 91 && host.byte(n - 1) == 93 { return host[1..n - 1].clone() }
+    host.clone()
+}
+
+/// Resolves `host` (IPv4/IPv6 literal — bare or bracketed as a URL writes it — or a DNS name)
+/// and returns the first address that connects. TCP_NODELAY and SIGPIPE suppression are
+/// applied by `std.sys.Net.connect`.
+///
+/// For a DNS name every address the resolver returned, A and AAAA alike, is tried one after
+/// the other in resolver order. There is no Happy Eyeballs (RFC 8305): no parallel attempts
+/// and no per-family head start, so an unreachable first family costs one connect budget
+/// (`--connect-timeout`) before the next address is tried (B-32).
 pub fn dial(host: str, port: u16, connect_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.sys.DnsError } {
-    let as_ip = try { std.sys.IpAddr.parse(host)? }
+    let name = bare_host(host)
+    let as_ip = try { std.sys.IpAddr.parse(name)? }
     match as_ip {
         .Ok(ip) => {
             return std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), connect_budget(connect_ms))?
         }
         .Err(_) => {}
     }
-    let hosts = std.sys.Dns.resolve(host)?
+    let hosts = std.sys.Dns.resolve(name)?
     if hosts.len() == 0 { fail std.sys.DnsError.NotFound { host: host.clone() } }
     let addrs = std.sys.SocketAddr.from_dns(hosts, port) ?? { fail std.sys.DnsError.NotFound { host: host.clone() } }
     let i: u64 = 0
@@ -331,6 +347,9 @@ pub fn open(u: baria2.url.Url, policy: TlsPolicy) -> Result<http.Socket, OpenErr
         return .Err(OpenError.NoRoots)
     }
 
+    // B-32: `Url.host` is bare, so an IPv6 literal parses to `tls.ServerName.Ip6` here. TLS
+    // never sends an IP literal as SNI — it is only matched against `iPAddress` SANs — so an
+    // address URL needs no hostname and no SNI value.
     let parsed: Result<tls.ServerName, OpenError> = try { .Ok(tls.ServerName.parse(u.host)?) } catch {
         e => .Err(OpenError.Certificate { why: "bad server name: ${e}" }),
     }

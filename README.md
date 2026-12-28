@@ -550,6 +550,10 @@ missing.
 - The DHT node answers queries but keeps no routing table of its own: it replies with the nodes
   it learned this run, and stores announcements in memory only (30-minute TTL). The saved node
   table is capped at 200 entries.
+- IPv6 is on the HTTP path only: `http://[::1]:8080/file.bin` parses (the brackets stay in the
+  `Host:` header), an IPv6 literal is dialled directly, and a DNS name's A and AAAA addresses
+  are tried one after the other in resolver order — no Happy Eyeballs (RFC 8305), so an
+  unreachable first family costs one connect timeout. The DHT and BitTorrent still use IPv4.
 - Choking is a fixed slot count (`--max-uploads`), not tit-for-tat.
 - No HTTP CONNECT proxy support (only SOCKS5) and no per-proxy credentials.
 - The JSON-RPC surface (`--enable-rpc`) is a subset: `aria2.addUri`, `aria2.tellStatus`,
