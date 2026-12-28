@@ -93,6 +93,7 @@ jobs:
         run: apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
 
       - name: Run the installer as a user would
+        shell: bash
         run: |
           set -euo pipefail
           curl -fsSLo /tmp/baria2-install.sh \
@@ -101,6 +102,7 @@ jobs:
           sh /tmp/baria2-install.sh --prefix /tmp/pfx
 
       - name: The installed binary runs
+        shell: bash
         run: |
           set -euo pipefail
           test -x /tmp/pfx/bin/baria2
