@@ -377,6 +377,30 @@ file. `--follow-metalink=true` exits 2 with a clear message, `=false` is accepte
 `--parameterized-uri`: expand `http://host/image[001-100].jpg` or `[a-z]` into many downloads. A
 batch convenience that sits beside `-i`.
 
+### B-38 — Usenet/NNTP downloads: NZB + yEnc (P2, L)
+
+Usenet is a new protocol family, not aria2 parity: aria2 has no NNTP client. The download model
+fits the existing engine — articles are fetched independently by Message-ID from a provider's
+NNTP server (RFC 3977) and written at their yEnc byte offsets — so the range planner's work-unit
+queue, fixed connection pool, positional writes, sidecar resume, retries/backoff and rate limits
+all carry over, and `net.open` already supplies TLS, certificate checks, IPv6 and SOCKS5.
+
+MVP scope: local `.nzb` (minimal XML parser; std has none) → one provider over implicit TLS
+(port 563) with AUTHINFO USER/PASS (RFC 4643) → `BODY <message-id>` with dot-unstuffing and
+persistent connections → streaming yEnc decoder with CRC32 per part (CRC32 is not in std) →
+positioned writes assembled into the output file with a resume sidecar → a connection pool
+(`--nntp-connections`, separate from `-x`; provider plans cap concurrent connections) →
+deterministic fixture in tests (TLS, auth, 430 missing article, dot-stuffing, connection count).
+
+Later phases: NZB over HTTP URL, STARTTLS on port 119, command pipelining, backup/multi-provider
+failover on 430, credentials via `.baria2.toml`/env. Out of scope for now: PAR2 verify/repair,
+RAR/7z extraction, Newznab/indexer APIs, posting, XOVER browsing, COMPRESS DEFLATE.
+
+Risks: Blood's TLS is 1.3-only with RSA anchors (B-06/B-33) — a TLS 1.2-only or ECDSA-only
+provider will not connect; yEnc is byte-exact (escapes, CRLF, dot-stuffing, partial last part)
+and needs deterministic test vectors; no GC means streaming decode/assembly with bounded
+buffers.
+
 ## Not planned, and why
 
 - **Metalink** (9 options): the format is moribund and nobody in this workflow publishes `.meta4`.
