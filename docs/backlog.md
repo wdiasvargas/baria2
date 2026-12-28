@@ -88,11 +88,18 @@ The checkpoint thread seals new digests every 4 ticks and the failure path persi
 cases (corrupt chunk re-fetched at exactly 1 MiB, foreign .part replaced, digest-less fallback,
 clean resume does not re-download) plus 10 `blood test` unit tests.
 
-### B-11 — Standard multipart upload (S3/OpenStack style) (P1, L)
-The current field contract (`session`, `chunk_index`, `chunk_offset`, `chunk_count`, `filename`,
-`file`) is ours; a server must be written against it. S3-style multipart (`CreateMultipartUpload`,
-`UploadPart` with part numbers, ETags, `CompleteMultipartUpload`) would let baria2 talk to object
-storage unchanged.
+### B-11 — Standard multipart upload (S3/OpenStack style) (P1, L) — DONE
+
+`--upload-style=s3` (the default stays `custom`) implements the S3/OpenStack multipart protocol:
+CreateMultipartUpload (`POST <object>?uploads`, UploadId from the XML), UploadPart
+(`PUT <object>?partNumber=N&uploadId=…`, ETag captured), CompleteMultipartUpload (part list in
+order with those ETags) and AbortMultipartUpload (`DELETE <object>?uploadId=…`) after a fatal part
+or failed completion. It reuses `--file`/`--chunk-size`/`--upload-concurrency`/rate limits; 4xx is
+fatal, 5xx is retried, and the SigV4 signing insertion point is marked in `upload.send_body`. The
+mock server covers the four endpoints (ETag validation, reassembly, upload id/part/complete/abort
+counters) and 11 suite cases prove a 4-part byte-exact upload with exactly one completion, a
+refused part aborting cleanly, a transient part retrying, and the custom contract remaining the
+default.
 
 ### B-12 — Upload from stdin, and chunk hashing on disk (P2, M)
 `--file` requires a path and the size up front. Streaming from a pipe needs a different chunk

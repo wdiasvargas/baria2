@@ -50,6 +50,12 @@ phase lands with tests that prove the behaviour end to end.
   to the size check); a resume re-hashes sealed 1 MiB chunks, rewinds to the first bad chunk and
   re-fetches from there while keeping the intact prefix. Checkpoints seal new digests every 4
   ticks. 15 suite cases + 10 `blood test` units (224 total).
+- B-11: `--upload-style=s3` (default `custom`) speaks S3/OpenStack multipart: CreateMultipartUpload
+  (`?uploads`), UploadPart (`?partNumber=&uploadId=`, ETag captured), CompleteMultipartUpload
+  (part list in order with the ETags) and AbortMultipartUpload on a fatal part/completion. 4xx is
+  fatal, 5xx retries, no sidecar; the SigV4 insertion point is marked. S3 mock + 11 suite cases
+  (4-part byte-exact upload, single completion, abort-on-refusal, custom contract still default),
+  239 total.
 
 ## [0.17.0] - 2026-12-27
 
