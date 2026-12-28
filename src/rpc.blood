@@ -397,7 +397,7 @@ fn handle_body(body: [u8], http_method: str, cfg: baria2.cli.Config, board: std.
         return Verdict { body: success_text(req.id_json.clone(), global_json(rows)), start: Option.None }
     }
     if req.method == "aria2.getVersion" {
-        return Verdict { body: success_text(req.id_json.clone(), "{\"version\":\"0.17.0\",\"enabledFeatures\":[\"RPC\",\"HTTPS\"]}"), start: Option.None }
+        return Verdict { body: success_text(req.id_json.clone(), "{\"version\":\"0.18.0\",\"enabledFeatures\":[\"RPC\",\"HTTPS\"]}"), start: Option.None }
     }
     Verdict { body: error_text(req.id_json.clone(), -32601, "Method not found: ${req.method}"), start: Option.None }
 }

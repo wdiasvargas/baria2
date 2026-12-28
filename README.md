@@ -25,7 +25,7 @@ behind it — the range engine, the peer wire, the DHT — in a language with no
 garbage collector, and no safety net, where every socket and every buffer has to be accounted
 for by hand.
 
-- ~8.6k lines of Blood across 27 modules, no C dependencies, no FFI shims.
+- ~17.6k lines of Blood across 43 modules, no C dependencies, no FFI shims.
 - HTTPS via the stdlib TLS stack (TLS 1.3), one transport type for plain and TLS.
 - BitTorrent: HTTP(S) trackers, DHT, `ut_metadata`, multi-file layouts, and seeding.
 - Usenet (MVP): local `.nzb`, one NNTP provider over implicit TLS, AUTHINFO, `BODY` by
@@ -68,12 +68,13 @@ for by hand.
 | 15 | 0.15.0 | Benchmarked against aria2c; the benchmark found and fixed a 134 ms floor |
 | 16 | 0.16.0 | Chunked multipart upload with resume and server-side digest verification |
 | 17 | 0.17.0 | Custom request headers (`--header`, `--user-agent`), `~/.baria2.toml` defaults layered under the CLI, and `make bench-upload` |
+| 18 | 0.18.0 | Keep-alive and adaptive split, aria2 JSON-RPC subset, IPv6 + DHT6, ut_pex/endgame/rarest-first, streaming md5, friendly SIGINT, `--exec`, file allocation/disk cache, and the NNTP/NZB/yEnc MVP |
 
 Working on macOS (arm64) and Linux x86-64-v3 with Blood `0.0.25`. The suite is green:
 
 ```
 $ make test
-passed: 623   failed: 0
+passed: 691   failed: 0
 ```
 
 ## Install
@@ -254,6 +255,8 @@ curl -s -X POST -H 'Content-Type: application/json' \
 | `--timeout=<SEC>` | 15 | read/idle timeout for one socket read (`0` = wait forever) |
 | `--connect-timeout=<SEC>` | 60 | budget for one connect attempt (`0` = let the OS decide) |
 | `--lowest-speed-limit=<SPEED>` | 0 (off) | abort a transfer that stays below this rate, e.g. `5K` |
+| `--file-allocation=<none\|prealloc\|trunc>` | prealloc | how the `.part` is sized: as written, zero-filled up front, or sparse (`falloc` is refused here) |
+| `--disk-cache=<SIZE>` | 0 (off) | bounded in-memory digest cache, e.g. `64M`, so a piece hash is not read twice |
 | `--ca-certificate=<FILE>` | system roots | trust this PEM bundle instead |
 | `--max-peers=<N>` | 20 | simultaneous BitTorrent peers |
 | `--listen-port=<N>` | 6881 | inbound port for seeding (`0` = any) |
@@ -262,6 +265,12 @@ curl -s -X POST -H 'Content-Type: application/json' \
 | `--select-file=<INDEX,...>` | all | fetch only these files of a multi-file torrent (1-based; `1,3-5` or `all`) |
 | `--bt-metadata-only=<true\|false>` | false | for a magnet link: fetch the info dictionary and stop, no payload piece requested |
 | `--bt-save-metadata=<true\|false>` | false | write a magnet's metainfo as `<infohash>.torrent` (`--out` renames it) |
+| `--seed-ratio=<R>` | 0 (no limit) | stop seeding when uploaded/payload reaches R |
+| `--bt-stop-timeout=<SEC>` | 0 (off) | stop seeding after SEC without progress |
+| `--bt-prioritize-piece=<LIST>` | off | fetch head/tail pieces first, e.g. `head=1M,tail=256K`, so a file plays while it downloads |
+| `--stream-piece-selector=<default\|head>` | default | piece order: the peer cursor ring, or lowest free piece first |
+| `--no-ut-pex` | off | do not exchange peers over BEP 11 `ut_pex` (received messages are ignored) |
+| `--follow-torrent=<true\|false>` | true | when a URL returns a torrent, download its payload instead of saving the `.torrent` |
 | `--dht-bootstrap=<host:port,...>` | public routers | DHT entry points |
 | `--enable-dht6[=true\|false]` | false | run an IPv6 DHT next to the IPv4 one: magnet lookups and announces use it, and the seeder accepts v6 peers |
 | `--dht-entry-point6=<host:port,...>` | public routers | entry points for the IPv6 DHT (`[::1]:6881` or `::1:6881`) |
@@ -283,6 +292,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
 | `--http-proxy=<HOST:PORT>` / `--https-proxy=<HOST:PORT>` | off | proxy for one scheme; wins over `--all-proxy` |
 | `--proxy-bypass=<LIST>` | off | hosts to reach directly: names, `.domains`, IPv4 literals/CIDR blocks |
 | `--no-proxy[=true\|false]` | false | ignore every configured proxy |
+| `--allow-torrent-over-socks=<true\|false>` | false | allow a torrent with a proxy: every TCP peer is tunnelled, DHT and `udp://` trackers are off (without it, B-15 refuses with exit 2) |
 || `--http-user=<USER>` / `--http-passwd=<PASS>` | none | HTTP credentials (Basic/Digest); override `.netrc` |
 || `--no-netrc` | off | do not read `$NETRC` / `~/.netrc` |
 | `-q, --quiet` | off | no progress output |

@@ -178,7 +178,7 @@ footer { padding: var(--band) 0 calc(var(--band) / 2); border-top: 1px solid var
 
 <div class="wrap">
   <nav class="nav">
-    <span>BARIA <span style="color:var(--muted-2)">·</span> 0.17.0</span>
+    <span>BARIA <span style="color:var(--muted-2)">·</span> 0.18.0</span>
     <span class="links">
       <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/performance.md">benchmarks</a>
       <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/protocols.md">protocols</a>
@@ -199,8 +199,8 @@ footer { padding: var(--band) 0 calc(var(--band) / 2); border-top: 1px solid var
     <p class="hero-lead">
       a <span class="stamp">parallel</span> downloader and uploader that splits a file into blocks,
       fetches them at once, and remembers what already landed.<br>
-      <span class="dim">http/1.1 ranges and tls 1.3, bittorrent with a dht that answers queries,</span>
-      <span class="dim">socks5 — including tor — rate limits, and checksums that actually fail the run.</span><br>
+      <span class="dim">http/1.1 ranges and tls 1.3, bittorrent with ut_pex and a dual-stack dht that answers,</span>
+      <span class="dim">usenet over nntp, socks5 — including tor — rate limits, and checksums that fail the run.</span><br>
       written in <a href="https://blood-lang.org/">Blood</a>. no runtime, no c dependencies.
     </p>
 
@@ -244,9 +244,9 @@ footer { padding: var(--band) 0 calc(var(--band) / 2); border-top: 1px solid var
       bookkeeping carries over to BitTorrent pieces and to uploads, which is where the name comes from.</p>
     <div class="grid" style="margin-top:2.4rem">
       <div class="card"><h3>Blocks, not prayers</h3><p>Range requests with resume from a control file that records finished offsets. Checksums (<code>sha-1</code>, <code>sha-256</code>, <code>md5</code>) run in 1 MiB chunks and remove a file that fails, like aria2c does.</p></div>
-      <div class="card"><h3>Two networks</h3><p>HTTP/1.1 over TLS 1.3 with its own parser, and BitTorrent v1 — <code>.torrent</code>, magnet, DHT, seeding, and the 139 usable trackers of the community list, HTTP and <code>udp://</code> alike.</p></div>
-      <div class="card"><h3>A DHT that gives back</h3><p>It looks torrents up, announces itself while seeding, persists its node table between runs, and answers <code>ping</code>, <code>find_node</code>, <code>get_peers</code> and <code>announce_peer</code> on its own port.</p></div>
-      <div class="card"><h3>Anonymity as a transport</h3><p><code>--socks</code> tunnels HTTP(S) through SOCKS5 and sends hostnames as <code>ATYP=domain</code>, so DNS resolves at the proxy. That is what makes <code>.onion</code> work; a dead proxy is a hard error, never a silent direct connection.</p></div>
+      <div class="card"><h3>Three networks</h3><p>HTTP/1.1 over TLS 1.3 with its own parser; BitTorrent v1 with <code>ut_pex</code>, rarest-first, endgame, magnet, seeding and the community trackers, HTTP and <code>udp://</code> alike; and Usenet over NNTP — a local <code>.nzb</code>, yEnc with per-part CRC32, positioned writes and resume.</p></div>
+      <div class="card"><h3>A DHT that gives back</h3><p>It looks torrents up, announces itself while seeding, persists its node table between runs, answers <code>ping</code>, <code>find_node</code>, <code>get_peers</code> and <code>announce_peer</code> on its own port, and runs an IPv6 half (<code>--enable-dht6</code>, BEP 32) next to the IPv4 one.</p></div>
+      <div class="card"><h3>Anonymity as a transport</h3><p><code>--socks</code> tunnels HTTP(S) through SOCKS5 and sends hostnames as <code>ATYP=domain</code>, so DNS resolves at the proxy. That is what makes <code>.onion</code> work; a dead proxy is a hard error, never a silent direct connection. Torrents can opt in with <code>--allow-torrent-over-socks</code>: every peer TCP through the proxy, DHT and <code>udp://</code> off.</p></div>
       <div class="card"><h3>Uploads that resume</h3><p>The file is cut into chunks and POSTed as multipart. A refused chunk stops with exit 3, a 5xx retries, and a rerun sends only what is missing. If the server reports <code>X-File-SHA256</code>, that digest is compared against the local file.</p></div>
       <div class="card"><h3>Bandwidth you can shape</h3><p>Global and per-download caps for download and upload, overridable per entry in a batch file, enforced by token buckets shared across all connections instead of per socket.</p></div>
     </div>
@@ -298,23 +298,25 @@ footer { padding: var(--band) 0 calc(var(--band) / 2); border-top: 1px solid var
     <table>
       <thead><tr><th>config</th><th class="num">median</th><th class="num">throughput</th></tr></thead>
       <tbody>
-        <tr><td>baria2, 4 MiB chunks, concurrency 1</td><td class="num">0.059 s</td><td class="num">543 MiB/s</td></tr>
-        <tr><td>baria2, 4 MiB chunks, concurrency 4</td><td class="num">0.041 s</td><td class="num">774 MiB/s</td></tr>
-        <tr><td>curl, one multipart POST</td><td class="num win">0.035 s</td><td class="num win">905 MiB/s</td></tr>
+        <tr><td>baria2, 4 MiB chunks, concurrency 1</td><td class="num">0.057 s</td><td class="num">557 MiB/s</td></tr>
+        <tr><td>baria2, 4 MiB chunks, concurrency 2</td><td class="num">0.057 s</td><td class="num">562 MiB/s</td></tr>
+        <tr><td>baria2, 4 MiB chunks, concurrency 4</td><td class="num">0.045 s</td><td class="num">710 MiB/s</td></tr>
+        <tr><td>curl, one multipart POST</td><td class="num win">0.031 s</td><td class="num win">1 033 MiB/s</td></tr>
       </tbody>
     </table>
     <p class="note" style="margin-top:1rem">aria2c is absent here for a reason worth stating plainly: it cannot
       upload over HTTP at all. <code>--upload-file</code> is an unrecognised flag and everything it calls
-      upload is BitTorrent seeding. The 1.1–1.6× gap against curl is the price of per-chunk connections and
-      buffering — the cost of resume, of retrying one chunk, and of not re-sending a rejected one.
-      <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">B-01</a> is the fix.</p>
+      upload is BitTorrent seeding. Keep-alive (B-01/B-02) closed most of the gap: the remaining
+      1.5–1.9× against curl is chunking and multipart buffering — the cost of resume, of retrying
+      one chunk, and of not re-sending a rejected one. Numbers re-measured on 0.18.0, five runs
+      per cell, medians.</p>
 
     <dl class="kv" style="margin-top:2.6rem">
-      <dt>tests</dt><dd>119 black-box cases that assert on bytes and exit codes, run on every push</dd>
+      <dt>tests</dt><dd>691 black-box cases that assert on bytes and exit codes, run on every push (x86-64 and arm64)</dd>
       <dt>comparisons</dt><dd><code>make bench</code> · <code>make bench-upload</code> — parametrized, replicated, integrity-checked</dd>
       <dt>tor</dt><dd>a 512 KiB file fetched from a hidden service, byte-identical to <code>curl --socks5-hostname</code></dd>
       <dt>dht</dt><dd>103 peers for a popular torrent in one lookup; node table persisted across runs</dd>
-      <dt>size</dt><dd>26 modules, ~7 900 lines of Blood, no C dependencies, no toolchain shims</dd>
+      <dt>size</dt><dd>43 modules, ~17 600 lines of Blood, no C dependencies, no toolchain shims</dd>
     </dl>
   </section>
 
@@ -327,7 +329,8 @@ $ baria2 --max-overall-download-limit=5M -j 4 -i list.txt        # keep the link
 $ baria2 --socks=127.0.0.1:9050 http://example.onion/            # through Tor
 $ baria2 magnet:?xt=urn:btih:…                                    # DHT, no tracker needed
 $ baria2 --seed-time 30 /path/thing.torrent                      # download, verify, seed
-$ baria2 --upload=https://ingest/api --file=big.tar.zst --chunk-size=8M</pre>
+$ baria2 --upload=https://ingest/api --file=big.tar.zst --chunk-size=8M
+$ baria2 --nntp-server=news.example.com --nntp-user=me --nntp-pass=… release.nzb     # Usenet</pre>
     <p class="note">Exit codes follow aria2: <code>0</code> ok, <code>2</code> bad flags,
       <code>3</code> bad URL or 404, <code>6</code> network or DNS or TLS, <code>7</code> incomplete,
       <code>9</code> disk, <code>18</code> size mismatch, <code>32</code> checksum mismatch.
@@ -337,9 +340,9 @@ $ baria2 --upload=https://ingest/api --file=big.tar.zst --chunk-size=8M</pre>
   <section class="band">
     <h2><span class="num">04</span>the honest limits</h2>
     <div class="grid">
-      <div class="card"><h3>What it is not</h3><p>No webseed (<code>url-list</code>, BEP 19): a torrent whose swarm leans on one downloads nothing here. No XML-RPC, no WebSocket trackers, no <code>ut_pex</code>, no endgame, no rarest-first picking, no MSE/PE encryption; the JSON-RPC surface is a small aria2 subset. BitTorrent is v1 only.</p></div>
-      <div class="card"><h3>Where it stops</h3><p><code>--socks</code> carries HTTP(S) only: a torrent or magnet combined with it is refused with exit 2 instead of dialling DHT, <code>udp://</code> trackers and peers on the direct network. Peer-level proxying is <a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">B-16</a>.</p></div>
-      <div class="card"><h3>Where it is slow</h3><p>No connection reuse: every range request and every upload chunk opens its own connection, which is visible against curl on loopback (<a href="https://github.com/wdiasvargas/baria2/blob/main/docs/backlog.md">B-01</a>, <a href="backlog.md">B-02</a>).</p></div>
+      <div class="card"><h3>What it is not</h3><p>No webseed (<code>url-list</code>, BEP 19): a torrent whose swarm leans on one downloads nothing here. No XML-RPC, no WebSocket trackers, no MSE/PE encryption (the crypto surface has no RC4 or DH). The JSON-RPC surface is a small aria2 subset; BitTorrent is v1 only.</p></div>
+      <div class="card"><h3>Where it stops</h3><p><code>--socks</code> carries HTTP(S) by default: a torrent or magnet combined with it is refused with exit 2 rather than dialling DHT, <code>udp://</code> trackers and peers on the direct network. <code>--allow-torrent-over-socks</code> opts into TCP peer tunnelling, with DHT and <code>udp://</code> off. Usenet is an MVP: one provider, implicit TLS only, local <code>.nzb</code> only, no PAR2/RAR.</p></div>
+      <div class="card"><h3>Where it is slow</h3><p>Chunked HTTP upload still pays for multipart buffering against a single <code>curl -F</code> POST (1.5–1.9× on loopback). Tor is ~30 KB/s on this path — a circuit property, not the client — and torrent-over-SOCKS means one circuit per peer.</p></div>
       <div class="card"><h3>What is unproven</h3><p>The TLS library is not audited, S3 multipart uploads run against the mock until SigV4 signing lands, and the JSON-RPC surface covers only a handful of aria2 methods.</p></div>
     </div>
     <p class="note" style="margin-top:2rem">Thirty-seven open items with their evidence live in

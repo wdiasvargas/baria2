@@ -3,7 +3,7 @@
 All notable changes to baria2. The project follows a phase-per-milestone rhythm; each
 phase lands with tests that prove the behaviour end to end.
 
-## [Unreleased]
+## [0.18.0] - 2026-12-28
 
 ### Added
 - B-22: HTTP authentication — `--http-user` / `--http-passwd` for Basic and Digest (MD5/SHA-256,

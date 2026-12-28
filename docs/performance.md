@@ -126,16 +126,15 @@ and the server's reassembled SHA-256 checked on every run.
 
 | config | median | 95% interval | throughput |
 |---|---|---|---|
-| baria2, chunk 4 MiB, concurrency 1 | 0.059 s | [0.059, 0.059] | 543 MiB/s |
-| baria2, chunk 4 MiB, concurrency 2 | 0.041 s | [0.041, 0.041] | 774 MiB/s |
-| baria2, chunk 4 MiB, concurrency 4 | 0.041 s | [0.040, 0.059] | 774 MiB/s |
-| baria2, chunk 4 MiB, concurrency 8 | 0.058 s | [0.041, 0.059] | 550 MiB/s |
-| baria2, chunk 1 MiB, concurrency 4 | 0.058 s | [0.041, 0.058] | 556 MiB/s |
-| **curl, one POST** | **0.035 s** | [0.035, 0.036] | **905 MiB/s** |
+| baria2, chunk 4 MiB, concurrency 1 | 0.057 s | [0.056, 0.058] | 557 MiB/s |
+| baria2, chunk 4 MiB, concurrency 2 | 0.057 s | [0.057, 0.058] | 562 MiB/s |
+| baria2, chunk 4 MiB, concurrency 4 | 0.045 s | [0.041, 0.058] | 710 MiB/s |
+| **curl, one POST** | **0.031 s** | [0.028, 0.032] | **1 033 MiB/s** |
 
-**curl wins by 1.2–1.7x and the intervals say so.** That is the price of the features: every chunk
-opens its own connection (`Connection: close`), builds its multipart body in memory and waits for
-a separate HTTP response, while curl streams the whole file down one connection. Chunking buys
+**curl wins by 1.5–1.9× and the intervals say so.** Keep-alive (B-01/B-02) closed most of the gap:
+a worker now reuses its connection and drains the response before the next chunk, instead of opening
+a fresh TCP (and TLS) connection per request. What remains is multipart buffering and one HTTP
+response per chunk, while curl streams the whole file down one connection. Chunking buys
 resumability, per-chunk retry and the ability to isolate a rejected chunk; on a loopback with an
 in-memory receiver there is nothing to resume, so only the cost shows.
 
