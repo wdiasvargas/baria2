@@ -36,6 +36,11 @@ phase lands with tests that prove the behaviour end to end.
   jitter in [window/2, window]); `do_fetch` and `download_segment` use it, so 16 workers no longer
   retry in lockstep. Attempt budgets and exit codes unchanged; 3 unit tests run through
   `blood test` (195 suite cases total).
+- B-03: adaptive splitting — `segment.plan()` now cuts the file into ~4 work units per configured
+  `-s` split (min-split floor, 256-unit cap, remainder spread over the first units); the fixed
+  connection pool pulls from the shared queue, so a throttled connection only holds its own unit.
+  `-s 1` keeps its one-request meaning; a unit completed by an earlier run now counts as finished
+  instead of being silently skipped. 14 new suite cases (206 total).
 
 ## [0.17.0] - 2026-12-27
 

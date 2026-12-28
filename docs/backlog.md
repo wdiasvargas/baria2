@@ -29,12 +29,14 @@ it. The suite measures 8 ranges over 2 workers as 9 requests on 3 connections, h
 that answers `Connection: close` (9 requests / 9 connections), and proves TLS reuse. Tracker and
 torrent peer loops now use `read_body_all` so a keep-alive peer cannot hang waiting for EOF.
 
-### B-03 — Adaptive splitting (P1, M)
-Segments are planned once, statically, and a connection owns its segment until the end. A server
-that throttles per connection therefore caps throughput at the slowest worker. Plan many small
-work units and let a fixed pool pull from a shared queue, so a fast connection takes more. The
-segment queue in `download.blood` already is a shared counter, so this is a scheduling change, not
-an architectural one. Source: the onionRush review.
+### B-03 — Adaptive splitting (P1, M) — DONE
+
+`segment.plan()` now plans work units instead of one segment per connection: about four units per
+configured `-s` split, never below `--min-split-size`, capped at 256, with the remainder spread over
+the first units. The fixed pool pulls from the shared counter, so a connection the server throttles
+only holds its own unit while fast connections take more; `-s 1` keeps its one-request meaning. A
+unit already complete from an earlier run is now counted as finished instead of leaving the
+completion loop waiting. 14 suite cases cover the plan shape and an uneven/throttled server.
 
 ### B-04 — Stall detection with requeue (P0, M) — DONE
 A connection that stops receiving holds its segment until the read deadline (`READ_TIMEOUT_MS`,
