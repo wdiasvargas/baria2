@@ -1,0 +1,175 @@
+namespace baria2.filename
+
+const NOFIND: u64 = 18446744073709551615
+
+/// Decodes a name taken from a `Content-Disposition` parameter. RFC 6266 leaves the byte
+/// encoding of the percent-encoded fragment open: aria2 reads it as ISO-8859-1 unless
+/// `--content-disposition-default-utf8` says it is UTF-8.
+pub fn decode(raw: str, utf8: bool) -> str {
+    let bytes = percent_decode(raw)
+    if utf8 {
+        let text: Result<str, ()> = try { .Ok(std.text.from_utf8_slice(bytes.view_of())?) } catch { _ => .Err(()) }
+        match text {
+            .Ok(v) => return v,
+            .Err(_) => {}
+        }
+    }
+    latin1(bytes.view_of())
+}
+
+/// The usable filename of a `Content-Disposition` value, or None when it carries no name that
+/// can be written inside `-d`.
+pub fn from_disposition(value: str, utf8: bool) -> Option<str> {
+    // `filename*` (RFC 5987) states its own charset, so it is decoded as UTF-8 whatever the
+    // default says and wins over a plain `filename=`.
+    match param(value.clone(), "filename*") {
+        .Some(raw) => {
+            let decoded = extended(raw)
+            match sanitize(decoded.clone()) {
+                .Some(v) => return .Some(v),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match param(value, "filename") {
+        .Some(raw) => sanitize(decode(unquote(raw), utf8)),
+        .None => .None,
+    }
+}
+
+/// `name.ext` -> `name.1.ext`. A leading dot is part of the name, not an extension, and a dot
+/// with nothing after it is not one either, so `.bashrc` becomes `.bashrc.1`.
+pub fn numbered(name: str, n: u64) -> str {
+    let dot = last_extension(name)
+    let out = ""
+    if dot > 0 {
+        out.push(name[0..dot].clone())
+        out.push(".")
+        std.text.push_u64(mut out, n)
+        out.push(name[dot..].clone())
+    } else {
+        out.push(name.clone())
+        out.push(".")
+        std.text.push_u64(mut out, n)
+    }
+    out
+}
+
+/// A name from a response must stay inside `-d`: no separators, no `..`, no NUL.
+pub fn sanitize(name: str) -> Option<str> {
+    let t = name.trim()
+    if t.len() == 0 || t == "." || t == ".." { return .None }
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == 47 || c == 92 || c == 0 { return .None }
+        i += 1
+    }
+    .Some(t.clone())
+}
+
+/// The `name=value` parameter of a disposition value, trimmed, with its quotes left in place.
+fn param(value: str, key: str) -> Option<str> {
+    let parts = value.split(";")
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i].trim()
+        let eq = part.find("=") ?? NOFIND
+        if eq != NOFIND {
+            let name = part[0..eq].trim()
+            if ascii_ieq(name.clone(), key.clone()) { return .Some(part[eq + 1..].trim()) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// `UTF-8'en'caf%C3%A9.bin` -> the value, decoded as UTF-8.
+fn extended(raw: str) -> str {
+    let text = raw.replace("\"", "")
+    let first = text.find("'") ?? NOFIND
+    let tail = if first == NOFIND { text.clone() } else { text[first + 1..].clone() }
+    let second = tail.find("'") ?? NOFIND
+    let encoded = if second == NOFIND { tail.clone() } else { tail[second + 1..].clone() }
+    decode(encoded, true)
+}
+
+fn unquote(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2 && t.byte(0) == 34 && t.byte(t.len() - 1) == 34 { return t[1..t.len() - 1].clone() }
+    t.clone()
+}
+
+fn percent_decode(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 37 && i + 2 < text.len() {
+            let hi = hex_val(text.byte(i + 1))
+            let lo = hex_val(text.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte((hi * 16 + lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out
+}
+
+/// ISO-8859-1 -> UTF-8: every byte above 0x7F is its own code point, which is exactly the
+/// interpretation aria2 uses by default.
+fn latin1(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 128 {
+            out.push_byte(b)
+        } else {
+            out.push_byte((192u64 | (b.to_u64() >> 6)).to_u8())
+            out.push_byte((128u64 | (b.to_u64() & 63)).to_u8())
+        }
+        i += 1
+    }
+    out.to_str() ?? { "".clone() }
+}
+
+fn hex_val(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i32() }
+    if c >= 65 && c <= 70 { return (c - 65 + 10).to_i32() }
+    if c >= 97 && c <= 102 { return (c - 97 + 10).to_i32() }
+    -1
+}
+
+fn last_extension(name: str) -> u64 {
+    let i: u64 = name.len()
+    if i == 0 { return 0 }
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == 46 {
+            if i == 0 || i + 1 >= name.len() { return 0 }
+            return i
+        }
+    }
+    0
+}
+
+fn ascii_ieq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if lower(a.byte(i)) != lower(b.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    c
+}

@@ -50,6 +50,8 @@ pub struct Meta {
     pub ranges: bool,
     pub etag: Option<str>,
     pub last_modified: Option<str>,
+    /// B-24: the raw `Content-Disposition` value, when the server named the file itself.
+    pub disposition: Option<str>,
     pub status: u16,
 }
 
@@ -204,8 +206,15 @@ pub fn probe(
     policy: baria2.net.TlsPolicy,
     creds: Option<baria2.auth.Credentials>,
     retry: Retry,
+    if_modified_since: Option<str>,
 ) -> Result<Meta, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let head_extra: Vec<(str, str)> = Vec.new()
+    // B-24: --conditional-get asks about the file we already have; a 304 comes back here with
+    // no length and no ranges, and the caller turns it into a success without transferring.
+    match if_modified_since {
+        .Some(v) => head_extra.push(("If-Modified-Since".clone(), v.clone())),
+        .None => {}
+    }
     let head = do_fetch(u.clone(), "HEAD", baria2.http.with_user_agent(headers.clone(), head_extra, ua.clone()), policy.clone(), creds.clone(), retry)?
     let status = head.head.status
     if status == 405 || status == 501 {
@@ -236,16 +245,27 @@ fn meta_from(h: baria2.http.Head, from_range_get: bool) -> Meta {
     let ranges = if from_range_get { true } else { baria2.http.accepts_ranges(h) }
     let etag = baria2.http.header(h, "etag")
     let last_modified = baria2.http.header(h, "last-modified")
-    Meta { total, ranges, etag, last_modified, status: h.status }
+    let disposition = baria2.http.header(h, "content-disposition")
+    Meta { total, ranges, etag, last_modified, disposition, status: h.status }
 }
 
-/// Output file name: `-o` wins, but a name with a path separator (or `..`) is refused so a
-/// server-supplied name can never escape `-d`.
-pub fn output_name(u: baria2.url.Url, out: Option<str>) -> str {
+/// Output file name: `-o` wins, then a usable `Content-Disposition` name (B-24), then the URL
+/// leaf. A name with a path separator (or `..`) is refused in both server-supplied cases, so it
+/// can never escape `-d`.
+pub fn output_name(u: baria2.url.Url, out: Option<str>, disposition: Option<str>, cd_utf8: bool) -> str {
     if out.is_some() {
         let raw = out.clone().unwrap_or("".clone())
         let name = raw.trim()
         if name.len() > 0 && !name.contains("/") && name != ".." && name != "." { return name.clone() }
+    }
+    match disposition {
+        .Some(value) => {
+            match baria2.filename.from_disposition(value, cd_utf8) {
+                .Some(name) => return name,
+                .None => {}
+            }
+        }
+        .None => {}
     }
     baria2.url.filename(u)
 }

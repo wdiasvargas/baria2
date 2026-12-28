@@ -1,0 +1,56 @@
+namespace baria2.filename
+
+/// aria2's rename answer: the counter goes before the extension, not after the whole name.
+test "numbered keeps the extension" {
+    assert numbered("f.bin", 1) == "f.1.bin"
+    assert numbered("f.bin", 12) == "f.12.bin"
+    assert numbered("archive.tar.gz", 3) == "archive.tar.3.gz"
+    // No extension at all: the counter is simply appended.
+    assert numbered("README", 2) == "README.2"
+    // A leading dot is a name, not an extension, and a bare trailing dot is not one either.
+    assert numbered(".bashrc", 1) == ".bashrc.1"
+    assert numbered("f.", 1) == "f..1"
+}
+
+/// The same byte sequence means different names depending on the flag: ISO-8859-1 by default,
+/// UTF-8 when asked. That is the whole point of --content-disposition-default-utf8.
+test "percent-encoded bytes follow the utf8 flag" {
+    assert decode("caf%C3%A9.bin", true) == "café.bin"
+    assert decode("caf%C3%A9.bin", false) == "cafÃ©.bin"
+    // A single high byte is a valid ISO-8859-1 name and an invalid UTF-8 one, so the UTF-8
+    // path falls back instead of producing nothing.
+    assert decode("caf%E9.bin", false) == "café.bin"
+    assert decode("caf%E9.bin", true) == "café.bin"
+    // Plain ASCII is untouched either way, and a bad escape stays literal.
+    assert decode("plain.bin", false) == "plain.bin"
+    assert decode("100%zz.bin", true) == "100%zz.bin"
+}
+
+/// filename* states its own charset, so it is always UTF-8 and outranks a plain filename.
+test "content-disposition picks and decodes the filename" {
+    let plain = from_disposition("attachment; filename=\"report.pdf\"", false) ?? { "".clone() }
+    assert plain == "report.pdf"
+    let both = from_disposition("attachment; filename=\"fallback.bin\"; filename*=UTF-8''caf%C3%A9.bin", false) ?? { "".clone() }
+    assert both == "café.bin"
+    let extended_only = from_disposition("inline; filename*=UTF-8''na%C3%AFve.txt", false) ?? { "".clone() }
+    assert extended_only == "naïve.txt"
+    // Unquoted values are legal and need no unquoting.
+    let bare = from_disposition("attachment; filename=bare.bin", false) ?? { "".clone() }
+    assert bare == "bare.bin"
+    assert from_disposition("attachment", false).is_none()
+}
+
+/// A server-supplied name must never escape `-d`.
+test "path separators and dot names are refused" {
+    let ok = sanitize("f.bin") ?? { "".clone() }
+    assert ok == "f.bin"
+    assert sanitize("../../etc/passwd").is_none()
+    assert sanitize("dir/file.bin").is_none()
+    assert sanitize("dir\\file.bin").is_none()
+    assert sanitize("..").is_none()
+    assert sanitize(".").is_none()
+    assert sanitize("   ").is_none()
+    // A leading dot is a hidden file, not a traversal.
+    let hidden = sanitize(".hidden") ?? { "".clone() }
+    assert hidden == ".hidden"
+}

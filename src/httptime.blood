@@ -1,0 +1,104 @@
+namespace baria2.httptime
+
+const NOFIND: u64 = 18446744073709551615
+
+/// IMF-fixdate (`Wed, 01 Jan 2025 00:00:00 GMT`) for a timestamp in nanoseconds: the one
+/// format every HTTP/1.1 server must accept in `If-Modified-Since`, and the one it uses for
+/// `Last-Modified`.
+pub fn format(ts_ns: i64) -> str {
+    let dt = std.time.utc(std.time.Timestamp { ns: ts_ns })
+    let out = std.time.weekday_short(std.time.weekday(dt.date))
+    out.push(", ")
+    push_two(mut out, dt.date.day.to_u64())
+    out.push(" ")
+    out.push(std.time.month_short(dt.date.month))
+    out.push(" ")
+    std.text.push_u64(mut out, dt.date.year.to_u64())
+    out.push(" ")
+    push_two(mut out, dt.time.hour.to_u64())
+    out.push(":")
+    push_two(mut out, dt.time.minute.to_u64())
+    out.push(":")
+    push_two(mut out, dt.time.second.to_u64())
+    out.push(" GMT")
+    out
+}
+
+/// `Last-Modified` back to nanoseconds since the epoch, or None when the value is not an
+/// IMF-fixdate. The weekday is redundant (it only repeats the date), so it is skipped.
+pub fn parse(text: str) -> Option<i64> {
+    let t = text.trim()
+    if t.len() == 0 { return .None }
+    let comma = t.find(",") ?? NOFIND
+    let rest = if comma == NOFIND { t.clone() } else { t[comma + 1..].clone() }
+    let parts = rest.trim().split(" ")
+    let fields = Vec.new()
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i].trim()
+        if p.len() > 0 { fields.push(p.clone()) }
+        i += 1
+    }
+    if fields.len() < 4 { return .None }
+    let day = std.num.parse_u64(fields[0].clone()) ?? { return .None }
+    let month = month_of(fields[1].clone()) ?? { return .None }
+    let year = std.num.parse_u64(fields[2].clone()) ?? { return .None }
+    let clock = clock_of(fields[3].clone()) ?? { return .None }
+    let (hour, minute, second) = clock
+    let day_of_month = std.time.Day.check(day.to_u8()) ?? { return .None }
+    let date = std.time.date(year.to_i32(), month, day_of_month) ?? { return .None }
+    let days = std.time.days_from_civil(date)
+    let secs = days * 86400 + hour * 3600 + minute * 60 + second
+    .Some(secs * 1000000000)
+}
+
+/// `HH:MM:SS` (with or without a trailing zone word already stripped) -> (h, m, s).
+fn clock_of(text: str) -> Option<(i64, i64, i64)> {
+    let parts = text.split(":")
+    if parts.len() < 3 { return .None }
+    let hour = std.num.parse_u64(parts[0].clone()) ?? { return .None }
+    let minute = std.num.parse_u64(parts[1].clone()) ?? { return .None }
+    let second = std.num.parse_u64(parts[2].clone()) ?? { return .None }
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    .Some((hour.to_i64(), minute.to_i64(), second.to_i64()))
+}
+
+fn month_of(name: str) -> Option<std.time.Month> {
+    let text = name.trim()
+    if text.len() < 3 { return .None }
+    let key = text[0..3].clone()
+    if ascii_ieq(key.clone(), "Jan") { return .Some(1) }
+    if ascii_ieq(key.clone(), "Feb") { return .Some(2) }
+    if ascii_ieq(key.clone(), "Mar") { return .Some(3) }
+    if ascii_ieq(key.clone(), "Apr") { return .Some(4) }
+    if ascii_ieq(key.clone(), "May") { return .Some(5) }
+    if ascii_ieq(key.clone(), "Jun") { return .Some(6) }
+    if ascii_ieq(key.clone(), "Jul") { return .Some(7) }
+    if ascii_ieq(key.clone(), "Aug") { return .Some(8) }
+    if ascii_ieq(key.clone(), "Sep") { return .Some(9) }
+    if ascii_ieq(key.clone(), "Oct") { return .Some(10) }
+    if ascii_ieq(key.clone(), "Nov") { return .Some(11) }
+    if ascii_ieq(key.clone(), "Dec") { return .Some(12) }
+    .None
+}
+
+fn ascii_ieq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if lower(a.byte(i)) != lower(b.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    c
+}
+
+/// Zero-padded to two digits: HTTP dates never carry single-digit fields.
+fn push_two(mut out: str, n: u64) {
+    if n < 10 { out.push("0") }
+    std.text.push_u64(mut out, n)
+}
