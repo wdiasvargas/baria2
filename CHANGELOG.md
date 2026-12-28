@@ -116,6 +116,12 @@ phase lands with tests that prove the behaviour end to end.
   policy ending mid-transfer hangs up after paying the upload bucket. Tests: ratio exits after
   ~49 KiB served (5 s vs a 30 min seed-time), ratio=0 keeps seeding, stop-timeout=1 ends 1.35 s
   after completion, config keys and six invalid values (481 total).
+- B-09: `--exec=<COMMAND>` (repeatable, plus config keys) runs after a successful transfer with
+  the finalized file path appended as the last argument; commands are split on whitespace without
+  a shell (quoted tokens keep spaces). Hooks run only when a payload was produced (not on failure,
+  checksum rejection, verify-only, metadata-only, a 304 or an already-complete torrent), are waited
+  for, and a nonzero exit prints a warning without changing the download exit; HTTP/batch/RPC and
+  torrent selected files share the runner. An empty value exits 2 (491 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

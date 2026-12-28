@@ -77,9 +77,15 @@ both downloads (single and segmented) and uploads.
 key or invalid value exits 2). The suite runs the config at 4/4 (four range requests), overrides
 every knob from the CLI (2/2, 8M over 2M, `-d`, `--user-agent`) and covers the rejection cases.
 
-### B-09 — `--exec` hook after a successful transfer (P2, S)
-Run a command with `{file}` substituted, as aria2 and onionRush both offer. Small, but it is what
-turns the tool into a pipeline stage.
+### B-09 — `--exec` hook after a successful transfer (P2, S) — DONE
+
+`--exec=<COMMAND>` is repeatable (and has repeatable `exec` config keys); the finalized file path is
+appended as the last argument, matching aria2. Commands are split on whitespace without a shell, so
+quoted tokens keep their spaces. Hooks run only when a payload was actually produced — not on a
+failed download, a checksum rejection, verify-only, metadata-only, a conditional-GET 304 or a
+torrent that was already complete — and are waited for; a nonzero exit or spawn error prints
+`baria2: warning: --exec ...` but leaves the download's exit code at 0. HTTP/batch downloads, RPC
+jobs and torrent selected files share the same runner. `--exec=`/`--exec ""` exits 2.
 
 ### B-10 — Per-chunk digests in the resume sidecar (P1, M) — DONE
 
