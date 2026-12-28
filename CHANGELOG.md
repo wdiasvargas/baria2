@@ -219,7 +219,7 @@ phase lands with tests that prove the behaviour end to end.
   resume sidecar; raw TLS through `tls.io.Handshake.client` + `http.Socket.handshake` (no HTTP
   ALPN), honouring `--disable-ipv6`. 15 checks: byte-exact assembly, 186 escapes and 105 dot-stuffed
   lines in the fixture, a 2-connection pool over 8 articles, a positional NZB, rejected AUTHINFO,
-  430 retried then exit 3, truncation exit 7 and a `-c` resume (691 total). MVP limits documented:
+  430 retried then exit 3, truncation exit 7 and a `-c` resume (752 total). MVP limits documented:
   one provider, implicit TLS only, local NZB only, one article per `BODY`, no PAR2/RAR.
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
