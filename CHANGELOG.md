@@ -196,6 +196,16 @@ phase lands with tests that prove the behaviour end to end.
   outstanding blocks when the winner lands. 8 pex unit tests + 8 scheduler/handshake units + 31
   suite checks (663 total). MSE/PE is blocked: std.crypto has no RC4 and no DH/modpow primitive, and
   the TLS 1.3-only stack cannot stand in for a raw obfuscation layer.
+- B-16: opt-in SOCKS5 peer connections — `--allow-torrent-over-socks` (default false, config
+  key). With it and a configured proxy, `peer.connect` tunnels every TCP peer connection through
+  the proxy chosen by `proxy.torrent_route` (`--all-proxy` → `--https-proxy` → `--http-proxy` →
+  `--socks`; `.onion` always proxied, bypass honoured), magnets fetch metadata through the same
+  route, and the run is TCP-only: DHT serving/announce/lookup and `udp://` trackers are skipped with
+  a stderr warning ("no UDP over SOCKS; one circuit per peer is slow on Tor"). Without the flag the
+  B-15 refusal (exit 2, same message) is unchanged and a direct torrent is untouched. Tests with
+  the local seeder and `tests/proxy.py`: byte-exact download through the proxy with CONNECT logged
+  to the peer and tracker, no DHT query, a udp-only tracker exits 7, the refusal without the flag,
+  the config key and invalid values (676 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

@@ -165,9 +165,17 @@ exits 2 with a message instead of letting DHT, `udp://` trackers and peer connec
 proxy on the direct network. HTTP(S) downloads keep using the proxy. UDP ASSOCIATE (the full
 coverage) remains future work; B-16 covers peer connections through the proxy.
 
-### B-16 — SOCKS5: peer connections through the proxy (P2, M)
-`peer.blood` dials peers directly, so BitTorrent traffic bypasses `--socks` entirely. It needs the
-same treatment `net.open` got, with the caveat that one circuit per peer is hostile to Tor.
+### B-16 — SOCKS5: peer connections through the proxy (P2, M) — DONE (opt-in)
+
+`--allow-torrent-over-socks` (default false, config key) keeps the B-15 refusal unless explicitly
+enabled. With it and a configured proxy, `peer.connect` tunnels every TCP peer connection through
+the proxy selected by `proxy.torrent_route` (`--all-proxy` → `--https-proxy` → `--http-proxy` →
+`--socks`; `.onion` peers always proxied, bypass honoured), magnets fetch metadata through the same
+route, and the run is TCP-only: DHT serving/announce/lookup and `udp://` trackers are skipped with
+the warning "no UDP over SOCKS; one circuit per peer is slow on Tor". UDP ASSOCIATE is deliberately
+not implemented. Tests with the local seeder and `tests/proxy.py` prove a byte-exact torrent
+download through the proxy (CONNECT logged for the peer and tracker), no DHT query, a udp-only
+tracker exiting 7, the refusal and exit 2 without the flag, the config key and invalid values.
 
 ### B-17 — Tor for realistic file sizes (P2, M)
 Verified end to end (512 KiB through a hidden service, byte-identical to `curl --socks5-hostname`),
