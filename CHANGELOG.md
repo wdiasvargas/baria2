@@ -170,6 +170,13 @@ phase lands with tests that prove the behaviour end to end.
   body fed at cuts of 1..1048576 bytes, plus the RFC vectors. `checksum.blood` hashes md5 through it
   in the same 1 MiB loop as sha-1/sha-256, so the 512 MiB refusal and read-whole path are gone; a
   600 MiB sparse file verifies (and a wrong digest exits 32). 11 suite checks (609 total).
+- B-32 (DHT/IPv6, completing the item): `--enable-dht6` opens an IPv6 DHT socket with BEP 32
+  `nodes6`/`values6`, `--dht-entry-point6` supplies v6 routers (bracketed, bare or names), the
+  routing table stays family-agnostic with `closest_in` filtering, `dht-nodes6.txt` persists
+  bracketed v6 literals (old v4 lines parse; cross-family lines are skipped), the seeder opens a
+  parallel v6 acceptor on `--listen-port`, and `--disable-ipv6` forces IPv4 (refuses v6 literal
+  URLs — including `.torrent` — with exit 3, skips AAAA and overrides `--enable-dht6`). 24 suite
+  checks + 4 unit tests (654 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

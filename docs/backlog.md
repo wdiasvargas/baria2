@@ -315,15 +315,21 @@ requests SKIPped pieces, the flagless order is unchanged, nine invalid values ex
 Documented caveats: priority is payload-wide rather than per-file, and with the default cursor
 `head=` alone reproduces the ascending default on a single peer.
 
-### B-32 — IPv6 (P2, M) — PARTIAL (HTTP/DNS done; DHT6 flags pending)
+### B-32 — IPv6 (P2, M) — DONE
 
 HTTP and DNS now speak IPv6: URLs like `http://[::1]:PORT/` parse with `Ipv6Addr` validation, the
 `Host` header keeps its brackets (including through redirects), `dial` strips brackets for a literal
 and tries every resolver address (A and AAAA sequentially, no Happy Eyeballs), and an IP literal is
 never sent as SNI. 14 suite checks (single/segmented `[::1]` downloads, redirect, Host assertion,
-bad brackets → exit 3, localhost AAAA/A fallback) plus 5 unit tests. Remaining for the full item:
-`--enable-dht6`/`--dht-entry-point6` (an IPv6 DHT table and UDP socket), `--disable-ipv6`, and the
-UDP tracker over IPv6.
+bad brackets → exit 3, localhost AAAA/A fallback) plus 5 unit tests. Completing the item: `--enable-dht6` opens a real IPv6 DHT socket with BEP 32 `nodes6`/`values6`;
+`--dht-entry-point6` supplies v6 routers (bracketed, bare or names); the routing table is
+family-agnostic with `closest_in` filtering; `dht-nodes6.txt` persists bracketed v6 literals while
+old v4 lines parse and cross-family lines are skipped; the seeder opens a parallel v6 acceptor on
+`--listen-port`; and `--disable-ipv6` forces IPv4 (v6 literal URLs, including `.torrent`, exit 3;
+AAAA answers are skipped; it overrides `--enable-dht6`). 24 suite checks (v6-only DHT lookup and
+byte-exact payload, announce_peer to the ::1 node, bracketed persistence, dual-stack seeder
+listener, --disable-ipv6) plus 4 unit tests. The UDP tracker over IPv6 remains out of scope
+(HTTP/HTTPS trackers over v6 work through the URL path).
 
 ### B-33 — Client certificates, and an explicit insecure switch (P1, M) — BLOCKED (std.tls client API)
 
