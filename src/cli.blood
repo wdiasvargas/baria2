@@ -135,6 +135,10 @@ pub struct Config {
     pub proxy_bypass: Option<str>,
     /// Ignore every configured proxy (aria2's `--no-proxy`).
     pub no_proxy: bool,
+    /// B-16: let a torrent run with a proxy configured, tunneling every TCP peer connection
+    /// through it. The run is TCP-only — DHT and udp:// trackers are disabled, and one SOCKS5
+    /// circuit per peer is slow on Tor — so this stays off unless asked for (B-15 refuses).
+    pub allow_torrent_over_socks: bool,
     /// Extra request headers, in order (`--header` is repeatable).
     pub headers: Vec<(str, str)>,
     /// Overrides the default `baria2/0.1` User-Agent (an explicit --user-agent wins; a
@@ -299,6 +303,13 @@ usage: baria2 [options] <url...>
                                        literals/CIDR blocks, comma or space separated
                                        (e.g. "localhost,.lan,10.0.0.0/8")
       --no-proxy[=true|false]          ignore every configured proxy (default: false)
+      --allow-torrent-over-socks[=true|false]
+                                       let a torrent run with a proxy configured: every TCP
+                                       peer connection goes through it (HTTP(S) trackers
+                                       already do, .onion always does). DHT and udp://
+                                       trackers are disabled for the run — there is no UDP
+                                       over SOCKS — and one circuit per peer is slow on Tor
+                                       (default: false, a torrent over a proxy is refused)
       --http-user=<USER>            HTTP Basic/Digest user (credentials also come from
                                     ~/.netrc unless --no-netrc)
       --http-passwd=<PASS>          password for --http-user
@@ -358,6 +369,12 @@ https:// URL, --http-proxy for http://), then --all-proxy, then --socks; a host 
 (the only transport this build speaks) and --socks-user/--socks-password apply to all of them.
 A .onion host always needs a proxy: a bypass entry naming one is ignored, because there is no
 direct route, and --no-proxy refuses the transfer instead of failing at DNS.
+
+A torrent or magnet over a proxy is refused with exit 2 (DHT, udp:// trackers and peer
+connections would bypass it). --allow-torrent-over-socks=true is the explicit opt-in: every TCP
+peer connection then tunnels through the same proxy, HTTP(S) trackers already do, .onion always
+does, and DHT plus udp:// trackers are disabled for that run, because a SOCKS5 proxy carries no
+UDP. One circuit per peer is hostile to Tor (slow), so expect a narrow swarm to be slow.
 
 exit codes: 0 ok, 2 bad CLI, 3 bad URL/404, 6 network/DNS, 7 incomplete, 9 write/disk,
             13 file already exists, 18 file validation, 32 checksum mismatch
@@ -453,6 +470,8 @@ pub fn default_config() -> Config {
         https_proxy: Option<str>.None,
         proxy_bypass: Option<str>.None,
         no_proxy: false,
+        // B-16: a torrent over a proxy is refused unless the user accepts a TCP-only swarm.
+        allow_torrent_over_socks: false,
         headers: Vec.new(),
         user_agent: Option<str>.None,
         http_user: "".clone(),
@@ -679,6 +698,12 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                     match parse_bool(value) {
                         .Some(v) => cfg.no_proxy = v,
                         .None => { return .Err(bad_bool("--no-proxy", value)) }
+                    }
+                }
+                .Some(.AllowTorrent) => {
+                    match parse_bool(value) {
+                        .Some(v) => cfg.allow_torrent_over_socks = v,
+                        .None => { return .Err(bad_bool("--allow-torrent-over-socks", value)) }
                     }
                 }
                 .Some(.Header) => {
@@ -1163,6 +1188,8 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
             }
         } else if key == "no-proxy" {
             cfg.no_proxy = config_bool(raw_value, key, line_no, source)?
+        } else if key == "allow-torrent-over-socks" {
+            cfg.allow_torrent_over_socks = config_bool(raw_value, key, line_no, source)?
         } else if key == "enable-dht6" {
             cfg.enable_dht6 = config_bool(raw_value, key, line_no, source)?
         } else if key == "disable-ipv6" {
@@ -1236,6 +1263,7 @@ pub enum Target {
     HttpsProxy,
     ProxyBypass,
     NoProxy,
+    AllowTorrent,
     Header,
     UserAgent,
     HttpUser,
@@ -1313,6 +1341,7 @@ fn flag_target(name: str) -> Option<Target> {
         "--https-proxy" => .Some(.HttpsProxy),
         "--proxy-bypass" => .Some(.ProxyBypass),
         "--no-proxy" => .Some(.NoProxy),
+        "--allow-torrent-over-socks" => .Some(.AllowTorrent),
         "--header" => .Some(.Header),
         "--user-agent" => .Some(.UserAgent),
         "--http-user" => .Some(.HttpUser),
@@ -1501,7 +1530,7 @@ fn bad_proxy(flag: str, value: str, why: str) -> str {
 /// integrity switches, B-34 adds --no-proxy, B-36 adds the two follow switches.
 fn bool_flag(name: str) -> bool {
     match name {
-        "--allow-overwrite" | "--auto-file-renaming" | "--remote-time" | "--conditional-get" | "--content-disposition-default-utf8" | "--no-proxy" | "--check-integrity" | "--hash-check-only" | "--enable-rpc" | "--rpc-listen-all" | "--follow-torrent" | "--follow-metalink" | "--enable-dht6" | "--disable-ipv6" => true,
+        "--allow-overwrite" | "--auto-file-renaming" | "--remote-time" | "--conditional-get" | "--content-disposition-default-utf8" | "--no-proxy" | "--allow-torrent-over-socks" | "--check-integrity" | "--hash-check-only" | "--enable-rpc" | "--rpc-listen-all" | "--follow-torrent" | "--follow-metalink" | "--enable-dht6" | "--disable-ipv6" => true,
         _ => false,
     }
 }

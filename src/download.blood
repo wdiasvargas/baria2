@@ -62,7 +62,9 @@ fn run_detailed(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy,
     // connections would bypass the proxy, so BitTorrent over any configured
     // proxy is refused (B-15, B-34) instead of silently leaking traffic.
     // B-36: with --follow-torrent=false a .torrent URL is an ordinary HTTP file.
-    if proxy_in_use(cfg.clone()) && (text.starts_with("magnet:") || (text.ends_with(".torrent") && cfg.follow_torrent)) {
+    // B-16: --allow-torrent-over-socks is the explicit opt-in that lets the torrent run with
+    // its peers tunneled through the proxy instead of refusing it (B-15).
+    if proxy_in_use(cfg.clone()) && !cfg.allow_torrent_over_socks && (text.starts_with("magnet:") || (text.ends_with(".torrent") && cfg.follow_torrent)) {
         std.sys.Stdio.eprintln("baria2: a proxy cannot carry BitTorrent (DHT/udp/peers bypass it); refusing this torrent")
         return (2, Option.None)
     }
@@ -193,6 +195,19 @@ pub fn proxy_in_use(cfg: baria2.cli.Config) -> bool {
     false
 }
 
+/// B-16: true when this run joins a torrent while a proxy is configured and the user accepted
+/// that its TCP peer connections tunnel through it (`--allow-torrent-over-socks`). Such a run
+/// is TCP-only — DHT and udp:// trackers are disabled, because SOCKS5 carries no UDP here.
+pub fn tunnels_torrent(cfg: baria2.cli.Config) -> bool {
+    cfg.allow_torrent_over_socks && proxy_in_use(cfg.clone())
+}
+
+/// B-16: the one-time warning for a tunneled torrent. It goes to stderr even with `--quiet`:
+/// the user asked for a different network shape, and dropping DHT/udp would be a surprise.
+pub fn warn_torrent_tunnel() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("baria2: warning: --allow-torrent-over-socks: peer connections go through SOCKS5; DHT and udp:// trackers are disabled this run (no UDP over SOCKS; one circuit per peer is slow on Tor)")
+}
+
 /// B-23: the retry, timeout and slow-transfer knobs, resolved once and shared by every attempt.
 pub fn retry_from(cfg: baria2.cli.Config) -> baria2.worker.Retry {
     baria2.worker.Retry {
@@ -222,6 +237,8 @@ pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, s
 /// bypass the proxy, so a torrent over a configured proxy is refused (B-15, B-34).
 fn socks_refuses_torrent(cfg: baria2.cli.Config, entries: Vec<baria2.batch.Entry>) -> bool {
     if !proxy_in_use(cfg.clone()) { return false }
+    // B-16: the explicit opt-in lifts the refusal; the engine then tunnels every peer.
+    if cfg.allow_torrent_over_socks { return false }
     // B-36: --follow-torrent=false makes a .torrent URL a plain HTTP download, which a proxy
     // carries fine; only a torrent the run will actually join has to be refused.
     if !cfg.follow_torrent { return false }
@@ -637,10 +654,12 @@ fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limi
     // only handed over when it parses as a torrent — a server that mislabels a file keeps it.
     // The caller follows it, because the engine needs `std.sys.Env` (see `Outcome.follow`).
     if cfg.follow_torrent && metainfo_body(p.target.clone(), text.clone(), meta.clone()) {
-        // A proxy carries the .torrent but never the swarm (B-15, B-34).
-        if proxy_in_use(cfg.clone()) {
+        // A proxy carries the .torrent but never the swarm (B-15, B-34), unless B-16's explicit
+        // opt-in tunnels each peer connection through the same proxy.
+        if proxy_in_use(cfg.clone()) && !cfg.allow_torrent_over_socks {
             fail baria2.worker.failure_public(2, "a proxy cannot carry BitTorrent (DHT/udp/peers bypass it); refusing this torrent")
         }
+        if tunnels_torrent(cfg.clone()) { warn_torrent_tunnel() }
         match metainfo_bytes(p.target.clone()) {
             .Some(bytes) => {
                 let parsed = baria2.torrent.parse(move bytes)

@@ -41,6 +41,9 @@ pub struct Ctx {
     pub listen_port: u16,
     /// B-13: more than one peer is in play, so endgame duplication can pay off.
     pub endgame: bool,
+    /// B-16: the proxies this run resolved, so a peer is tunneled through the one
+    /// `torrent_route` selects for it (an `.onion` peer always, a bypassed peer never).
+    pub rules: baria2.proxy.Rules,
 }
 
 @derive(std.Show)
@@ -724,7 +727,8 @@ pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.piece
             .Some(p) => p,
             .None => break,
         }
-        let connected = baria2.peer.connect(peer.host, peer.port, ctx.meta.info_hash, ctx.peer_id, ctx.ipv6)
+        let route = baria2.proxy.torrent_route(ctx.rules, peer.host.clone())
+        let connected = baria2.peer.connect(peer.host, peer.port, ctx.meta.info_hash, ctx.peer_id, ctx.ipv6, route)
         match connected {
             .Ok(w) => work_peer(ctx, move w, peer.host.clone(), peer.port, shared, counters, avail, roster, dl1, dl2),
             .Err(e) => {
@@ -800,6 +804,10 @@ pub fn run(source: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) ->
 
 /// Everything after metainfo is known: announce, dial peers, verify pieces.
 pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+    // B-16: --allow-torrent-over-socks tunnels every peer connection through the proxy. SOCKS5
+    // carries TCP only (there is no UDP ASSOCIATE here), so a tunneled run is TCP-only: the
+    // DHT and any udp:// tracker stay off instead of leaking onto the direct network.
+    let tunnel = baria2.download.tunnels_torrent(cfg.clone())
     // `--select-file` is resolved against the real file list before anything touches the net.
     let pick = match baria2.selection.from_config(meta.clone(), cfg.select_file.clone()) {
         .Ok(p) => p,
@@ -812,6 +820,8 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     let extra = baria2.trackers.load(cfg, policy.clone())
     let added = extra.len()
     meta.trackers = baria2.trackers.merge(meta.trackers.clone(), extra)
+    // B-16: a udp:// tracker cannot follow the torrent through a TCP proxy.
+    if tunnel { meta.trackers = baria2.tracker.tcp_only(meta.trackers.clone()) }
     if !cfg.quiet && added > 0 {
         std.sys.Stdio.eprintln("baria2: ${added} community trackers added (${meta.trackers.len()} total)")
     }
@@ -932,7 +942,8 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
         }
 
         // Answer queries while we are up: that is what makes us a node, not just a client.
-        if uplink && dht_port > 0 {
+        // B-16: a tunneled run has no DHT socket at all, so it neither answers nor announces.
+        if uplink && dht_port > 0 && !tunnel {
             tasks.push_linear(fork {
                 let store = dht_state.share()
                 let halt = stop.share()
@@ -943,7 +954,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
         }
 
         // Publishing ourselves takes network waits; it must not hold up the listener.
-        if uplink && cfg.dht_announce {
+        if uplink && cfg.dht_announce && !tunnel {
             tasks.push_linear(fork {
                 let ack = baria2.dht.contribute_with(warm_path.clone(), meta.info_hash, listen_port, cfg.dht_bootstrap.clone(), cfg.quiet)
                 if !cfg.quiet {
@@ -975,7 +986,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
         while k < workers {
             tasks.push_linear(fork {
                 let peer = peers[k].clone()
-                let ctx = Ctx { meta: meta.clone(), dir: cfg.dir.clone(), peer_id, quiet: cfg.quiet, pick: pick.clone(), piece_bytes: piece_bytes.clone(), lead: plan.lead.clone(), inorder: plan.inorder, ipv6: !cfg.disable_ipv6, ut_pex: cfg.bt_ut_pex, listen_port: cfg.listen_port, endgame }
+                let ctx = Ctx { meta: meta.clone(), dir: cfg.dir.clone(), peer_id, quiet: cfg.quiet, pick: pick.clone(), piece_bytes: piece_bytes.clone(), lead: plan.lead.clone(), inorder: plan.inorder, ipv6: !cfg.disable_ipv6, ut_pex: cfg.bt_ut_pex, listen_port: cfg.listen_port, endgame, rules: policy.proxies.clone() }
                 let sh = shared.share()
                 let cnt = baria2.progress.handle(prog)
                 let fin = finish.share()
@@ -1123,9 +1134,12 @@ pub fn run_magnet(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolic
             return 3u16
         }
     }
+    // B-16: a tunneled magnet resolves its peers over TCP only: no DHT walk, no udp:// tracker.
+    let tunnel = baria2.download.tunnels_torrent(cfg.clone())
     let extra = baria2.trackers.load(cfg, policy.clone())
     let added = extra.len()
     link.trackers = baria2.trackers.merge(link.trackers.clone(), extra)
+    if tunnel { link.trackers = baria2.tracker.tcp_only(link.trackers.clone()) }
     if !cfg.quiet && added > 0 {
         std.sys.Stdio.eprintln("baria2: ${added} community trackers added (${link.trackers.len()} total)")
     }
@@ -1180,7 +1194,7 @@ pub fn run_magnet(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolic
         }
     }
 
-    if peers.len() == 0 {
+    if peers.len() == 0 && !tunnel {
         if !cfg.quiet {
             std.sys.Stdio.eprintln("baria2: no peers from trackers, asking the DHT")
         }
@@ -1226,7 +1240,7 @@ pub fn run_magnet(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolic
     }
 
     let limit = std.num.min(peers.len(), 12)
-    let fetched = fetch_metadata(peers, limit, link.info_hash, peer_id, link.trackers.clone(), cfg.quiet, !cfg.disable_ipv6)
+    let fetched = fetch_metadata(peers, limit, link.info_hash, peer_id, link.trackers.clone(), cfg.quiet, !cfg.disable_ipv6, policy.proxies.clone())
     let resolved = match fetched {
         .Ok(found) => found,
         .Err(e) => {
@@ -1330,7 +1344,7 @@ fn look_up_dht(move d: baria2.dht.Dht, info_hash: [u8; 20], bootstrap: Option<st
 /// Metadata from the first peer that answers: several peers are tried at once, since a
 /// magnet often lists peers that are dead, choked, or do not speak ut_metadata. The raw
 /// info dictionary is returned with the parsed metainfo so it can be re-published verbatim.
-fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 20], peer_id: [u8; 20], move trackers: Vec<str>, quiet: bool, ipv6: bool) -> Result<(baria2.torrent.Meta, Vec<u8>), baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 20], peer_id: [u8; 20], move trackers: Vec<str>, quiet: bool, ipv6: bool, rules: baria2.proxy.Rules) -> Result<(baria2.torrent.Meta, Vec<u8>), baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let slot = std.sync.Shared.new_mutex<Option<Vec<u8>>>(Option.None)
     let last = std.sync.Shared.new_mutex<str>("no peer served the metadata")
     // Magnet peers are frequently behind NAT, so try them in waves instead of one by one.
@@ -1347,7 +1361,7 @@ fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 2
                     let peer = peers[tried + j].clone()
                     let sh = slot.share()
                     let err_slot = last.share()
-                    let got = metadata_from(peer.clone(), info_hash, peer_id, ipv6)
+                    let got = metadata_from(peer.clone(), info_hash, peer_id, ipv6, rules.clone())
                     match got {
                         .Ok(raw) => {
                             std.sync.Shared.with_mutex(sh, { mut st => {
@@ -1397,8 +1411,9 @@ fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 2
 }
 
 /// One peer: connect, download the info dictionary, hang up.
-fn metadata_from(peer: baria2.tracker.Peer, info_hash: [u8; 20], peer_id: [u8; 20], allow_v6: bool) -> Result<Vec<u8>, baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
-    let connected = baria2.peer.connect(peer.host, peer.port, info_hash, peer_id, allow_v6)
+fn metadata_from(peer: baria2.tracker.Peer, info_hash: [u8; 20], peer_id: [u8; 20], allow_v6: bool, rules: baria2.proxy.Rules) -> Result<Vec<u8>, baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let route = baria2.proxy.torrent_route(rules, peer.host.clone())
+    let connected = baria2.peer.connect(peer.host, peer.port, info_hash, peer_id, allow_v6, route)
     let w = match connected {
         .Ok(w) => w,
         .Err(e) => return .Err(baria2.metadata.bad_public("connect failed: ${e.why}")),
@@ -1427,7 +1442,7 @@ fn discover_peers(meta: baria2.torrent.Meta, peer_id: [u8; 20], cfg: baria2.cli.
             }
         }
     }
-    if peers.len() == 0 {
+    if peers.len() == 0 && !baria2.download.tunnels_torrent(cfg.clone()) {
         if !cfg.quiet && meta.trackers.len() > 0 {
             std.sys.Stdio.eprintln("baria2: falling back to the DHT")
         }

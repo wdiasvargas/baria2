@@ -151,6 +151,67 @@ test "bypass and --no-proxy connect directly" {
     assert select(off.clone(), "localhost", true).is_none()
 }
 
+/// B-16: a BitTorrent peer is plain TCP, so its proxy is --all-proxy, then --https-proxy,
+/// then --http-proxy, then the legacy --socks. A bypassed peer stays direct; an .onion peer
+/// never does, and --no-proxy switches the tunnel off for everything.
+test "a torrent peer routes through the proxy in a fixed order" {
+    let rules = Rules {
+        disabled: false,
+        all: Option.Some(proxy_of("127.0.0.1:1080")),
+        http: Option.Some(proxy_of("127.0.0.1:8080")),
+        https: Option.Some(proxy_of("127.0.0.1:8443")),
+        fallback: Option.Some(proxy_of("127.0.0.1:9050")),
+        bypass: rules_of("localhost,.onion"),
+    }
+    match torrent_route(rules.clone(), "10.1.2.3") {
+        .Some(p) => assert p.port == 1080,
+        .None => assert false,
+    }
+    assert torrent_route(rules.clone(), "localhost").is_none()
+    // .onion is always tunneled even though the bypass list names it
+    match torrent_route(rules.clone(), "abcdef.onion") {
+        .Some(p) => assert p.port == 1080,
+        .None => assert false,
+    }
+    let scheme_only = Rules {
+        disabled: false,
+        all: Option.None,
+        http: Option.Some(proxy_of("127.0.0.1:8080")),
+        https: Option.Some(proxy_of("127.0.0.1:8443")),
+        fallback: Option.Some(proxy_of("127.0.0.1:9050")),
+        bypass: Vec.new(),
+    }
+    match torrent_route(scheme_only.clone(), "10.1.2.3") {
+        .Some(p) => assert p.port == 8443,
+        .None => assert false,
+    }
+    let legacy = Rules {
+        disabled: false,
+        all: Option.None,
+        http: Option.None,
+        https: Option.None,
+        fallback: Option.Some(proxy_of("127.0.0.1:9050")),
+        bypass: Vec.new(),
+    }
+    match torrent_route(legacy.clone(), "10.1.2.3") {
+        .Some(p) => assert p.port == 9050,
+        .None => assert false,
+    }
+    let bare = Rules {
+        disabled: false,
+        all: Option.None,
+        http: Option.None,
+        https: Option.None,
+        fallback: Option.None,
+        bypass: Vec.new(),
+    }
+    assert torrent_route(bare.clone(), "10.1.2.3").is_none()
+    // --no-proxy wins over every route, including .onion (which the downloader then refuses)
+    let off = Rules { disabled: true, ..rules.clone() }
+    assert torrent_route(off.clone(), "10.1.2.3").is_none()
+    assert torrent_route(off.clone(), "abcdef.onion").is_none()
+}
+
 /// An .onion name always goes through a proxy: a bypass entry naming it is ignored, because a
 /// direct connection could never work and dropping the proxy would be a leak.
 test "an .onion host ignores the bypass list" {

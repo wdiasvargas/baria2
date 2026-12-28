@@ -73,9 +73,21 @@ fn read_n(mut w: Wire, n: u64, deadline: u64) -> Result<std.bytes.Bytes, WireErr
 
 /// Dials a peer and performs the 68-byte BitTorrent handshake. `allow_v6` is
 /// `--disable-ipv6` inverted, so a v6 literal peer is refused when IPv6 is off.
-pub fn connect(host: str, port: u16, info_hash: [u8; 20], peer_id: [u8; 20], allow_v6: bool) -> Result<Wire, WireError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots } {
+///
+/// B-16: `proxy` is the SOCKS5 endpoint this peer is tunneled through
+/// (`baria2.proxy.torrent_route`), or `None` to dial it directly. One circuit per peer is
+/// what `--allow-torrent-over-socks` buys: Tor builds a fresh circuit for each peer connection,
+/// so a wide swarm is slow (and expensive for the network). A proxy carries TCP only, which is
+/// why DHT/udp trackers are switched off for that run rather than tunneled.
+pub fn connect(host: str, port: u16, info_hash: [u8; 20], peer_id: [u8; 20], allow_v6: bool, proxy: Option<baria2.socks.Proxy>) -> Result<Wire, WireError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // BitTorrent peers keep an unbounded connect: `--connect-timeout` is an HTTP knob (B-23).
-    let dialed: Result<std.os.Fd, ()> = try { .Ok(baria2.net.dial(host, port, 0, allow_v6)?) } catch { _ => .Err(()) }
+    let dialed: Result<std.os.Fd, ()> = match proxy.clone() {
+        .Some(p) => match baria2.socks.connect(p, host.clone(), port, 0) {
+            .Ok(f) => .Ok(f),
+            .Err(_) => .Err(()),
+        },
+        .None => try { .Ok(baria2.net.dial(host, port, 0, allow_v6)?) } catch { _ => .Err(()) },
+    }
     let fd = match dialed {
         .Ok(f) => f,
         .Err(_) => return .Err(bad("cannot connect to ${host}:${port}")),

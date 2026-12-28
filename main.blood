@@ -66,14 +66,20 @@ fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Signals,
         return baria2.rpc.run(cfg)
     }
     // A SOCKS proxy carries TCP only, so BitTorrent (DHT/udp/peers) would bypass it: refuse
-    // a torrent over any configured proxy instead of leaking (B-15, B-34).
+    // a torrent over any configured proxy instead of leaking (B-15, B-34). B-16's explicit
+    // --allow-torrent-over-socks lifts the refusal and tunnels each peer instead.
     let first_url = if cfg.urls.len() > 0 { cfg.urls[0].clone() } else { "".clone() }
     // B-36: with --follow-torrent=false a .torrent URL is an ordinary HTTP download, which a
     // proxy carries fine; only a torrent this run will actually join is refused.
     let first_torrent = first_url.ends_with(".torrent") && (!is_http_url(first_url.clone()) || cfg.follow_torrent)
-    if baria2.download.proxy_in_use(cfg.clone()) && (first_torrent || first_url.starts_with("magnet:")) {
+    let joins_torrent = first_torrent || first_url.starts_with("magnet:")
+    if baria2.download.proxy_in_use(cfg.clone()) && joins_torrent && !cfg.allow_torrent_over_socks {
         std.sys.Stdio.eprintln("baria2: a proxy cannot carry BitTorrent (DHT/udp/peers bypass it); refusing this torrent")
         return 2u8
+    }
+    // The run will be TCP-only: say so once, before any peer is dialled.
+    if joins_torrent && baria2.download.tunnels_torrent(cfg.clone()) {
+        baria2.download.warn_torrent_tunnel()
     }
     // `-x` above the ceiling is clamped, never rejected: warn on stderr unless quiet.
     if cfg.max_conn_per_server > baria2.cli.MAX_CONNECTION_CEILING {
