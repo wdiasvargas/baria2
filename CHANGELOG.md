@@ -85,6 +85,12 @@ phase lands with tests that prove the behaviour end to end.
   matches, skipping the tracker/DHT metadata walk; misses, I/O errors, corruption and infohash
   mismatches fall back to the network, and a metadata-only hit returns 0 without I/O. 23 new suite
   cases (370 total).
+- B-27: verify-only — `--check-integrity` / `--hash-check-only` hash what is already on disk and
+  exit without transferring. New `src/verify.blood` (no Net capability) resolves a URL target to
+  its output/.part or uses a local path, checks `--checksum` and the sidecar size (0/32/18/9), and
+  resolves a magnet only from B-28's saved .torrent (else 3). `torrent_engine.scan_pieces`/
+  `verify_only` list corrupted/missing piece indexes (exit 7 incomplete, 0 complete) without
+  announce/peer/seed or writing a .part. 21 suite checks + 1 unit test (401 total).
 - B-25: machine-readable output — `--log=<FILE>` appends the run's messages and always ends with
   a one-line JSON record; `--summary-interval=<SEC>` emits a record every SEC seconds (0 = final
   only). Records carry `{status,bytes,total,speed,connections,percent}` plus `error` on failure and

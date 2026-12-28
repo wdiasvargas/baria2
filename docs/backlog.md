@@ -218,10 +218,18 @@ flags are off. New `src/runlog.blood`, 23 suite checks and 5 unit tests.
 visible time, and `falloc` is the cheap way to get the same guarantee; a disk cache is what keeps a
 piece hash from being read twice.
 
-### B-27 — Verify-only mode (P1, S)
-`--check-integrity` and `--hash-check-only`: hash what is already on disk, report, exit without
-transferring. We have the hashing and the piece verification; what is missing is the entry point
-that uses them as the whole job, which is what a scheduled integrity sweep wants.
+### B-27 — Verify-only mode (P1, S) — DONE
+
+`--check-integrity=true|false` and `--hash-check-only=true|false` (flags + config keys) are
+dispatched before every mode that transfers. `src/verify.blood` has no Net capability: a URL target
+is resolved to its output file or `.part` under `--dir` (a local path is used as given), checked
+against `--checksum` and the size recorded in the resume sidecar — 0 match, 32 mismatch (file kept),
+18 size/sidecar mismatch or nothing to validate, 9 unreadable — and a magnet resolves only from
+B-28's saved `<infohash>.torrent` (otherwise exit 3, never fetching metadata). For torrents,
+`torrent_engine.scan_pieces`/`verify_only` reuse the downloader's SHA-1 path to list corrupted and
+missing piece indexes: exit 7 while incomplete, 0 when complete, with no announce, peer, seed,
+`.part` or sidecar write. 21 suite checks (a counters listener proves the tracker connection count
+does not move) plus one unit test.
 
 ### B-28 — Magnet metadata without the payload (P1, S) — DONE
 
