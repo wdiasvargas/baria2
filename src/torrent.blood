@@ -21,6 +21,9 @@ pub struct Meta {
     pub trackers: Vec<str>,
     pub info_hash: [u8; 20],
     pub info: Info,
+    /// B-39: the torrent's `url-list` (BEP 19) exactly as published — absolute or relative.
+    /// Resolution to absolute URLs happens where the source URL is known (`torrent_engine.run`).
+    pub webseeds: Vec<str>,
 }
 
 @derive(std.Show)
@@ -49,9 +52,10 @@ pub fn parse(move bytes: Vec<u8>) -> Result<Meta, TorrentError> {
         .None => return .Err(bad("'info' is not a dictionary")),
     }
     let info_hash = std.crypto.sha1(baria2.bencode.bytes_of(doc, info_span))
-    let trackers = trackers_of(doc, root)
+    let trackers = trackers_of(doc, root.clone())
     if trackers.len() == 0 { return .Err(bad("torrent has no announce URL")) }
-    build(doc, info_value, info_hash, trackers)
+    let webseeds = webseeds_of(doc, root)
+    build(doc, info_value, info_hash, trackers, move webseeds)
 }
 
 /// Builds a torrent from the bare `info` dictionary — what a magnet link delivers through
@@ -72,10 +76,10 @@ pub fn from_info(move data: Vec<u8>, expected: [u8; 20], move trackers: Vec<str>
         if info_hash[i] != expected[i] { return .Err(bad("metadata hash does not match the magnet link")) }
         i += 1
     }
-    build(doc, root, info_hash, trackers)
+    build(doc, root, info_hash, trackers, Vec.new())
 }
 
-fn build(doc: baria2.bencode.Doc, info_value: baria2.bencode.Value, info_hash: [u8; 20], move trackers: Vec<str>) -> Result<Meta, TorrentError> {
+fn build(doc: baria2.bencode.Doc, info_value: baria2.bencode.Value, info_hash: [u8; 20], move trackers: Vec<str>, move webseeds: Vec<str>) -> Result<Meta, TorrentError> {
     let name = match bencode_text(doc, info_span_value(doc, info_value.clone(), "name")) {
         .Some(n) => n,
         .None => return .Err(bad("torrent has no name")),
@@ -114,7 +118,42 @@ fn build(doc: baria2.bencode.Doc, info_value: baria2.bencode.Value, info_hash: [
     if expect_pieces != count {
         return .Err(bad("piece count ${count} does not match ${expect_pieces} for ${total} bytes"))
     }
-    .Ok(Meta { trackers, info_hash, info: Info { name, piece_length, pieces, total_length: total, files, multi, private } })
+    .Ok(Meta { trackers, info_hash, info: Info { name, piece_length, pieces, total_length: total, files, multi, private }, webseeds })
+}
+
+fn webseeds_of(doc: baria2.bencode.Doc, root: baria2.bencode.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let value = match baria2.bencode.dict_get(doc, root, "url-list") {
+        .Some(v) => v,
+        .None => return out,
+    }
+    let items = baria2.bencode.list_items(value.clone())
+    if items.len() > 0 {
+        let i: u64 = 0
+        while i < items.len() {
+            match items[i].clone() {
+                .Str { at } => {
+                    match baria2.bencode.text_of(doc, at) {
+                        .Some(s) => out.push(s.trim().clone()),
+                        .None => {}
+                    }
+                }
+                _ => {}
+            }
+            i += 1
+        }
+        return out
+    }
+    match value {
+        .Str { at } => {
+            match baria2.bencode.text_of(doc, at) {
+                .Some(s) => out.push(s.trim().clone()),
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 fn piece_length_of(doc: baria2.bencode.Doc, info: baria2.bencode.Value) -> Option<u64> {

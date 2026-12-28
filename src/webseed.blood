@@ -1,0 +1,140 @@
+namespace baria2.webseed
+
+/// One webseed failure, already mapped to the exit code it produces.
+pub struct FetchError {
+    pub code: u16,
+    pub message: str,
+}
+
+fn bad(code: u16, message: str) -> FetchError {
+    FetchError { code, message: message.clone() }
+}
+
+/// BEP 19 `url-list`, filtered to what this client can speak: http and https. A relative
+/// entry resolves against the URL the `.torrent` came from (BEP 19 allows exactly that); a
+/// local `.torrent` has no base, so a relative entry is dropped instead of guessed, and a
+/// non-http scheme is dropped instead of dialled.
+pub fn entries(raw: Vec<str>, base: Option<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let base_url: Option<baria2.url.Url> = match base.clone() {
+        .Some(text) => {
+            let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(text)?) } catch { _ => .Err(()) }
+            match parsed {
+                .Ok(u) => Option.Some(u),
+                .Err(_) => Option.None,
+            }
+        }
+        .None => Option.None,
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let text = raw[i].trim()
+        if text.len() > 0 {
+            if text.starts_with("http://") || text.starts_with("https://") {
+                out.push(text.clone())
+            } else {
+                match base_url.clone() {
+                    .Some(b) => {
+                        let resolved: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.resolve(b, text)?) } catch { _ => .Err(()) }
+                        match resolved {
+                            .Ok(u) => out.push(u.text.clone()),
+                            .Err(_) => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Reads exactly `len` bytes of one payload range from a webseed. BEP 19 makes the mirror a
+/// plain HTTP server serving byte ranges, so the request must be answered with 206 and a
+/// matching `Content-Range` — a mirror that ignores ranges (or shifts them) would silently
+/// write the wrong bytes under a good piece hash, which is the one failure worth refusing.
+pub fn fetch(
+    url_text: str,
+    from: u64,
+    len: u64,
+    counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>,
+    policy: baria2.net.TlsPolicy,
+    dl1: Option<baria2.limit.Gate>,
+    dl2: Option<baria2.limit.Gate>,
+    headers: Vec<(str, str)>,
+    ua: str,
+    creds: Option<baria2.auth.Credentials>,
+    retry: baria2.worker.Retry,
+) -> Result<Vec<u8>, FetchError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    if len == 0 { return .Ok(Vec.new()) }
+    let parsed_url: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(url_text)?) } catch { _ => .Err(()) }
+    let u = match parsed_url {
+        .Ok(x) => x,
+        .Err(_) => return .Err(bad(2, "webseed URL is not http(s): ${url_text}")),
+    }
+    let end = from + len - 1
+    let extra = Vec.new()
+    extra.push(("Range", "bytes=${from}-${end}".clone()))
+    let fetched = baria2.worker.fetch(u, "GET", extra, headers, ua, policy, creds, retry)
+    let reply = match fetched {
+        .Ok(r) => r,
+        .Err(f) => return .Err(bad(f.code, f.message)),
+    }
+    if reply.head.status != 206 {
+        let status = reply.head.status
+        baria2.http.close_reply(move reply)
+        return .Err(bad(7, "webseed ${url_text} answered HTTP ${status} to a range request"))
+    }
+    match baria2.http.content_range(reply.head) {
+        .Some((start, _end, _total)) => {
+            if start != from {
+                baria2.http.close_reply(move reply)
+                return .Err(bad(7, "webseed ${url_text} answered from byte ${start}, not ${from}"))
+            }
+        }
+        .None => {
+            baria2.http.close_reply(move reply)
+            return .Err(bad(7, "webseed ${url_text} sent no Content-Range for the range"))
+        }
+    }
+    let chunked = baria2.http.is_chunked(reply.head)
+    let reader = reply.reader
+    let buf = std.bytes.Bytes.with_capacity(262144)
+    let out = std.bytes.Bytes.with_capacity(len)
+    let chunks = baria2.http.chunk_state()
+    let left = len
+    let moved: u64 = 0
+    while left > 0 {
+        buf.clear()
+        let want = std.num.min(262144, left)
+        let step: Result<u64, baria2.worker.Failure> = try { .Ok(baria2.http.read_body(mut reader, mut buf, want, chunked, mut chunks)?) } catch {
+            std.sys.IoError { .. } => .Err(baria2.worker.failure_public(7, "webseed connection dropped mid-piece")),
+        }
+        let got = match step {
+            .Ok(n) => n,
+            .Err(e) => {
+                baria2.net.close_reader(move reader)
+                return .Err(bad(e.code, e.message))
+            }
+        }
+        if got == 0 {
+            baria2.net.close_reader(move reader)
+            return .Err(bad(7, "webseed closed the connection after ${moved} of ${len} bytes"))
+        }
+        // The mirror's bytes pay the same buckets the swarm's bytes pay: a rate limit that
+        // ignored the webseed would be a hole, not a limit.
+        baria2.limit.consume_opt(dl1, got)
+        baria2.limit.consume_opt(dl2, got)
+        out.push_bytes(buf.view_of())
+        left -= got
+        moved += got
+        // B-20: the first Ctrl-C ends a webseed read at the next chunk.
+        if baria2.progress.stop_requested(counters) {
+            baria2.net.close_reader(move reader)
+            return .Err(bad(7, "interrupted"))
+        }
+    }
+    baria2.net.close_reader(move reader)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}

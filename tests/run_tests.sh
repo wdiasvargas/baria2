@@ -43,6 +43,7 @@ cleanup() {
   [ -n "${V6_SRV:-}" ] && kill "$V6_SRV" 2>/dev/null
   [ -n "${B26_SRV:-}" ] && kill "$B26_SRV" 2>/dev/null
   [ -n "${NNTP_PID:-}" ] && kill "$NNTP_PID" 2>/dev/null
+  [ -n "${B39_FIX:-}" ] && kill "$B39_FIX" 2>/dev/null
   for p in ${NNTP_PIDS:-}; do kill "$p" 2>/dev/null; done
   rm -rf "$WORK"
 }
@@ -4632,6 +4633,185 @@ HOME="$B37/home" "$BIN" -q -d "$B37/cfg" "$BASE/seq/[8-9].bin"
 expect_code "B-37: config parameterized-uri=true expands" 0 $?
 cmp_hash "B-37: config expansion wrote 8.bin" "$B37/cfg/8.bin"
 cmp_hash "B-37: config expansion wrote 9.bin" "$B37/cfg/9.bin"
+
+say "== B-39: HTTP webseed (BEP 19 url-list) =="
+# A torrent whose swarm is empty and whose only source is an HTTP mirror. The fixture counts
+# every Range request it serves, so "the payload came from the mirror" and "the piece was not
+# fetched twice" are observed instead of assumed.
+B39="$WORK/b39"; mkdir -p "$B39"
+b39_hash() { shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; }
+b39_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
+b39_start() { # dir port extra...
+  local dir="$1" port="$2"
+  shift 2
+  python3 tests/webseed_server.py --payload "$dir/src.bin" --torrent "$dir/t.torrent" \
+    --port "$port" --request-log "$dir/req.log" "$@" >"$dir/fix.log" 2>&1 &
+  B39_FIX=$!
+  for _ in $(seq 1 50); do grep -q "webseed:" "$dir/fix.log" 2>/dev/null && break; sleep 0.1; done
+  wait_port "$port"
+}
+b39_stop() { kill "$B39_FIX" 2>/dev/null; wait "$B39_FIX" 2>/dev/null; }
+b39_requests() { wc -l < "$1" 2>/dev/null | tr -d ' '; }
+
+# 1. webseed-only, absolute url-list: no peers exist anywhere, the mirror is the whole source.
+mkdir -p "$B39/abs"
+B39_P=$(free_port); B39_LP=$(free_port)
+b39_start "$B39/abs" "$B39_P"
+$BIN -q -d "$B39/abs/out" --no-default-trackers --no-dht-announce \
+  --dht-bootstrap=127.0.0.1:1 --listen-port="$B39_LP" "$B39/abs/t.torrent" >"$B39/abs/run.log" 2>&1
+expect_code "B-39: a webseed-only torrent downloads (zero peers)" 0 $?
+if [ "$(b39_hash "$B39/abs/out/ws.bin")" = "$(b39_hash "$B39/abs/src.bin")" ]; then
+  ok "B-39: the webseed payload is byte-exact"
+else
+  bad "B-39: the webseed payload differs"
+fi
+if [ "$(b39_requests "$B39/abs/req.log")" = "16" ]; then
+  ok "B-39: one Range request per piece (16)"
+else
+  bad "B-39: expected 16 Range requests, saw $(b39_requests "$B39/abs/req.log")"
+fi
+b39_stop
+
+# 2. BEP 19 relative url-list: the base is the URL the .torrent came from.
+mkdir -p "$B39/rel"
+B39_P=$(free_port); B39_LP=$(free_port)
+b39_start "$B39/rel" "$B39_P" --relative
+$BIN -q -d "$B39/rel/out" --no-default-trackers --no-dht-announce \
+  --dht-bootstrap=127.0.0.1:1 --listen-port="$B39_LP" "http://127.0.0.1:$B39_P/x.torrent" >>"$B39/rel/run.log" 2>&1
+expect_code "B-39: a relative url-list resolves against the .torrent URL" 0 $?
+if [ "$(b39_hash "$B39/rel/out/ws.bin")" = "$(b39_hash "$B39/rel/src.bin")" ]; then
+  ok "B-39: the relative-url-list payload is byte-exact"
+else
+  bad "B-39: the relative-url-list payload differs"
+fi
+# 3. The same torrent from a local path has no base: the relative entry is dropped, never
+#    guessed against the working directory, and the run has no source left.
+$BIN -q -d "$B39/rel/local" --no-default-trackers --no-dht-announce \
+  --dht-bootstrap=127.0.0.1:1 --listen-port="$B39_LP" "$B39/rel/t.torrent" >"$B39/rel/local.log" 2>&1
+expect_code "B-39: a relative url-list on a local .torrent leaves no source (exit 7)" 7 $?
+if grep -q "no peers for this torrent" "$B39/rel/local.log"; then
+  ok "B-39: the dropped relative entry is reported as no source"
+else
+  bad "B-39: the dropped relative entry was not reported ($(tr '\n' ' ' < "$B39/rel/local.log"))"
+fi
+b39_stop
+
+# 4. A mirror that corrupts one piece can never complete the payload, and the good pieces stay.
+mkdir -p "$B39/bad"
+B39_P=$(free_port); B39_LP=$(free_port)
+b39_start "$B39/bad" "$B39_P" --size 131072 --corrupt-piece 3
+$BIN -d "$B39/bad/out" --no-default-trackers --no-dht-announce \
+  --dht-bootstrap=127.0.0.1:1 --listen-port="$B39_LP" "$B39/bad/t.torrent" >"$B39/bad/run.log" 2>&1
+expect_code "B-39: a corrupted piece on the mirror ends incomplete (exit 7)" 7 $?
+if grep -q "failed its SHA-1" "$B39/bad/run.log" && grep -q "cannot produce piece 3" "$B39/bad/run.log"; then
+  ok "B-39: the mirror's bad piece is re-hashed, retried and then left to the swarm"
+else
+  bad "B-39: the corrupted piece was not reported ($(tr '\n' ' ' < "$B39/bad/run.log" | cut -c1-300))"
+fi
+if [ "$(b39_hash "$B39/bad/out/ws.bin")" != "$(b39_hash "$B39/bad/src.bin")" ]; then
+  ok "B-39: the corrupted payload was never accepted as complete"
+else
+  bad "B-39: a corrupted piece completed the payload"
+fi
+b39_stop
+
+# 5. A mirror that ignores Range hands back the whole file under a 206-less answer: refused,
+#    because writing those bytes at the piece offset would corrupt the payload silently.
+mkdir -p "$B39/nr"
+B39_P=$(free_port); B39_LP=$(free_port)
+b39_start "$B39/nr" "$B39_P" --size 65536 --no-range
+$BIN -d "$B39/nr/out" --no-default-trackers --no-dht-announce \
+  --dht-bootstrap=127.0.0.1:1 --listen-port="$B39_LP" "$B39/nr/t.torrent" >"$B39/nr/run.log" 2>&1
+expect_code "B-39: a mirror without range support does not fabricate a payload" 7 $?
+if grep -q "answered HTTP 200 to a range request" "$B39/nr/run.log"; then
+  ok "B-39: the non-range answer is named in the error"
+else
+  bad "B-39: the non-range answer was not named ($(tr '\n' ' ' < "$B39/nr/run.log" | cut -c1-200))"
+fi
+b39_stop
+
+# 6. --select-file: unselected pieces are never requested from the mirror either.
+mkdir -p "$B39/sel"
+B39_P=$(free_port); B39_LP=$(free_port)
+b39_start "$B39/sel" "$B39_P" --size 131072 --multi
+$BIN -q -d "$B39/sel/out" --select-file=1 --no-default-trackers --no-dht-announce \
+  --dht-bootstrap=127.0.0.1:1 --listen-port="$B39_LP" "$B39/sel/t.torrent" >"$B39/sel/run.log" 2>&1
+expect_code "B-39: a selected file downloads from the webseed" 0 $?
+if [ "$(b39_requests "$B39/sel/req.log")" = "4" ]; then
+  ok "B-39: --select-file kept the unselected file's pieces off the mirror (4 of 8)"
+else
+  bad "B-39: --select-file fetched $(b39_requests "$B39/sel/req.log") ranges, wanted 4"
+fi
+if [ "$(b39_hash "$B39/sel/out/ws.bin/a.bin")" = "$(head -c 65536 "$B39/sel/src.bin" | shasum -a 256 | cut -d' ' -f1)" ]; then
+  ok "B-39: the selected file is byte-exact"
+else
+  bad "B-39: the selected file differs"
+fi
+b39_stop
+
+# 7. Rate limits: the mirror's bytes pay the same bucket the swarm's bytes pay.
+mkdir -p "$B39/lim"
+B39_P=$(free_port); B39_LP=$(free_port)
+b39_start "$B39/lim" "$B39_P" --size 4194304 --piece 65536
+B39_T0=$(b39_ms)
+$BIN -q -d "$B39/lim/free" --no-default-trackers --no-dht-announce \
+  --dht-bootstrap=127.0.0.1:1 --listen-port="$B39_LP" "$B39/lim/t.torrent" >"$B39/lim/free.log" 2>&1
+B39_FREE=$(( $(b39_ms) - B39_T0 ))
+expect_code "B-39: the 4 MiB webseed download without a limit" 0 $?
+B39_T0=$(b39_ms)
+$BIN -q -d "$B39/lim/paid" --max-overall-download-limit=1M --no-default-trackers --no-dht-announce \
+  --dht-bootstrap=127.0.0.1:1 --listen-port="$B39_LP" "$B39/lim/t.torrent" >"$B39/lim/paid.log" 2>&1
+B39_PAID=$(( $(b39_ms) - B39_T0 ))
+expect_code "B-39: the 4 MiB webseed download at 1M" 0 $?
+if [ "$B39_PAID" -ge 4000 ] && [ "$B39_FREE" -lt 3500 ]; then
+  ok "B-39: --max-overall-download-limit paces the webseed (${B39_FREE} ms free, ${B39_PAID} ms at 1M)"
+else
+  bad "B-39: the webseed ignored the rate limit (${B39_FREE} ms free, ${B39_PAID} ms at 1M)"
+fi
+if [ "$(b39_hash "$B39/lim/paid/ws.bin")" = "$(b39_hash "$B39/lim/src.bin")" ]; then
+  ok "B-39: the rate-limited payload is byte-exact"
+else
+  bad "B-39: the rate-limited payload differs"
+fi
+b39_stop
+
+# 8. Resume: pieces already on disk are re-hashed and never fetched again, and a piece that
+#    was cut in the middle is fetched again from its start.
+mkdir -p "$B39/res/out"
+B39_P=$(free_port); B39_LP=$(free_port)
+b39_start "$B39/res" "$B39_P" --size 131072 --piece 16384
+head -c 54144 "$B39/res/src.bin" > "$B39/res/out/ws.bin"
+$BIN -q -d "$B39/res/out" --no-default-trackers --no-dht-announce \
+  --dht-bootstrap=127.0.0.1:1 --listen-port="$B39_LP" "$B39/res/t.torrent" >"$B39/res/run.log" 2>&1
+expect_code "B-39: a partially downloaded payload resumes from the webseed" 0 $?
+if [ "$(b39_requests "$B39/res/req.log")" = "5" ]; then
+  ok "B-39: resume fetched only the 5 pieces that were missing (3 whole pieces were kept)"
+else
+  bad "B-39: resume fetched $(b39_requests "$B39/res/req.log") ranges, wanted 5"
+fi
+if [ "$(b39_hash "$B39/res/out/ws.bin")" = "$(b39_hash "$B39/res/src.bin")" ]; then
+  ok "B-39: the resumed payload is byte-exact"
+else
+  bad "B-39: the resumed payload differs"
+fi
+b39_stop
+
+# The url-list filters are pure: the entries() unit tests pin what is kept, resolved or dropped.
+if [ -x "$BLOOD_BIN" ]; then
+  for b39_case in "baria2.webseed.absolute entries survive and non-http schemes are dropped" \
+                  "baria2.webseed.a relative entry resolves against the .torrent URL" \
+                  "baria2.webseed.without a base a relative entry is dropped, never guessed" \
+                  "baria2.webseed.an empty url-list yields no mirror at all"; do
+    if "$BLOOD_BIN" test "$b39_case" --engine native > "$WORK/b39-unit.log" 2>&1; then
+      ok "B-39: ${b39_case#baria2.*.}"
+    else
+      bad "B-39: ${b39_case#baria2.*.}"
+      tail -n 4 "$WORK/b39-unit.log" | sed 's/^/       /'
+    fi
+  done
+else
+  say "  skip B-39 unit tests: no blood toolchain at $BLOOD_BIN"
+fi
 
 say ""
 say "passed: $PASS   failed: $FAIL"

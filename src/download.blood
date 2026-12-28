@@ -386,7 +386,7 @@ fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.n
             // B-36: a followed torrent is the payload's transfer, not this file's. The engine
             // runs --exec per payload file itself, and the .torrent is not hashed or hooked.
             match follow.clone() {
-                .Some(meta_path) => { return follow_torrent(meta_path, eff.clone(), policy.clone()) }
+                .Some(meta_path) => { return follow_torrent(meta_path, Option.Some(entry.urls[i].clone()), eff.clone(), policy.clone()) }
                 .None => {}
             }
             let code = check_output(placed.clone(), entry.urls[i].clone(), eff.clone(), entry.checksum.clone())
@@ -572,8 +572,9 @@ fn metainfo_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
 /// B-36: hands a downloaded metainfo file to the BitTorrent engine. The engine runs `--exec`
 /// itself, once per payload file, so the `.torrent` never reaches the hook; the file is removed
 /// once the payload is complete and kept when the transfer failed, so a rerun can resume.
-fn follow_torrent(path: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
-    let code = baria2.torrent_engine.run(path.clone(), cfg, policy)
+fn follow_torrent(path: str, base: Option<str>, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+    // B-39: the URL the `.torrent` was fetched from is the base a relative `url-list` needs.
+    let code = baria2.torrent_engine.run_with_base(path.clone(), base, cfg, policy)
     if code == 0 {
         let removed: Result<(), ()> = try { .Ok(std.sys.Fs.remove(path.clone())?) } catch { _ => .Err(()) }
         let _ = removed

@@ -46,6 +46,24 @@ pub struct Ctx {
     pub rules: baria2.proxy.Rules,
 }
 
+/// B-39: what a webseed worker needs. A mirror is a plain HTTP server, so instead of a peer
+/// wire it carries the request policy: headers, User-Agent, credentials and the retry ladder
+/// that every other HTTP fetch in this tool already obeys.
+pub struct WsCtx {
+    pub meta: baria2.torrent.Meta,
+    pub dir: str,
+    pub quiet: bool,
+    pub pick: baria2.selection.Pick,
+    pub piece_bytes: Vec<u64>,
+    pub lead: Vec<u64>,
+    pub inorder: bool,
+    pub headers: Vec<(str, str)>,
+    pub ua: str,
+    pub creds: Option<baria2.auth.Credentials>,
+    pub retry: baria2.worker.Retry,
+    pub policy: baria2.net.TlsPolicy,
+}
+
 @derive(std.Show)
 pub struct EngineError {
     pub why: str,
@@ -482,6 +500,34 @@ fn claim_next(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, coun
 }
 
 
+/// B-39: a webseed holds every piece, so its claim ignores bitfields and availability and
+/// only skips pieces this mirror already failed to produce. A blocked index is left FREE, so
+/// the swarm can still serve it.
+fn claim_webseed(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, cursor: u64, lead: Vec<u64>, inorder: bool, blocked: Vec<u8>) -> Option<u64> {
+    std.sync.Shared.with_mutex(shared, { mut s => {
+        let n = s.pieces.len()
+        let k: u64 = 0
+        while k < lead.len() {
+            let idx = lead[k]
+            if idx < n && s.pieces[idx] == FREE && blocked[idx] == 0u8 {
+                s.pieces[idx] = CLAIMED
+                return .Some(idx)
+            }
+            k += 1
+        }
+        let i: u64 = 0
+        while i < n {
+            let idx = if inorder { i } else { (cursor + i) % n }
+            if s.pieces[idx] == FREE && blocked[idx] == 0u8 {
+                s.pieces[idx] = CLAIMED
+                return .Some(idx)
+            }
+            i += 1
+        }
+        .None
+    } })
+}
+
 fn release(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, index: u64) {
     std.sync.Shared.with_mutex(shared, { mut s => {
         if s.pieces[index] == CLAIMED { s.pieces[index] = FREE }
@@ -740,6 +786,77 @@ pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.piece
     }
 }
 
+/// B-39: one worker per webseed URL. It claims a piece exactly like a peer would and asks
+/// the mirror for that piece's byte range over HTTP; the piece is written only after its
+/// SHA-1 matches, so a mirror can never corrupt the payload silently. A piece this mirror
+/// fails three times is left to the swarm instead of being retried forever.
+fn webseed_worker(ctx: WsCtx, url: str, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, finished: std.sync.Shared<std.sync.Mutex<u64>>, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    defer worker_finished_later(finished)
+    let dl1 = baria2.limit.take(limits.dl_overall)
+    let dl2 = baria2.limit.take(limits.dl_local)
+    defer baria2.limit.drop_opt(move dl1)
+    defer baria2.limit.drop_opt(move dl2)
+    let pieces = ctx.meta.info.pieces.len()
+    let blocked: Vec<u8> = Vec.filled(pieces, 0u8)
+    let failures: Vec<u8> = Vec.filled(pieces, 0u8)
+    let cursor: u64 = 0
+    while !all_done(shared) {
+        // B-20: a Ctrl-C stops the mirror at the next chunk.
+        if baria2.progress.stop_requested(counters) { break }
+        let claimed = claim_webseed(shared, cursor, ctx.lead, ctx.inorder, blocked)
+        let index = match claimed {
+            .Some(i) => i,
+            .None => break,
+        }
+        cursor = index + 1
+        let from = index * ctx.meta.info.piece_length
+        let len = baria2.torrent.piece_len(ctx.meta, index)
+        let got = baria2.webseed.fetch(url, from, len, counters, ctx.policy, dl1, dl2, ctx.headers, ctx.ua, ctx.creds, ctx.retry)
+        match got {
+            .Ok(data) => {
+                let hash = std.crypto.sha1(data.view_of())
+                if hash == ctx.meta.info.pieces[index] {
+                    if piece_done(shared, index) {
+                        // The swarm landed the same piece first: nothing to write.
+                    } else {
+                        match write_piece(ctx.meta, ctx.dir, index, data, ctx.pick) {
+                            .Ok(_) => mark_done(shared, index, ctx.piece_bytes[index], counters),
+                            .Err(_) => {
+                                release(shared, index)
+                                baria2.progress.fail_with(counters, 9)
+                                break
+                            }
+                        }
+                    }
+                } else {
+                    release(shared, index)
+                    failures[index] += 1
+                    if !ctx.quiet {
+                        std.sys.Stdio.eprintln("baria2: webseed piece ${index} failed its SHA-1; retrying")
+                    }
+                }
+            }
+            .Err(e) => {
+                release(shared, index)
+                failures[index] += 1
+                if !ctx.quiet {
+                    std.sys.Stdio.eprintln("baria2: webseed ${url} stopped: ${e.message}")
+                }
+            }
+        }
+        if failures[index] >= 3 {
+            blocked[index] = 1u8
+            if !ctx.quiet {
+                std.sys.Stdio.eprintln("baria2: webseed ${url} cannot produce piece ${index}; leaving it to the swarm")
+            }
+        }
+        // A failing mirror should not hammer: nothing to wait for after a good piece.
+        if failures[index] > 0 && failures[index] < 3 {
+            let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(50))?) } catch { _ => .Err(()) }
+        }
+    }
+}
+
 /// Reads the `.torrent` bytes from a local path or an http(s) URL.
 pub fn load_torrent(source: str, policy: baria2.net.TlsPolicy) -> Result<Vec<u8>, EngineError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     if source.starts_with("http://") || source.starts_with("https://") {
@@ -779,6 +896,16 @@ pub fn load_torrent(source: str, policy: baria2.net.TlsPolicy) -> Result<Vec<u8>
 
 /// End-to-end: load the metainfo, announce, run one worker per peer, report.
 pub fn run(source: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+    // B-39: BEP 19 lets `url-list` entries be relative to the URL the `.torrent` came from.
+    // A URL source is that base; a local `.torrent` has none, and its relative entries are
+    // dropped by `baria2.webseed.entries`.
+    let base: Option<str> = if source.starts_with("http://") || source.starts_with("https://") { Option.Some(source.clone()) } else { Option.None }
+    run_with_base(source, base, cfg, policy)
+}
+
+/// B-39: the entry point for a `.torrent` that was itself downloaded from `base` (the
+/// `--follow-torrent` path), so a relative `url-list` still resolves.
+pub fn run_with_base(source: str, base: Option<str>, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     // B-32: a .torrent URL is a URL too, so --disable-ipv6 refuses an IPv6 literal here with
     // the same exit code a normal download would use.
     if cfg.disable_ipv6 && baria2.download.v6_literal_url(source.clone()) {
@@ -799,6 +926,7 @@ pub fn run(source: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) ->
             return 3u16
         }
     }
+    meta.webseeds = baria2.webseed.entries(meta.webseeds.clone(), base)
     run_meta(meta, cfg, policy)
 }
 
@@ -844,6 +972,9 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
 
     let listen_port = cfg.listen_port
     let peers = discover_peers(meta.clone(), peer_id, cfg, policy.clone(), listen_port)
+    // B-39: the `url-list` mirrors, resolved to absolute URLs by `run`. A webseed-only
+    // torrent has no peers at all and is still downloadable.
+    let webseeds = meta.webseeds.clone()
 
     // A piece with no selected bytes is never requested, verified or reported.
     let piece_bytes = baria2.selection.piece_bytes(meta.clone(), pick.clone())
@@ -880,12 +1011,18 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
         std.sys.Stdio.eprintln("baria2: streaming: ${plan.head_pieces} head and ${plan.tail_pieces} tail piece(s) before the rest")
     }
 
-    if !complete && peers.len() == 0 {
+    if !complete && peers.len() == 0 && webseeds.len() == 0 {
         std.sys.Stdio.eprintln("baria2: no peers for this torrent")
         std.sync.Shared.release_mutex(move shared)
         std.sync.Shared.release_mutex(move roster)
         std.sync.Shared.release_mutex(move avail)
         return 7u16
+    }
+    if !cfg.quiet && peers.len() == 0 && webseeds.len() > 0 {
+        std.sys.Stdio.eprintln("baria2: no peers; ${webseeds.len()} webseed(s) will fetch the payload")
+    }
+    if !cfg.quiet && webseeds.len() > 0 && peers.len() > 0 {
+        std.sys.Stdio.eprintln("baria2: ${webseeds.len()} webseed(s) as a fallback for pieces the swarm does not serve")
     }
     if !cfg.quiet && peers.len() > 0 {
         std.sys.Stdio.eprintln("baria2: ${peers.len()} peer(s) from the tracker")
@@ -922,7 +1059,26 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
     let finish = std.sync.Shared.new_mutex<u64>(0)
     let prog = baria2.progress.new_progress()
     let total = pick.bytes
-    let workers = if complete { 0 } else { std.num.min(peers.len(), cfg.max_peers) }
+    let peer_workers = if complete { 0 } else { std.num.min(peers.len(), cfg.max_peers) }
+    // B-39: a mirror is one connection, so the ceiling is the number of `url-list` entries.
+    let ws_workers = if complete { 0 } else { std.num.min(webseeds.len(), 4) }
+    let workers = peer_workers + ws_workers
+    // The request policy every webseed fetch inherits: the same headers, User-Agent,
+    // credentials (per mirror host) and retry ladder an HTTP download would use.
+    let ws_headers = cfg.headers.clone()
+    let ws_ua = baria2.download.effective_ua(cfg)
+    let ws_retry = baria2.download.retry_from(cfg)
+    let ws_creds: Vec<Option<baria2.auth.Credentials>> = Vec.with_capacity(webseeds.len())
+    let ci: u64 = 0
+    while ci < webseeds.len() {
+        let parsed_ws: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(webseeds[ci].clone())?) } catch { _ => .Err(()) }
+        let host: str = match parsed_ws {
+            .Ok(u) => u.host.clone(),
+            .Err(_) => "",
+        }
+        ws_creds.push(baria2.auth.for_url(cfg, host))
+        ci += 1
+    }
 
     let summary = scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -983,7 +1139,7 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
         // B-13: `endgame` is only worth it when a second peer could answer first.
         let endgame = peers.len() > 1
         let k: u64 = 0
-        while k < workers {
+        while k < peer_workers {
             tasks.push_linear(fork {
                 let peer = peers[k].clone()
                 let ctx = Ctx { meta: meta.clone(), dir: cfg.dir.clone(), peer_id, quiet: cfg.quiet, pick: pick.clone(), piece_bytes: piece_bytes.clone(), lead: plan.lead.clone(), inorder: plan.inorder, ipv6: !cfg.disable_ipv6, ut_pex: cfg.bt_ut_pex, listen_port: cfg.listen_port, endgame, rules: policy.proxies.clone() }
@@ -1000,6 +1156,37 @@ pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: 
                 std.sync.Shared.release_mutex(move av)
             })
             k += 1
+        }
+
+        // B-39: one worker per mirror. It claims the pieces the swarm has not taken and
+        // serves the same shared state, so progress, resume and seeding see one payload.
+        let ws: u64 = 0
+        while ws < ws_workers {
+            tasks.push_linear(fork {
+                let url = webseeds[ws].clone()
+                let wctx = WsCtx {
+                    meta: meta.clone(),
+                    dir: cfg.dir.clone(),
+                    quiet: cfg.quiet,
+                    pick: pick.clone(),
+                    piece_bytes: piece_bytes.clone(),
+                    lead: plan.lead.clone(),
+                    inorder: plan.inorder,
+                    headers: ws_headers.clone(),
+                    ua: ws_ua.clone(),
+                    creds: ws_creds[ws].clone(),
+                    retry: ws_retry.clone(),
+                    policy: policy.clone(),
+                }
+                let sh = shared.share()
+                let cnt = baria2.progress.handle(prog)
+                let fin = finish.share()
+                webseed_worker(wctx, url, sh, cnt, fin, limits)
+                std.sync.Shared.release_mutex(move sh)
+                std.sync.Shared.release_mutex(move cnt)
+                std.sync.Shared.release_mutex(move fin)
+            })
+            ws += 1
         }
 
         let last_ns = std.perf.now_ns()

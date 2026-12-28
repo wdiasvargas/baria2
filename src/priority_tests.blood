@@ -85,6 +85,7 @@ fn meta_with(piece_length: u64, count: u64) -> baria2.torrent.Meta {
             multi: false,
             private: false,
         },
+        webseeds: Vec.new(),
     }
 }
 
