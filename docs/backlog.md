@@ -43,10 +43,13 @@ queue. Implemented: the read deadline is 15 s (was 45 s), so a silent connection
 remaining range retried on a fresh connection from its current offset. A suite case stalls the
 first range for 30 s and asserts the download recovers in ~16 s with the full content.
 
-### B-05 — Jittered exponential backoff for download retries (P1, S)
-`worker.blood` retries with `25 + attempt * 50` ms, identical for every worker. With `-x 16` a
-server hiccup makes sixteen connections retry in lockstep. Exponential with jitter, as the
-BitTorrent peer path already does.
+### B-05 — Jittered exponential backoff for download retries (P1, S) — DONE
+
+`src/backoff.blood` centralises the ladder: `window_ms(attempt)` is 100 ms doubling to a 2 s cap
+and `delay_ms(attempt, draw)` is equal jitter inside `[window/2, window]`. Both `do_fetch` and
+`download_segment` call `backoff.sleep`, so sixteen workers spread their retries instead of coming
+back in lockstep. Attempt budgets and exit codes are unchanged; `blood test` cases prove the
+doubling, the cap, the bounds and that the draws actually spread.
 
 ### B-06 — TLS session resumption (P2, L)
 `-x` connections pay `-x` handshakes; on a 100 ms link that is visible. The TLS library would need

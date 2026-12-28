@@ -31,6 +31,11 @@ phase lands with tests that prove the behaviour end to end.
 - B-33 (blocked): client certificates and `--check-certificate=false` need a Blood std-lib TLS
   client API that 0.0.25 does not have (`tls.ClientConfig` has no identity field, the handshake
   sends an empty Certificate, and verification cannot be disabled). Documented, not faked.
+- B-05: jittered exponential backoff for download retries — `src/backoff.blood` exposes
+  `window_ms(attempt)` (100 ms, doubling, capped at 2 s) and `delay_ms(attempt, draw)` (equal
+  jitter in [window/2, window]); `do_fetch` and `download_segment` use it, so 16 workers no longer
+  retry in lockstep. Attempt budgets and exit codes unchanged; 3 unit tests run through
+  `blood test` (195 suite cases total).
 
 ## [0.17.0] - 2026-12-27
 
