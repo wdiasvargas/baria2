@@ -28,6 +28,9 @@ PIECE_LEN = 0
 PEER_ID = b"-PY0001-012345678901"
 INFO_BYTES = b""
 INFO_HASH = b""
+# B-36: the metainfo this process also serves over HTTP, so a downloader can fetch and follow
+# it exactly as it would arrive from a mirror.
+TORRENT_BYTES = b""
 DHT_ID = b"\x11" * 20
 PROTOCOL_ID = 0x41727101980
 CONNECTION_ID = 0x1122334455667788
@@ -177,10 +180,57 @@ class Tracker(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def do_GET(self):
+    def torrent_reply(self, content_type, with_type):
+        body = TORRENT_BYTES
+        self.send_response(200)
+        if with_type:
+            self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        return body
+
+    def announce_body(self):
         # compact peers: 4 bytes IP + 2 bytes port
         peers = socket.inet_aton("127.0.0.1") + struct.pack(">H", ARGS.peer_port)
-        body = bencode({"interval": 60, "peers": peers, "complete": 1, "incomplete": 0})
+        return bencode({"interval": 60, "peers": peers, "complete": 1, "incomplete": 0})
+
+    def do_HEAD(self):
+        # B-36: the downloader probes with HEAD, and no Accept-Ranges is announced, so the body
+        # is fetched over a single connection.
+        path = self.path
+        if path.startswith("/x.torrent") or path.startswith("/served/"):
+            body = TORRENT_BYTES
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-bittorrent")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return
+        if path.startswith("/bare/"):
+            body = TORRENT_BYTES
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return
+        body = self.announce_body()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+
+    def do_GET(self):
+        # B-36: the metainfo a `baria2 http://…` run must follow. /x.torrent names the file in
+        # the URL, /served/ relies on Content-Type alone and /bare/ sends no Content-Type at all,
+        # so the body's own `d8:announce` is the only hint.
+        path = self.path
+        if path.startswith("/x.torrent") or path.startswith("/served/"):
+            body = self.torrent_reply("application/x-bittorrent", True)
+            self.wfile.write(body)
+            return
+        if path.startswith("/bare/"):
+            body = self.torrent_reply("", False)
+            self.wfile.write(body)
+            return
+        body = self.announce_body()
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(body)))
@@ -302,8 +352,9 @@ def main():
         announce = f"http://127.0.0.1:{ARGS.tracker_port}/announce"
     blob, info_hash = make_torrent(os.path.basename(ARGS.payload), PAYLOAD, PIECE_LEN,
                                     announce, ARGS.multi)
-    global INFO_BYTES, INFO_HASH
+    global INFO_BYTES, INFO_HASH, TORRENT_BYTES
     INFO_HASH = info_hash
+    TORRENT_BYTES = blob
     # keep the info dict bytes so ut_metadata can serve them
     root, _ = parse_bencode(blob)
     INFO_BYTES = bencode(root[b"info"])

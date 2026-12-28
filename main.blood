@@ -68,7 +68,10 @@ fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Signals,
     // A SOCKS proxy carries TCP only, so BitTorrent (DHT/udp/peers) would bypass it: refuse
     // a torrent over any configured proxy instead of leaking (B-15, B-34).
     let first_url = if cfg.urls.len() > 0 { cfg.urls[0].clone() } else { "".clone() }
-    if baria2.download.proxy_in_use(cfg.clone()) && (first_url.ends_with(".torrent") || first_url.starts_with("magnet:")) {
+    // B-36: with --follow-torrent=false a .torrent URL is an ordinary HTTP download, which a
+    // proxy carries fine; only a torrent this run will actually join is refused.
+    let first_torrent = first_url.ends_with(".torrent") && (!is_http_url(first_url.clone()) || cfg.follow_torrent)
+    if baria2.download.proxy_in_use(cfg.clone()) && (first_torrent || first_url.starts_with("magnet:")) {
         std.sys.Stdio.eprintln("baria2: a proxy cannot carry BitTorrent (DHT/udp/peers bypass it); refusing this torrent")
         return 2u8
     }
@@ -89,9 +92,11 @@ fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Signals,
         .None => {}
     }
 
-    // BitTorrent: a `.torrent` (path or URL) or a magnet link.
+    // BitTorrent: a `.torrent` (path or URL) or a magnet link. B-36: an HTTP `.torrent` URL with
+    // --follow-torrent=false is not followed, so it stays an ordinary download of that file.
     let first = if cfg.urls.len() > 0 { cfg.urls[0].clone() } else { "" }
-    if first.ends_with(".torrent") || first.starts_with("magnet:") {
+    let torrent_arg = first.ends_with(".torrent") && (!is_http_url(first.clone()) || cfg.follow_torrent)
+    if torrent_arg || first.starts_with("magnet:") {
         let policy = match baria2.download.policy_from(cfg) {
             .Ok(p) => p,
             .Err(_) => {
@@ -105,6 +110,11 @@ fn run(mut cfg: baria2.cli.Config) -> u8 needs { std.sys.Stdio, std.sys.Signals,
         return baria2.torrent_engine.run(first, cfg, policy).to_u8()
     }
     baria2.download.run_all(cfg).to_u8()
+}
+
+/// True when the argument is an HTTP(S) URL rather than a local path.
+fn is_http_url(text: str) -> bool {
+    text.starts_with("http://") || text.starts_with("https://")
 }
 
 /// `-i <FILE>` / `-i -`: read the list, parse it, hand the entries to the queue.

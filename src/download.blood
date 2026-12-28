@@ -21,12 +21,16 @@ struct WorkSet {
 struct Outcome {
     path: str,
     payload: bool,
+    /// B-36: the file is a torrent this run downloaded and did not follow yet. Handing it to the
+    /// BitTorrent engine needs `std.sys.Env`, which an RPC job's worker may not use, so the
+    /// transfer only reports it and the caller that owns the process follows it.
+    follow: Option<str>,
 }
 
 /// Runs one URL end to end and returns its aria2c-compatible exit code, the file it actually
-/// wrote, and whether this run produced that payload (`--checksum` has to hash the renamed
-/// target, not the name the URL implies).
-pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> (u16, Option<str>, bool) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+/// wrote, whether this run produced that payload (`--checksum` has to hash the renamed
+/// target, not the name the URL implies), and the downloaded torrent still to follow (B-36).
+pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> (u16, Option<str>, bool, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // The plain command line watches nothing, so it gets a board with no reader (B-35).
     // B-20: Ctrl-C is friendly for a command-line transfer; the watcher is armed inside the
     // transfer itself, on the thread that forks its workers.
@@ -34,22 +38,22 @@ pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, 
     let (code, out) = run_detailed(text, cfg, policy, limits, board, "".clone(), true, stop)
     baria2.progress.release_board(move board)
     match out {
-        .Some(o) => (code, Option.Some(o.path), o.payload),
-        .None => (code, Option.None, false),
+        .Some(o) => (code, Option.Some(o.path), o.payload, o.follow),
+        .None => (code, Option.None, false, Option.None),
     }
 }
 
 /// B-35: the same transfer, with its progress published to a board under `gid` so a JSON-RPC
 /// client can watch it and cancel it. `board` is borrowed: the caller owns the handle.
-pub fn run_tracked(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> (u16, Option<str>, bool) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn run_tracked(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> (u16, Option<str>, bool, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // B-20: the RPC server owns the process's Ctrl-C. A job running inside it must not install a
     // watcher of its own, or it would swallow the keypress the server is supposed to die on.
     let stop = baria2.sigint.new_run()
     let (code, out) = run_detailed(text, cfg, policy, limits, board, gid, false, stop)
     baria2.sigint.release_run(move stop)
     match out {
-        .Some(o) => (code, Option.Some(o.path), o.payload),
-        .None => (code, Option.None, false),
+        .Some(o) => (code, Option.Some(o.path), o.payload, o.follow),
+        .None => (code, Option.None, false, Option.None),
     }
 }
 
@@ -57,7 +61,8 @@ fn run_detailed(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy,
     // SOCKS5 in this build tunnels TCP/HTTP only; DHT, udp trackers and peer
     // connections would bypass the proxy, so BitTorrent over any configured
     // proxy is refused (B-15, B-34) instead of silently leaking traffic.
-    if proxy_in_use(cfg.clone()) && (text.starts_with("magnet:") || text.ends_with(".torrent")) {
+    // B-36: with --follow-torrent=false a .torrent URL is an ordinary HTTP file.
+    if proxy_in_use(cfg.clone()) && (text.starts_with("magnet:") || (text.ends_with(".torrent") && cfg.follow_torrent)) {
         std.sys.Stdio.eprintln("baria2: a proxy cannot carry BitTorrent (DHT/udp/peers bypass it); refusing this torrent")
         return (2, Option.None)
     }
@@ -175,7 +180,7 @@ pub fn retry_from(cfg: baria2.cli.Config) -> baria2.worker.Retry {
 
 /// Drains the command line in batches of `-j` connections.
 /// The plain command line: one entry per URL, global settings.
-pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let entries: Vec<baria2.batch.Entry> = Vec.with_capacity(cfg.urls.len())
     let i: u64 = 0
     while i < cfg.urls.len() {
@@ -193,6 +198,9 @@ pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, s
 /// bypass the proxy, so a torrent over a configured proxy is refused (B-15, B-34).
 fn socks_refuses_torrent(cfg: baria2.cli.Config, entries: Vec<baria2.batch.Entry>) -> bool {
     if !proxy_in_use(cfg.clone()) { return false }
+    // B-36: --follow-torrent=false makes a .torrent URL a plain HTTP download, which a proxy
+    // carries fine; only a torrent the run will actually join has to be refused.
+    if !cfg.follow_torrent { return false }
     let i: u64 = 0
     while i < entries.len() {
         let u = entries[i].urls[0].clone()
@@ -202,7 +210,7 @@ fn socks_refuses_torrent(cfg: baria2.cli.Config, entries: Vec<baria2.batch.Entry
     false
 }
 
-pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     if socks_refuses_torrent(cfg.clone(), entries.clone()) {
         note(cfg, "baria2: a proxy cannot carry BitTorrent (DHT/udp/peers bypass it); refusing this torrent")
         return 2
@@ -261,7 +269,7 @@ pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u1
 }
 
 /// Applies the entry's overrides, then tries its mirrors in order.
-fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, overall: baria2.limit.Limits, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, overall: baria2.limit.Limits, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let eff = cfg.clone()
     match entry.dir.clone() {
         .Some(d) => eff.dir = d,
@@ -331,9 +339,15 @@ fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.n
         if i > 0 && !eff.quiet {
             note(eff, "baria2: trying mirror ${i + 1}/${entry.urls.len()}")
         }
-        let (c, placed, produced) = run_one(entry.urls[i].clone(), eff, policy.clone(), limits, stop)
+        let (c, placed, produced, follow) = run_one(entry.urls[i].clone(), eff, policy.clone(), limits, stop)
         if c == 0 {
             baria2.limit.close(move limits)
+            // B-36: a followed torrent is the payload's transfer, not this file's. The engine
+            // runs --exec per payload file itself, and the .torrent is not hashed or hooked.
+            match follow.clone() {
+                .Some(meta_path) => { return follow_torrent(meta_path, eff.clone(), policy.clone()) }
+                .None => {}
+            }
             let code = check_output(placed.clone(), entry.urls[i].clone(), eff.clone(), entry.checksum.clone())
             // B-09: only a payload that this run finalized, and only after --checksum accepted
             // it, reaches the hook. The hook's own status never changes the download's code.
@@ -455,6 +469,77 @@ fn check_output(placed: Option<str>, url_text: str, cfg: baria2.cli.Config, raw:
     }
 }
 
+/// B-36: whether the bytes just finalized are metainfo rather than the file the URL promised.
+/// `Content-Type: application/x-bittorrent` is the authority; when the type is absent, aria2
+/// accepts the URL's `.torrent` suffix and a body that opens with the bencode `d8:announce`.
+fn metainfo_body(path: str, text: str, meta: baria2.worker.Meta) -> bool needs { std.sys.Fs } {
+    let typed = match meta.content_type.clone() {
+        .Some(v) => v.trim().len() > 0,
+        .None => false,
+    }
+    if typed { return says_torrent(meta.clone()) }
+    if text.ends_with(".torrent") { return true }
+    starts_like_torrent(path)
+}
+
+/// The media type only: `application/x-bittorrent; charset=...` still names a torrent.
+fn says_torrent(meta: baria2.worker.Meta) -> bool {
+    match meta.content_type.clone() {
+        .Some(raw) => {
+            let value = raw.trim()
+            // `application/x-bittorrent` is 24 bytes; parameters may follow it.
+            value.len() >= 24 && baria2.http.eq_ignore_case(value[0..24], "application/x-bittorrent")
+        }
+        .None => false,
+    }
+}
+
+/// A torrent opens with `d8:announce`, read without pulling a possibly huge body into memory.
+fn starts_like_torrent(path: str) -> bool needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)?) } catch { _ => .Err(()) }
+    let fd = match opened {
+        .Ok(h) => h,
+        .Err(_) => return false,
+    }
+    let head = std.bytes.Bytes.with_capacity(11)
+    let got: Result<u64, ()> = try { .Ok(std.sys.Fs.read_at(fd, 0, 11, mut head)?) } catch { _ => .Err(()) }
+    std.sys.Fs.close_quiet(move fd)
+    let n = match got {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if n != 11 { return false }
+    let text: Result<str, ()> = try { .Ok(std.text.from_utf8_slice(head.view_of())?) } catch { _ => .Err(()) }
+    match text {
+        .Ok(t) => t == "d8:announce",
+        .Err(_) => false,
+    }
+}
+
+/// The finalized body as bytes, when it is small enough to be metainfo. 10 MiB is the same
+/// bound `torrent_engine.load_torrent` puts on a `.torrent` response.
+fn metainfo_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let size = size_of(path.clone()) ?? 0
+    if size == 0 || size > 10485760 { return .None }
+    let read: Result<Vec<u8>, ()> = try { .Ok(std.sys.Fs.read(path.clone())?) } catch { _ => .Err(()) }
+    match read {
+        .Ok(b) => .Some(b),
+        .Err(_) => .None,
+    }
+}
+
+/// B-36: hands a downloaded metainfo file to the BitTorrent engine. The engine runs `--exec`
+/// itself, once per payload file, so the `.torrent` never reaches the hook; the file is removed
+/// once the payload is complete and kept when the transfer failed, so a rerun can resume.
+fn follow_torrent(path: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+    let code = baria2.torrent_engine.run(path.clone(), cfg, policy)
+    if code == 0 {
+        let removed: Result<(), ()> = try { .Ok(std.sys.Fs.remove(path.clone())?) } catch { _ => .Err(()) }
+        let _ = removed
+    }
+    code
+}
+
 pub fn effective_ua(cfg: baria2.cli.Config) -> str {
     // An explicit --user-agent wins; otherwise a User-Agent in --header is honored;
     // otherwise the default.
@@ -496,7 +581,7 @@ fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limi
         if !cfg.quiet {
             note(cfg, "baria2: ${u.text} -> ${local_target} (not modified, HTTP 304)")
         }
-        return Outcome { path: local_target.clone(), payload: false }
+        return Outcome { path: local_target.clone(), payload: false, follow: Option.None }
     }
     // A name from Content-Disposition only matters once the headers are in. On the
     // --conditional-get path the local file is the point, so the header is ignored there,
@@ -521,10 +606,38 @@ fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limi
     let placed = p.target.clone()
     if meta.ranges && have_length && total > 0 {
         segmented(u, p, meta, total, saved, cfg, policy, limits, creds.clone(), retry, board, gid, friendly, stop)?
-        return Outcome { path: placed, payload: true }
+    } else {
+        streamed(u, p, meta, total, have_length, saved, cfg, policy, limits, creds, retry, board, gid, friendly, stop)?
     }
-    streamed(u, p, meta, total, have_length, saved, cfg, policy, limits, creds, retry, board, gid, friendly, stop)?
-    Outcome { path: placed, payload: true }
+    // B-36: an HTTP URL can answer with metainfo instead of the payload it named. The body is
+    // only handed over when it parses as a torrent — a server that mislabels a file keeps it.
+    // The caller follows it, because the engine needs `std.sys.Env` (see `Outcome.follow`).
+    if cfg.follow_torrent && metainfo_body(p.target.clone(), text.clone(), meta.clone()) {
+        // A proxy carries the .torrent but never the swarm (B-15, B-34).
+        if proxy_in_use(cfg.clone()) {
+            fail baria2.worker.failure_public(2, "a proxy cannot carry BitTorrent (DHT/udp/peers bypass it); refusing this torrent")
+        }
+        match metainfo_bytes(p.target.clone()) {
+            .Some(bytes) => {
+                let parsed = baria2.torrent.parse(move bytes)
+                match parsed {
+                    .Ok(_) => {
+                        if !cfg.quiet {
+                            note(cfg, "baria2: ${u.text} is a torrent; following it instead of keeping ${placed}")
+                        }
+                        return Outcome { path: placed, payload: true, follow: Option.Some(placed.clone()) }
+                    }
+                    .Err(e) => {
+                        if !cfg.quiet {
+                            note(cfg, "baria2: ${u.text} did not parse as metainfo (${e.why}); saved as a file")
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    Outcome { path: placed, payload: true, follow: Option.None }
 }
 
 /// B-24: what to do about a target that is already there. `--allow-overwrite` keeps the name

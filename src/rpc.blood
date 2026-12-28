@@ -180,8 +180,19 @@ fn run_job(spec: JobSpec, cfg: baria2.cli.Config, board: std.sync.Shared<std.syn
         ul_overall: Option.None,
         ul_local: Option.None,
     }
-    let (code, placed, produced) = baria2.download.run_tracked(spec.uri.clone(), eff, policy, limits, board, spec.gid.clone())
+    let (code, placed, produced, follow) = baria2.download.run_tracked(spec.uri.clone(), eff, policy, limits, board, spec.gid.clone())
     baria2.limit.close(move limits)
+    // B-36: the BitTorrent engine reaches std.sys.Env, which a job's worker may not use. Refuse
+    // clearly instead of keeping a .torrent the caller thinks was followed — and never hand the
+    // .torrent to --exec, which belongs to the payload files.
+    match follow.clone() {
+        .Some(meta_path) => {
+            std.sys.Stdio.eprintln("baria2: ${spec.uri} is a torrent, which this JSON-RPC subset does not follow (BitTorrent needs the process environment); ${meta_path} was saved")
+            baria2.progress.board_finish(board, spec.gid.clone(), 2)
+            return ()
+        }
+        .None => {}
+    }
     if code == 0 && produced {
         match placed {
             .Some(path) => baria2.download.run_exec(eff.clone(), path),
