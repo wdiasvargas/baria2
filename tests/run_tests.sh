@@ -675,6 +675,25 @@ else
 fi
 cmp_hash "B-04: content after stall retry" "$WORK/auth-stall2/file.bin"
 
+say "== Retry backoff (B-05) =="
+# The delay ladder lives in a pure function (`src/backoff.blood`), so its bounds are checked
+# directly instead of by timing a live download: the window doubles and caps at 2 s, and every
+# jittered delay stays inside [window / 2, window] with draws that actually differ. Timing a
+# retry would only prove that a sleep happened, not that sixteen workers spread out.
+BLOOD_BIN=${BLOOD:-$HOME/.blood/bin/blood}
+if [ -x "$BLOOD_BIN" ]; then
+  for b05_case in "window doubles from the base and caps" "delay stays inside half the window and the window" "jitter spreads the draws over the window"; do
+    if "$BLOOD_BIN" test "baria2.backoff.${b05_case}" --engine native > "$WORK/b05.log" 2>&1; then
+      ok "B-05: ${b05_case}"
+    else
+      bad "B-05: ${b05_case}"
+      tail -n 4 "$WORK/b05.log" | sed 's/^/       /'
+    fi
+  done
+else
+  say "  skip B-05 backoff unit tests: no blood toolchain at $BLOOD_BIN"
+fi
+
 say "== BitTorrent =="
 # Local seeder + HTTP tracker: deterministic swarm, no internet needed.
 TOR=$WORK/tor; mkdir -p "$TOR"
