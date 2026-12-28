@@ -183,6 +183,8 @@ baria2 --upload=http://10.0.0.5:9000/bucket/big.iso --file=big.iso \
 || `--http-user=<USER>` / `--http-passwd=<PASS>` | none | HTTP credentials (Basic/Digest); override `.netrc` |
 || `--no-netrc` | off | do not read `$NETRC` / `~/.netrc` |
 | `-q, --quiet` | off | no progress output |
+| `--log=<FILE>` | — | append the run's messages and summary records to FILE as well (exit 9 if unwritable) |
+| `--summary-interval=<SEC>` | 0 (off) | write a summary record to the `--log` file every SEC seconds |
 
 Both `--flag=value` and `--flag value` are accepted, as are glued short forms (`-x8`, `-s4`).
 
@@ -210,6 +212,8 @@ off).
 | `max-upload-limit` | `--max-upload-limit` |
 | `user-agent` | `--user-agent` |
 | `socks` | `--socks` |
+| `log` | `--log` |
+| `summary-interval` | `--summary-interval` |
 
 Example:
 
@@ -260,6 +264,25 @@ Compatible with aria2c, so wrappers and cron jobs keep working:
 | 9 | disk or write error |
 | 18 | file size does not match `Content-Length` |
 | 32 | checksum mismatch (the file is removed) |
+
+## Machine-readable log
+
+`--log=<FILE>` appends the run's messages to a file in addition to the terminal, and every run
+ends with one JSON record. `--summary-interval=<SEC>` adds a record every SEC seconds (`0`, the
+default, keeps only the final one). Each record is a human line followed by one line of JSON, so
+`tail -n 1` is parseable:
+
+```json
+{"status":"active","bytes":2293760,"total":5242880,"speed":802000,"connections":4,"percent":43}
+{"status":"complete","bytes":5242880,"total":5242880,"speed":0,"connections":0,"percent":100}
+{"status":"error","bytes":12288,"total":5242880,"speed":0,"connections":1,"percent":0,"error":7}
+```
+
+`status` is `active`, `complete` or `error`; `bytes`/`total` are absolute byte counts, `speed` is
+bytes per second over the summary interval, and `error` carries the exit code of a failed run.
+Records are append-only, and the last JSON line of a run is the outcome. `--log` is created (or
+appended to) before the first transfer; a path that cannot be written exits 9. Torrent and upload
+modes keep their current output.
 
 ## How it works
 

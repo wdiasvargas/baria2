@@ -95,6 +95,10 @@ pub struct Config {
     /// Netrc entries parsed once by the parent (workers must not touch Env/Fs).
     pub netrc_entries: Vec<(str, str, str, bool)>,
     pub quiet: bool,
+    /// B-25: append this run's messages, summaries and final record to a file as well.
+    pub log: Option<str>,
+    /// B-25: seconds between summary records in the log (0 = only the final record).
+    pub summary_interval: u64,
     pub help: bool,
     pub version: bool,
 }
@@ -185,8 +189,18 @@ usage: baria2 [options] <url...>
       --max-overall-upload-limit=<SPEED>    total upload limit (seeding)
       --max-upload-limit=<SPEED>       upload limit per torrent
   -q, --quiet                          no progress output
+      --log=<FILE>                     append this run's messages, periodic summaries and a
+                                       final record to FILE as well as the terminal
+      --summary-interval=<SEC>         also write a progress summary to the --log file every
+                                       SEC seconds (0 = only the final record)
   -h, --help                           this text
   -V, --version                        print version
+
+The log is one line per record. Each summary is a human line followed by a JSON object:
+  {"status":"active|complete|error","bytes":N,"total":N,"speed":Bps,"connections":N,
+   "percent":P}                          plus "error":CODE when status is error.
+--log is created (or appended to) before the transfer starts; a path that cannot be written
+exits 9. Progress frames are not copied verbatim: the log carries the summaries instead.
 
 exit codes: 0 ok, 2 bad CLI, 3 bad URL/404, 6 network/DNS, 7 incomplete, 9 write/disk,
             13 file already exists, 18 file validation, 32 checksum mismatch
@@ -255,6 +269,10 @@ pub fn default_config() -> Config {
         no_netrc: false,
         netrc_entries: Vec.new(),
         quiet: false,
+        // B-25: no log and no periodic record by default, so the terminal output of a run
+        // that does not ask for them is exactly what it was before.
+        log: Option<str>.None,
+        summary_interval: 0,
         help: false,
         version: false,
     }
@@ -513,6 +531,18 @@ pub fn parse_with_base(args: Vec<str>, move base: Config) -> Result<Config, str>
                         .None => { return .Err(bad_bool("--content-disposition-default-utf8", value)) }
                     }
                 }
+                .Some(.Log) => {
+                    if value.trim().len() == 0 {
+                        return .Err("baria2: invalid value for --log: '' (expected a file path)")
+                    }
+                    cfg.log = Option.Some(value)
+                }
+                .Some(.SummaryInterval) => {
+                    match parse_non_negative(value) {
+                        .Some(n) => cfg.summary_interval = std.num.min(86400, n),
+                        .None => { return .Err("baria2: invalid value for --summary-interval: '${value}' (expected a number of seconds, 0 = off)") }
+                    }
+                }
                 .Some(.Dir) => cfg.dir = value,
                 .Some(.Out) => cfg.out = Option.Some(value),
                 .Some(.CaCert) => cfg.ca_certificate = Option.Some(value),
@@ -669,6 +699,10 @@ pub fn parse_toml(text: str, source: str) -> Result<Config, str> {
             cfg.conditional_get = config_bool(raw_value, key, line_no, source)?
         } else if key == "content-disposition-default-utf8" {
             cfg.content_disposition_utf8 = config_bool(raw_value, key, line_no, source)?
+        } else if key == "log" {
+            cfg.log = Option.Some(config_string(raw_value, key, line_no, source)?)
+        } else if key == "summary-interval" {
+            cfg.summary_interval = std.num.min(86400, config_int(raw_value, key, line_no, source)?)
         } else if key == "lowest-speed-limit" {
             cfg.lowest_speed_limit = config_rate(raw_value, key, line_no, source)?
         } else if key == "max-overall-download-limit" {
@@ -711,6 +745,8 @@ pub enum Target {
     RemoteTime,
     ConditionalGet,
     CdUtf8,
+    Log,
+    SummaryInterval,
     Dir,
     Out,
     CaCert,
@@ -762,6 +798,8 @@ fn flag_target(name: str) -> Option<Target> {
         "--remote-time" => .Some(.RemoteTime),
         "--conditional-get" => .Some(.ConditionalGet),
         "--content-disposition-default-utf8" => .Some(.CdUtf8),
+        "--log" => .Some(.Log),
+        "--summary-interval" => .Some(.SummaryInterval),
         "--dir" | "-d" => .Some(.Dir),
         "--out" | "-o" => .Some(.Out),
         "--ca-certificate" => .Some(.CaCert),

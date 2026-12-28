@@ -1845,6 +1845,117 @@ $BIN --remote-time=maybe "$BASE/file.bin" >/dev/null 2>&1; expect_code "B-24: --
 $BIN --conditional-get=maybe "$BASE/file.bin" >/dev/null 2>&1; expect_code "B-24: --conditional-get=maybe is a usage error" 2 $?
 $BIN --content-disposition-default-utf8=maybe "$BASE/file.bin" >/dev/null 2>&1; expect_code "B-24: --content-disposition-default-utf8=maybe is a usage error" 2 $?
 
+say "== machine-readable output (B-25) =="
+# The log is the durable trace a cron job or supervisor reads: the human lines of the run, a
+# final JSON record with the real byte counts, and periodic records when the interval is set.
+# A record is one line of JSON, so `tail -1` is always parseable.
+json_count() { python3 -c 'import sys; print(sum(1 for l in open(sys.argv[1]) if l.startswith("{")))' "$1"; }
+json_final_ok() { # log-file body-size
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+lines = [l for l in open(sys.argv[1], encoding="utf-8") if l.startswith("{")]
+if not lines:
+    sys.exit("no JSON record in the log")
+rec = json.loads(lines[-1])
+size = int(sys.argv[2])
+want = {"status": "complete", "bytes": size, "total": size, "speed": 0, "connections": 0, "percent": 100}
+for key, value in want.items():
+    if rec.get(key) != value:
+        sys.exit(f"{key}={rec.get(key)!r}, wanted {value!r}: {rec}")
+if "error" in rec:
+    sys.exit(f"a complete record must not carry an error code: {rec}")
+PY
+}
+json_all_parse() { # log-file
+  python3 -c 'import json, sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    if line.startswith("{"):
+        json.loads(line)' "$1"
+}
+
+mkdir -p "$WORK/b25a"
+$BIN -x 1 -s 1 -d "$WORK/b25a" -o f.bin --log="$WORK/b25a/run.log" "$BASE/file.bin"
+expect_code "B-25: a logged download exits 0" 0 $?
+if [ -s "$WORK/b25a/run.log" ]; then ok "B-25: --log wrote the file"; else bad "B-25: --log wrote nothing"; fi
+if json_final_ok "$WORK/b25a/run.log" "$BODY_SIZE"; then
+  ok "B-25: the log ends with a complete JSON record of $BODY_SIZE bytes"
+else
+  bad "B-25: the final record is wrong ($(tail -n 1 "$WORK/b25a/run.log"))"
+fi
+if [ "$(json_count "$WORK/b25a/run.log")" = "1" ]; then
+  ok "B-25: --summary-interval is off by default (final record only)"
+else
+  bad "B-25: $(json_count "$WORK/b25a/run.log") JSON records with no --summary-interval"
+fi
+if grep -q "^baria2: saved " "$WORK/b25a/run.log"; then
+  ok "B-25: the run's human messages are in the log too"
+else
+  bad "B-25: the human messages are missing from the log"
+fi
+
+# --summary-interval=0 disables the periodic record: the final one is still there.
+mkdir -p "$WORK/b25z"
+$BIN -q -x 1 -s 1 -d "$WORK/b25z" -o f.bin --log="$WORK/b25z/run.log" --summary-interval=0 "$BASE/file.bin"
+expect_code "B-25: --summary-interval=0 exits 0" 0 $?
+if [ "$(json_count "$WORK/b25z/run.log")" = "1" ] && json_final_ok "$WORK/b25z/run.log" "$BODY_SIZE"; then
+  ok "B-25: --summary-interval=0 emitted no periodic summary"
+else
+  bad "B-25: --summary-interval=0 wrote $(json_count "$WORK/b25z/run.log") JSON records"
+fi
+
+# A slowed download crosses the one-second cadence, so active records must appear.
+mkdir -p "$WORK/b25b"
+$BIN -q -x 1 -s 1 -d "$WORK/b25b" -o f.bin --log="$WORK/b25b/run.log" --summary-interval=1 "$BASE/file.bin?delay=0.05"
+expect_code "B-25: --summary-interval=1 on a slowed download exits 0" 0 $?
+ACT=$(python3 -c 'import sys; print(sum(1 for l in open(sys.argv[1]) if "\"status\":\"active\"" in l))' "$WORK/b25b/run.log")
+if [ "${ACT:-0}" -ge 1 ]; then
+  ok "B-25: --summary-interval=1 emitted $ACT active record(s)"
+else
+  bad "B-25: --summary-interval=1 emitted no active record"
+fi
+if json_all_parse "$WORK/b25b/run.log" && json_final_ok "$WORK/b25b/run.log" "$BODY_SIZE"; then
+  ok "B-25: every periodic record parses and the run still ends complete"
+else
+  bad "B-25: a periodic record does not parse ($(tail -n 2 "$WORK/b25b/run.log" | tr '\n' ' '))"
+fi
+
+# Values that cannot mean anything are a usage error, and a log that cannot be written is the
+# write/disk code (9) before any transfer starts.
+$BIN --summary-interval=abc "$BASE/file.bin" >/dev/null 2>&1; expect_code "B-25: --summary-interval=abc is a usage error" 2 $?
+$BIN --summary-interval=-1 "$BASE/file.bin" >/dev/null 2>&1; expect_code "B-25: --summary-interval=-1 is a usage error" 2 $?
+$BIN --log= "$BASE/file.bin" >/dev/null 2>&1; expect_code "B-25: an empty --log is a usage error" 2 $?
+mkdir -p "$WORK/b25c"
+$BIN -q -d "$WORK/b25c" -o f.bin --log="$WORK/b25c/missing/dir/run.log" "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-25: --log into a missing directory exits 9" 9 $?
+$BIN -q -d "$WORK/b25c" -o f.bin --log="$WORK/b25c" "$BASE/file.bin" >/dev/null 2>&1
+expect_code "B-25: --log pointing at a directory exits 9" 9 $?
+if [ -f "$WORK/b25c/f.bin" ]; then bad "B-25: a refused --log still transferred"; else ok "B-25: a refused --log starts no transfer"; fi
+
+# The same two settings come from ~/.baria2.toml, like the other knobs.
+mkdir -p "$WORK/b25cfg/home" "$WORK/b25cfg/out"
+printf 'log = "%s"\nsummary-interval = 0\n' "$WORK/b25cfg/run.log" > "$WORK/b25cfg/home/.baria2.toml"
+HOME="$WORK/b25cfg/home" $BIN -q -x 1 -s 1 -d "$WORK/b25cfg/out" -o f.bin "$BASE/file.bin"
+expect_code "B-25: config log/summary-interval keys exit 0" 0 $?
+if [ -s "$WORK/b25cfg/run.log" ] && json_final_ok "$WORK/b25cfg/run.log" "$BODY_SIZE"; then
+  ok "B-25: the config log key wrote a complete record"
+else
+  bad "B-25: the config log key wrote no usable log"
+fi
+
+# The record shape itself is a pure function, so it is checked without a transfer.
+if [ -x "$BLOOD_BIN" ]; then
+  for b25_case in "a complete record carries the byte counts and no error" "an error record appends the exit code" "percent is floor, capped, and unknown length is zero" "the human summary line mirrors the json numbers" "records append to the log and never rewrite it"; do
+    if "$BLOOD_BIN" test "baria2.runlog.${b25_case}" --engine native > "$WORK/b25-unit.log" 2>&1; then
+      ok "B-25: ${b25_case}"
+    else
+      bad "B-25: ${b25_case}"
+      tail -n 4 "$WORK/b25-unit.log" | sed 's/^/       /'
+    fi
+  done
+else
+  say "  skip B-25 runlog unit tests: no blood toolchain at $BLOOD_BIN"
+fi
+
 say ""
 say "passed: $PASS   failed: $FAIL"
 [ "$FAIL" -eq 0 ]

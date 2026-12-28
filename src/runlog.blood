@@ -1,0 +1,85 @@
+namespace baria2.runlog
+
+// B-25: `--log` turns a run into a durable, machine-readable trace. Everything here is
+// append-only and best effort: a log that cannot be written must never change the outcome of
+// the transfer it is describing, exactly like the progress line on stdout.
+
+/// Integer percent of `total`, never above 100. An unknown length reports 0, not 100: a
+/// supervisor must not read "no Content-Length" as "done".
+pub fn percent(bytes: u64, total: u64) -> u64 {
+    if total == 0 { return 0 }
+    if bytes >= total { return 100 }
+    bytes * 100 / total
+}
+
+/// One JSON object per line: `status` (active|complete|error), absolute `bytes`/`total`,
+/// `speed` in bytes per second, live `connections`, `percent`, and the exit code as `error`
+/// when the run ended badly. Only integers, so any JSON reader can parse it without float
+/// surprises; keys are emitted in a fixed order so a diff of two runs stays readable.
+pub fn json_line(status: str, bytes: u64, total: u64, speed_bps: u64, conns: u64, error: Option<u16>) -> str {
+    let b = std.bytes.Bytes.with_capacity(160)
+    b.push_str("{\"status\":\"")
+    b.push_str(status)
+    b.push_str("\",\"bytes\":")
+    b.push_u64(bytes)
+    b.push_str(",\"total\":")
+    b.push_u64(total)
+    b.push_str(",\"speed\":")
+    b.push_u64(speed_bps)
+    b.push_str(",\"connections\":")
+    b.push_u64(conns)
+    b.push_str(",\"percent\":")
+    b.push_u64(percent(bytes, total))
+    match error {
+        .Some(code) => {
+            b.push_str(",\"error\":")
+            b.push_u64(code.to_u64())
+        }
+        .None => {}
+    }
+    b.push_str("}\n")
+    b.to_str() ?? ""
+}
+
+/// The human half of a summary record: the same numbers as the JSON line, in the shape the
+/// progress bar already uses, so `tail -f` on the log reads like the terminal did.
+pub fn human(status: str, bytes: u64, total: u64, speed_bps: u64, conns: u64) -> str {
+    "baria2: ${status}(${percent(bytes, total)}%) ${baria2.progress.scale(bytes)}/${baria2.progress.scale(total)} ${baria2.progress.scale(speed_bps)}/s conns=${conns}"
+}
+
+/// Appends best-effort. Validation at startup (`writable`) is what makes a bad `--log` loud;
+/// after that a full or vanished filesystem is a cosmetic loss, never a failed download.
+pub fn append(path: str, text: str) needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path, std.sys.OpenHow.Append)?) } catch { _ => .Err(()) }
+    match opened {
+        .Ok(fd) => {
+            let body = std.bytes.of_str(text)
+            let wrote: Result<(), ()> = try { .Ok(std.sys.Fs.write_all(fd, body.view_of())?) } catch { _ => .Err(()) }
+            let _ = wrote
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Opens (creating it if missing) and closes the log once, before any transfer starts. A path
+/// that cannot be written is a usage failure the caller reports, not something discovered
+/// record by record. The empty file left behind is the price of proving writability.
+pub fn writable(path: str) -> bool needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path, std.sys.OpenHow.Append)?) } catch { _ => .Err(()) }
+    match opened {
+        .Ok(fd) => {
+            std.sys.Fs.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// A summary record: one human line and one JSON object, in one append so two workers' records
+/// can never interleave inside a line.
+pub fn record(path: str, status: str, bytes: u64, total: u64, speed_bps: u64, conns: u64, error: Option<u16>) needs { std.sys.Fs } {
+    // `json_line` carries its own trailing newline; the human line needs one of its own.
+    let text = "${human(status, bytes, total, speed_bps, conns)}\n${json_line(status, bytes, total, speed_bps, conns, error)}"
+    append(path, text)
+}

@@ -32,7 +32,7 @@ pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, 
     match outcome {
         .Ok(path) => (0u16, Option.Some(path)),
         .Err(f) => {
-            if !cfg.quiet { std.sys.Stdio.eprintln("baria2: ${f.message}") }
+            if !cfg.quiet { note(cfg, "baria2: ${f.message}") }
             (f.code, Option.None)
         }
     }
@@ -107,7 +107,7 @@ fn socks_refuses_torrent(cfg: baria2.cli.Config, entries: Vec<baria2.batch.Entry
 
 pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     if socks_refuses_torrent(cfg.clone(), entries.clone()) {
-        std.sys.Stdio.eprintln("baria2: --socks cannot carry BitTorrent (DHT/udp/peers bypass the proxy); refusing this torrent")
+        note(cfg, "baria2: --socks cannot carry BitTorrent (DHT/udp/peers bypass the proxy); refusing this torrent")
         return 2
     }
     let made: Result<(), ()> = try { .Ok(std.sys.Fs.make_dir_all(cfg.dir)?) } catch { _ => .Err(()) }
@@ -220,7 +220,7 @@ fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.n
     let i: u64 = 0
     while i < entry.urls.len() {
         if i > 0 && !eff.quiet {
-            std.sys.Stdio.eprintln("baria2: trying mirror ${i + 1}/${entry.urls.len()}")
+            note(eff, "baria2: trying mirror ${i + 1}/${entry.urls.len()}")
         }
         let (c, placed) = run_one(entry.urls[i].clone(), eff, policy.clone(), limits)
         if c == 0 {
@@ -327,7 +327,7 @@ fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limi
     if meta.status == 304 {
         // Not modified: the file already on disk is the answer, and it is left untouched.
         if !cfg.quiet {
-            std.sys.Stdio.eprintln("baria2: ${u.text} -> ${local_target} (not modified, HTTP 304)")
+            note(cfg, "baria2: ${u.text} -> ${local_target} (not modified, HTTP 304)")
         }
         return local_target.clone()
     }
@@ -348,7 +348,7 @@ fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limi
     let have_length = meta.total.is_some()
     let total = meta.total ?? { 0 }
     if !cfg.quiet {
-        std.sys.Stdio.eprintln("baria2: ${u.text} -> ${p.target} (${describe(meta)})")
+        note(cfg, "baria2: ${u.text} -> ${p.target} (${describe(meta)})")
     }
     let saved = resume_state(p, cfg.resume, meta.total, meta.etag.clone(), meta.last_modified.clone())
     let placed = p.target.clone()
@@ -490,7 +490,7 @@ fn segmented(
         .Some(st) => {
             let bad = baria2.segment.verify(p.part.clone(), st.chunks.view_of())
             if bad.len() > 0 && !cfg.quiet {
-                std.sys.Stdio.eprintln("baria2: ${bad.len()} chunk(s) of ${p.part} no longer match their digest; re-fetching from the first one")
+                note(cfg, "baria2: ${bad.len()} chunk(s) of ${p.part} no longer match their digest; re-fetching from the first one")
             }
             (baria2.segment.repair(st.segments.view_of(), bad.view_of()), st.chunks.clone())
         }
@@ -536,16 +536,22 @@ fn segmented(
         let last_bytes = 0
         let ticks: u64 = 0
         let last_render: u64 = 0
+        // B-25: cadence of the summary records, independent of the 120 ms render. `speed` in a
+        // record is measured over the summary interval itself, not over the last frame, so a
+        // 1 s record really describes one second of transfer.
+        let last_summary: u64 = 0
+        let sum_ns = started
+        let sum_bytes = 0
         while true {
             let snap = baria2.progress.read(base)
             if snap.failed != 0 || snap.segs >= nseg { break }
             let now = std.perf.now_ns()
+            let elapsed = if now > last_ns { now - last_ns } else { 1 }
+            let speed = (snap.bytes - last_bytes) * 1000000000 / elapsed
             // Poll fast so a short download does not pay for the render cadence; only the
             // progress line and the checkpoint are throttled to ~120 ms (8 ticks of 15 ms).
             let due = last_render == 0 || now - last_render >= 120000000
             if due {
-                let elapsed = if now > last_ns { now - last_ns } else { 1 }
-                let speed = (snap.bytes - last_bytes) * 1000000000 / elapsed
                 if !cfg.quiet {
                     out("\r${baria2.progress.render(snap.bytes, total, speed, snap.conns)}")
                 }
@@ -556,6 +562,17 @@ fn segmented(
                 // Persist the control file about twice a second so even `kill -9`
                 // leaves a resumable state, like aria2c does.
                 if ticks == 1 || ticks % 4 == 0 { checkpoint(p, total, meta, seg_base, dig_base) }
+            }
+            if cfg.summary_interval > 0 {
+                let every = cfg.summary_interval * 1000000000
+                if last_summary == 0 || now - last_summary >= every {
+                    let span = if now > sum_ns { now - sum_ns } else { 1 }
+                    let rate = (snap.bytes - sum_bytes) * 1000000000 / span
+                    log_record(cfg, "active", snap.bytes, total, rate, snap.conns, Option.None)
+                    last_summary = now
+                    sum_ns = now
+                    sum_bytes = snap.bytes
+                }
             }
             let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(15))?) } catch { _ => .Ok(()) }
         }
@@ -573,7 +590,9 @@ fn segmented(
         std.sync.Shared.release_mutex(move queue_base)
         std.sync.Shared.release_mutex(move err_base)
         if !cfg.quiet { out("\n") }
-        fail first_failure(failures, snap.failed.to_u16())
+        let code = snap.failed.to_u16()
+        log_record(cfg, "error", snap.bytes, total, 0, snap.conns, Option.Some(code))
+        fail first_failure(failures, code)
     }
 
     std.sync.Shared.release_mutex(move base)
@@ -585,8 +604,11 @@ fn segmented(
         out("\r${baria2.progress.render(total, total, 0, 0)}\n")
     }
     match finalize(p, total, cfg, meta) {
-        .Ok(_) => {}
-        .Err(f) => fail f,
+        .Ok(_) => log_record(cfg, "complete", total, total, 0, 0, Option.None),
+        .Err(f) => {
+            log_record(cfg, "error", snap.bytes, total, 0, snap.conns, Option.Some(f.code))
+            fail f
+        }
     }
 }
 
@@ -674,6 +696,9 @@ fn streamed(
         let last_bytes = 0
         let ticks: u64 = 0
         let last_render: u64 = 0
+        let last_summary: u64 = 0
+        let sum_ns = started
+        let sum_bytes = 0
         while true {
             let snap = baria2.progress.read(base)
             if snap.failed != 0 || snap.segs >= 1 { break }
@@ -691,6 +716,19 @@ fn streamed(
                 ticks += 1
                 if have_length && (ticks == 1 || ticks % 8 == 0) {
                     write_stream_state(p, total, meta, start_at + snap.bytes)
+                }
+            }
+            // B-25: the same summary cadence as the segmented path, over the bytes this
+            // connection has actually moved.
+            if cfg.summary_interval > 0 {
+                let every = cfg.summary_interval * 1000000000
+                if last_summary == 0 || now - last_summary >= every {
+                    let span = if now > sum_ns { now - sum_ns } else { 1 }
+                    let rate = (snap.bytes - sum_bytes) * 1000000000 / span
+                    log_record(cfg, "active", start_at + snap.bytes, total, rate, 1, Option.None)
+                    last_summary = now
+                    sum_ns = now
+                    sum_bytes = snap.bytes
                 }
             }
             let _: Result<(), ()> = try { .Ok(std.tasks.sleep(std.time.millis(15))?) } catch { _ => .Ok(()) }
@@ -712,7 +750,9 @@ fn streamed(
             persist(p.state, text)
         }
         if !cfg.quiet { out("\n") }
-        fail first_failure(failures, snap.failed.to_u16())
+        let code = snap.failed.to_u16()
+        log_record(cfg, "error", start_at + snap.bytes, total, 0, 1, Option.Some(code))
+        fail first_failure(failures, code)
     }
     std.sync.Shared.release_mutex(move base)
     std.sync.Shared.release_mutex(move err_base)
@@ -722,8 +762,11 @@ fn streamed(
         out("\r${baria2.progress.render(real_total, real_total, 0, 0)}\n")
     }
     match finalize(p, real_total, cfg, meta) {
-        .Ok(_) => {}
-        .Err(f) => fail f,
+        .Ok(_) => log_record(cfg, "complete", real_total, real_total, 0, 0, Option.None),
+        .Err(f) => {
+            log_record(cfg, "error", start_at + snap.bytes, real_total, 0, 1, Option.Some(f.code))
+            fail f
+        }
     }
 }
 
@@ -813,6 +856,24 @@ pub fn out(s: str) needs { std.sys.Stdio } {
     }
 }
 
+/// B-25: a human/message line for the terminal and, when `--log` is set, the same line in the
+/// log. The terminal side is unchanged, so nothing moves when the flag is off.
+fn note(cfg: baria2.cli.Config, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+    match cfg.log.clone() {
+        .Some(path) => baria2.runlog.append(path, "${line}\n"),
+        .None => {}
+    }
+}
+
+/// B-25: one summary record (human line + JSON object) in the log; a no-op without `--log`.
+fn log_record(cfg: baria2.cli.Config, status: str, bytes: u64, total: u64, speed: u64, conns: u64, error: Option<u16>) needs { std.sys.Fs } {
+    match cfg.log.clone() {
+        .Some(path) => baria2.runlog.record(path, status, bytes, total, speed, conns, error),
+        .None => {}
+    }
+}
+
 fn read_errors(errs: std.sync.Shared<std.sync.Mutex<Vec<(u16, str)>>>) -> Vec<(u16, str)> {
     std.sync.Shared.with_mutex(errs, { v => v.clone() })
 }
@@ -853,7 +914,7 @@ fn finalize(p: Paths, total: u64, cfg: baria2.cli.Config, meta: baria2.worker.Me
     // file compares equal to its origin and --conditional-get can answer 304 next time.
     if cfg.remote_time { apply_remote_time(p.target.clone(), meta.clone()) }
     if !cfg.quiet {
-        std.sys.Stdio.eprintln("baria2: saved ${p.target} (${baria2.progress.scale(total)})")
+        note(cfg, "baria2: saved ${p.target} (${baria2.progress.scale(total)})")
     }
     .Ok(())
 }
