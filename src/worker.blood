@@ -279,7 +279,13 @@ pub fn download_segment(
     defer baria2.limit.drop_opt(move dl2)
     let want = baria2.segment.len(s)
     let already = s.done
-    if already >= want { return SegOut { outcome: .Ok(0), reuse: pool } }
+    // A unit finished by an earlier run still has to be reported as finished: the
+    // completion loop counts finished units, so skipping one silently would leave the
+    // download waiting for work that will never be pulled again.
+    if already >= want {
+        baria2.progress.finish_segment(counters)
+        return SegOut { outcome: .Ok(0), reuse: pool }
+    }
     let start_abs = s.start + already
     let remaining = want - already
 

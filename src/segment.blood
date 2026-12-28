@@ -23,8 +23,20 @@ pub fn len(s: Segment) -> u64 {
     s.end - s.start + 1
 }
 
-/// Balanced split of `total` bytes into at most `want_split` segments, never below
-/// `min_split` bytes per segment; `connections` is clamped to the segment count.
+/// Work units planned per configured split. The pool of connections is fixed and pulls
+/// from one queue, so the queue has to be longer than the pool: a connection that
+/// finishes early takes another unit, while a connection the server throttles only holds
+/// its own share instead of capping the whole download at its speed.
+const UNITS_PER_SPLIT: u64 = 4
+
+/// Ceiling on planned units, so the control file and the per-unit bookkeeping stay
+/// bounded no matter how large the file or how high `-s` is.
+const MAX_UNITS: u64 = 256
+
+/// Plans `total` bytes as work units: many small ones, never below `min_split` bytes, at
+/// least `want_split` of them when the floor allows, and up to `UNITS_PER_SPLIT` times
+/// more than asked so an idle connection always has something to pull. `connections` is
+/// clamped to the unit count.
 pub fn plan(total: u64, want_split: u64, min_split: u64, max_conn: u64) -> Plan {
     if total == 0 {
         let segments = Vec.new()
@@ -32,10 +44,21 @@ pub fn plan(total: u64, want_split: u64, min_split: u64, max_conn: u64) -> Plan 
         return Plan { segments, total, split: 1, connections: 1 }
     }
     let floor = if min_split == 0 { 1 } else { min_split }
-    let max_segs0 = (total + floor - 1) / floor
-    let max_segs = if max_segs0 == 0 { 1 } else { max_segs0 }
-    let n0 = min_opt(64, min_opt(want_split, max_segs))
-    let nsegs = if n0 == 0 { 1 } else { n0 }
+    let asked0 = if want_split == 0 { 1 } else { want_split }
+    let asked = if asked0 > MAX_UNITS { MAX_UNITS } else { asked0 }
+    // `-s 1` keeps its old meaning: no splitting, one unit, one range request.
+    let wanted = if asked == 1 {
+        1
+    } else {
+        // Aim for UNITS_PER_SPLIT units per configured segment, but never below the
+        // min-split floor: the floor is what stops a large file from becoming thousands
+        // of tiny requests.
+        let scaled = ceil_div(total, asked * UNITS_PER_SPLIT)
+        let unit = if scaled > floor { scaled } else { floor }
+        let n = ceil_div(total, unit)
+        if n == 0 { 1 } else { n }
+    }
+    let nsegs = if wanted > MAX_UNITS { MAX_UNITS } else { wanted }
 
     let base = total / nsegs
     let rem = total % nsegs
@@ -43,7 +66,9 @@ pub fn plan(total: u64, want_split: u64, min_split: u64, max_conn: u64) -> Plan 
     let i: u64 = 0
     let offset: u64 = 0
     while i < nsegs {
-        let size = if i + 1 == nsegs { base + rem } else { base }
+        // Spread the remainder one byte at a time over the first units, so no unit ends
+        // up twice the size of the others and stalls the tail of the download.
+        let size = if i < rem { base + 1 } else { base }
         if size == 0 { break }
         segments.push(Segment { index: i, start: offset, end: offset + size - 1, done: 0 })
         offset += size
@@ -54,8 +79,10 @@ pub fn plan(total: u64, want_split: u64, min_split: u64, max_conn: u64) -> Plan 
     Plan { segments, total, split: nseg, connections: if conns == 0 { 1 } else { conns } }
 }
 
-fn min_opt(a: u64, b: u64) -> u64 {
-    if a < b { a } else { b }
+fn ceil_div(total: u64, unit: u64) -> u64 {
+    if unit == 0 { return total }
+    let q = total / unit
+    if total % unit == 0 { q } else { q + 1 }
 }
 
 /// Control-file text (`<out>.baria2`): total size, validator, and per-segment progress.
