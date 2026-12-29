@@ -1,5 +1,7 @@
 # BARIA
 
+[![BloodPkg](https://bloodpkg.org/badge/wdiasvargas/baria2.svg)](https://bloodpkg.org/pkg/wdiasvargas/baria2/)
+
 **B**lock-**A**ware **R**esumable **I**nternet **A**ccelerator
 
 [![ci](https://github.com/wdiasvargas/baria2/actions/workflows/ci.yml/badge.svg)](https://github.com/wdiasvargas/baria2/actions/workflows/ci.yml)
