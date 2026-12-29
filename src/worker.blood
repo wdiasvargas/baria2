@@ -271,8 +271,12 @@ fn meta_from(h: baria2.http.Head, from_range_get: bool) -> Meta {
 pub fn output_name(u: baria2.url.Url, out: Option<str>, disposition: Option<str>, cd_utf8: bool) -> str {
     if out.is_some() {
         let raw = out.clone().unwrap_or("".clone())
-        let name = raw.trim()
-        if name.len() > 0 && !name.contains("/") && name != ".." && name != "." { return name.clone() }
+        // `-o` may name a file, not a path: the same rule that guards server-supplied names
+        // decides it, so `../x`, `a/b` and a NUL are all refused the same way.
+        match baria2.filename.sanitize(raw.clone()) {
+            .Some(name) => return name,
+            .None => {}
+        }
     }
     match disposition {
         .Some(value) => {

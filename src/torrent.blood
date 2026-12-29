@@ -112,7 +112,11 @@ fn build(doc: baria2.bencode.Doc, info_value: baria2.bencode.Value, info_hash: [
         .Some(v) => v == 1,
         .None => false,
     }
-    let (files, total, multi) = layout(doc, info_value, name.clone())
+    let laid = layout(doc, info_value, name.clone())
+    let (files, total, multi) = match laid {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
     if files.len() == 0 { return .Err(bad("torrent lists no files")) }
     let expect_pieces = (total + piece_length - 1) / piece_length
     if expect_pieces != count {
@@ -185,19 +189,26 @@ fn bencode_text(doc: baria2.bencode.Doc, s: Option<baria2.bencode.Span>) -> Opti
     }
 }
 
-/// Builds the file list: `length` for a single file, `files` for a multi-file torrent.
-fn layout(doc: baria2.bencode.Doc, info: baria2.bencode.Value, name: str) -> (Vec<TFile>, u64, bool) {
+/// Builds the file list: `length` for a single file, `files` for a multi-file torrent. Every name
+/// comes from the metainfo and is written under `-d`, so every one is checked against the same
+/// rule a server-supplied name is: no empty component, no `.`/`..`, no separator, no NUL. A
+/// torrent that asks to write outside `-d` is refused, not repaired (R-06).
+fn layout(doc: baria2.bencode.Doc, info: baria2.bencode.Value, name: str) -> Result<(Vec<TFile>, u64, bool), TorrentError> {
     let files: Vec<TFile> = Vec.new()
+    let root = match baria2.filename.sanitize(name.clone()) {
+        .Some(v) => v,
+        .None => return .Err(bad("torrent name is not a usable directory name")),
+    }
     let single = baria2.bencode.dict_get_int(doc, info.clone(), "length")
     if single.is_some() {
         let len = single.unwrap_or(0)
-        if len <= 0 { return (files, 0, false) }
-        files.push(TFile { path: name.clone(), length: len.to_u64(), offset: 0 })
-        return (files, len.to_u64(), false)
+        if len <= 0 { return .Ok((files, 0, false)) }
+        files.push(TFile { path: root.clone(), length: len.to_u64(), offset: 0 })
+        return .Ok((files, len.to_u64(), false))
     }
     let list = match baria2.bencode.dict_get(doc, info, "files") {
         .Some(v) => baria2.bencode.list_items(v),
-        .None => return (files, 0, false),
+        .None => return .Ok((files, 0, false)),
     }
     let offset: u64 = 0
     let i: u64 = 0
@@ -217,15 +228,19 @@ fn layout(doc: baria2.bencode.Doc, info: baria2.bencode.Value, name: str) -> (Ve
                 .Str { at } => baria2.bencode.text_of(doc, at) ?? "",
                 _ => "",
             }
-            joined.push_str(piece)
+            let safe = match baria2.filename.sanitize(piece.clone()) {
+                .Some(v) => v,
+                .None => return .Err(bad("file path component is not a usable name: ${piece}")),
+            }
+            joined.push_str(safe)
             k += 1
         }
         let rel = joined.to_str() ?? "unnamed"
-        files.push(TFile { path: "${name}/${rel}", length: len.to_u64(), offset })
+        files.push(TFile { path: "${root}/${rel}", length: len.to_u64(), offset })
         offset += len.to_u64()
         i += 1
     }
-    (files, offset, true)
+    .Ok((files, offset, true))
 }
 
 /// `announce` first, then every `announce-list` entry, de-duplicated.

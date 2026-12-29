@@ -560,10 +560,19 @@ Provas: 5 checks novos de fixture (`/zero.bin`, `/chunked-trunc.bin`, `/chunked-
 `passed: 876   failed: 0` neste commit. Medido antes/depois com o binário 0.19.1: 0 byte
 101 → 0; chunked cortado 0 → 7; HEAD 405 1 B → 1 MiB byte-exato.
 
-### B-42 — F2: nomes que vêm de fora (P0, S) — OPEN
-Fecha R-06/R-11/R-55: `filename.valid_component/sanitize` únicos aplicados a URL,
-Content-Disposition e `path` do `.torrent`; `layout` recusa `.`/`..`/`/`/NUL. Aceite: URL com
-`%2F..%2F` e torrent com `["..","x"]` não escrevem fora do `-d`.
+### B-42 — F2: nomes que vêm de fora (P0, S) — DONE
+Fechou R-06/R-11/R-55 (revisão 2026-12-28). O que mudou:
+- `filename.sanitize` é a regra única (vazio, `.`, `..`, `/`, `\`, NUL) e passou a ser usada
+  nos três lugares onde ela faltava: `url.filename` (o leaf é percent-decodificado depois do
+  split, então `%2e%2e%2f` só aparecia no nome), `worker.output_name` (o `-o` inline tinha a sua
+  própria condição) e `torrent.layout` (`name` e cada componente de `path`).
+- Um `.torrent` que nomeia componente fora do `-d` é recusado com erro que diz qual componente
+  (exit 3), não reparado silenciosamente.
+- `filename.param` divide parámetros respeitando aspas: `filename="a;b.txt"` devolve
+  `a;b.txt` (antes devolvia `"a` e caía no nome da URL).
+Provas: URL `…/names/%2e%2e%2fescape.bin` → `index.html` dentro do `-d`, nada fora;
+`.torrent` com `path: ["..","escape.bin"]` → exit 3, nada escrito; 5 checks de fixture + 3
+unitários (`baria2.filename`, `baria2.url`, `baria2.worker`), suíte `passed: 883 failed: 0`.
 
 ### B-43 — F3: nada aborta o processo (P1, M) — OPEN
 Fecha R-04/R-05/R-15/R-16/R-24/R-41/R-49/R-56/R-59 com `src/safe.blood` (mul/add/last_byte/

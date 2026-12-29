@@ -82,3 +82,16 @@ test "a malformed bracketed authority is rejected" {
     assert rejected("http://host[::1]/x")
     assert rejected("http://[::1]]/x")
 }
+
+/// The leaf is percent-decoded after the split, so an encoded separator only appears at name
+/// time: it must be refused, not joined into a path (R-11).
+test "an encoded separator cannot leave the target directory" {
+    assert filename(parse_ok("http://h/dir/file.bin")) == "file.bin"
+    // `%2e%2e%2f` decodes to `../`, which is a path, not a name.
+    assert filename(parse_ok("http://h/%2e%2e%2fescape.bin")) == "index.html"
+    assert filename(parse_ok("http://h/a%2Fb.bin")) == "index.html"
+    assert filename(parse_ok("http://h/a%5Cb.bin")) == "index.html"
+    // An encoded character that is legal in a name still decodes.
+    assert filename(parse_ok("http://h/caf%C3%A9.bin")) == "café.bin"
+    assert filename(parse_ok("http://h/")) == "index.html"
+}

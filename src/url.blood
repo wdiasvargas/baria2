@@ -118,8 +118,13 @@ pub fn filename(u: Url) -> str {
     let slash = last_slash(p)
     let leaf = if slash + 1 >= p.len() { "index.html".clone() } else { p[slash + 1..].clone() }
     let decoded = percent_decode(leaf)
-    if decoded.is_empty() || decoded == "." || decoded == ".." { return "index.html".clone() }
-    decoded
+    // The leaf is percent-decoded AFTER it was split from the path, so `%2F` and `%2e%2e` only
+    // become separators now. One rule decides what may be a file name — the same one the
+    // Content-Disposition path uses (R-11).
+    match baria2.filename.sanitize(decoded) {
+        .Some(name) => name,
+        .None => "index.html".clone(),
+    }
 }
 
 fn last_slash(p: str) -> u64 {

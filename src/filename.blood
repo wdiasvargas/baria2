@@ -69,9 +69,29 @@ pub fn sanitize(name: str) -> Option<str> {
     .Some(t.clone())
 }
 
+/// Splits a disposition value on `;` — but not inside a quoted string, so
+/// `filename="a;b.txt"` stays one parameter whose value is `a;b.txt` (R-55).
+fn split_params(value: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let quoted = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == 34 { quoted = !quoted }
+        if c == 59 && !quoted {
+            out.push(value[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(value[start..].clone())
+    out
+}
+
 /// The `name=value` parameter of a disposition value, trimmed, with its quotes left in place.
 fn param(value: str, key: str) -> Option<str> {
-    let parts = value.split(";")
+    let parts = split_params(value.clone())
     let i: u64 = 0
     while i < parts.len() {
         let part = parts[i].trim()
