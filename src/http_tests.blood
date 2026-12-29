@@ -1,0 +1,48 @@
+namespace baria2.http
+
+/// A body is complete only at its announced length; a chunked body only after `0\r\n`.
+test "a body is complete only when what arrived matches what was announced" {
+    assert body_complete(false, false, Option.Some(100), 100)
+    assert !body_complete(false, false, Option.Some(100), 50)
+    assert !body_complete(false, false, Option.Some(100), 101)
+    // No length announced: EOF is the only end there is.
+    assert body_complete(false, false, Option<u64>.None, 7)
+    assert body_complete(true, true, Option<u64>.None, 7)
+    assert !body_complete(true, false, Option<u64>.None, 7)
+}
+
+/// A chunk-size line is hex; a 17-digit one overflows u64 and must be refused, not trapped.
+test "chunk sizes parse as hex and refuse overflow" {
+    match parse_hex("1f") {
+        .Some(v) => assert v == 31,
+        .None => assert false,
+    }
+    match parse_hex("0") {
+        .Some(v) => assert v == 0,
+        .None => assert false,
+    }
+    match parse_hex("ffffffffffffffff") {
+        .Some(v) => assert v == std.u64.MAX,
+        .None => assert false,
+    }
+    assert parse_hex("").is_none()
+    assert parse_hex("12z").is_none()
+    assert parse_hex("11111111111111111").is_none()
+}
+
+/// The file size of a 206 lives in Content-Range, not in Content-Length.
+test "range helpers read Content-Range, not Content-Length" {
+    let hd = Head { status: 206, minor: 1, headers: Vec.new() }
+    hd.headers.push(("content-length".clone(), "1".clone()))
+    hd.headers.push(("content-range".clone(), "bytes 0-0/1048576".clone()))
+    match range_total(hd) {
+        .Some(n) => assert n == 1048576,
+        .None => assert false,
+    }
+    assert range_starts_at(hd, 0)
+    assert !range_starts_at(hd, 1024)
+    // A 206 without Content-Range keeps the caller's assumption; a missing total stays unknown.
+    let bare = Head { status: 206, minor: 1, headers: Vec.new() }
+    assert range_starts_at(bare, 4096)
+    assert range_total(bare).is_none()
+}

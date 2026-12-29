@@ -564,6 +564,63 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
             return
+        if path == "/zero.bin":
+            # B-41: an empty file. A client that subtracts one from the total dies here.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/chunked-trunc.bin":
+            # B-41: one chunk, then close without the terminal `0` line.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            if not head_only:
+                piece = BODY[:4096]
+                self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
+                self.wfile.flush()
+            self.close_connection = True
+            return
+        if path == "/chunked-badsize.bin":
+            # B-41: a chunk-size line that overflows u64.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(b"11111111111111111\r\n")
+                self.wfile.write(BODY[:16] + b"\r\n0\r\n\r\n")
+                self.wfile.flush()
+            return
+        if path == "/head405.bin":
+            # B-41: HEAD refused, so the probe falls back to `Range: bytes=0-0`; the reply says
+            # one byte in Content-Length and the real size in Content-Range.
+            if head_only:
+                self.send_error(405)
+                return
+            rng = self._parse_range()
+            if rng is None:
+                self._send_body(0, len(BODY) - 1, 200, {"Accept-Ranges": "bytes"})
+            else:
+                self._send_body(rng[0], rng[1], 206, {"Accept-Ranges": "bytes"})
+            return
+        if path == "/wrong-range.bin":
+            # B-41: HEAD and an unranged GET look normal; only a ranged GET answers from 0.
+            rng = self._parse_range()
+            if rng is None:
+                self._send_body(0, len(BODY) - 1, 200, {"Accept-Ranges": "bytes"})
+                return
+            self.send_response(206)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Range", "bytes 0-999/%d" % len(BODY))
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(BODY[:1000])
+                self.wfile.flush()
+            return
         if path == "/flaky.bin":
             rng = self._parse_range()
             if rng is None:

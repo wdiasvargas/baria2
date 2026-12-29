@@ -4817,6 +4817,67 @@ else
   say "  skip B-39 unit tests: no blood toolchain at $BLOOD_BIN"
 fi
 
+say "== F1: length, end of body, writing (B-41) =="
+F1="$WORK/f1"
+mkdir -p "$F1"
+
+# A 0-byte body must produce an empty file, not a trap: `total - 1` used to abort the process.
+$BIN -q -d "$F1/zero" -o zero.bin "$BASE/zero.bin" >"$F1/zero.log" 2>&1
+expect_code "B-41: a 0-byte body completes" 0 $?
+if [ -f "$F1/zero/zero.bin" ] && [ ! -s "$F1/zero/zero.bin" ] && ! grep -q "blood trap" "$F1/zero.log"; then
+  ok "B-41: the empty file was renamed and no trap fired"
+else
+  bad "B-41: a 0-byte body did not produce an empty final file"
+fi
+
+# Chunked without the terminal `0` line: incomplete, and the .part must stay put.
+$BIN -q -d "$F1/trunc" -o t.bin "$BASE/chunked-trunc.bin" >"$F1/trunc.log" 2>&1
+expect_code "B-41: a chunked body cut mid-stream fails" 7 $?
+if [ -f "$F1/trunc/t.bin.part" ] && [ ! -f "$F1/trunc/t.bin" ]; then
+  ok "B-41: the truncated body left a .part and no final file"
+else
+  bad "B-41: the truncated body was renamed as complete"
+fi
+
+# A 17-digit chunk size cannot be delivered: refuse it, do not trap on the multiply.
+$BIN -q -d "$F1/badsize" -o b.bin "$BASE/chunked-badsize.bin" >"$F1/badsize.log" 2>&1
+expect_code "B-41: an unparseable chunk size fails" 7 $?
+if ! grep -q "blood trap" "$F1/badsize.log"; then
+  ok "B-41: the bad chunk size did not abort the process"
+else
+  bad "B-41: the bad chunk size aborted the process"
+fi
+
+# HEAD 405 -> one-byte ranged GET: the size comes from Content-Range, so the file is whole.
+$BIN -q -d "$F1/head" -o h.bin "$BASE/head405.bin" >"$F1/head.log" 2>&1
+expect_code "B-41: the HEAD-405 fallback completes" 0 $?
+cmp_hash "B-41: the HEAD-405 fallback downloads the whole file" "$F1/head/h.bin"
+
+# A 206 from the wrong offset must not be written as if it were this segment.
+$BIN -q -x 2 -s 2 -d "$F1/wrong" -o w.bin "$BASE/wrong-range.bin" >"$F1/wrong.log" 2>&1
+expect_code "B-41: a 206 from the wrong offset fails" 7 $?
+if [ ! -f "$F1/wrong/w.bin" ]; then
+  ok "B-41: the mismatched range was never renamed as complete"
+else
+  bad "B-41: the mismatched range produced a final file"
+fi
+
+# The three pure rules behind the fix are unit-tested (no fixtures, no network).
+if [ -x "$BLOOD_BIN" ]; then
+  for f1_case in "baria2.http.a body is complete only when what arrived matches what was announced" \
+                  "baria2.http.chunk sizes parse as hex and refuse overflow" \
+                  "baria2.http.range helpers read Content-Range, not Content-Length"; do
+    if "$BLOOD_BIN" test "$f1_case" --engine native > "$WORK/f1-unit.log" 2>&1; then
+      ok "B-41: ${f1_case#baria2.*.}"
+    else
+      bad "B-41: ${f1_case#baria2.*.}"
+      tail -n 4 "$WORK/f1-unit.log" | sed 's/^/       /'
+    fi
+  done
+else
+  say "  skip B-41 unit tests: no blood toolchain at $BLOOD_BIN"
+fi
+
 say ""
 say "passed: $PASS   failed: $FAIL"
 [ "$FAIL" -eq 0 ]

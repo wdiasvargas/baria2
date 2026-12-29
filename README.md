@@ -31,7 +31,7 @@ for by hand.
 - Usenet: local or `http(s)` `.nzb`, up to 4 NNTP providers in failover order (implicit TLS or
   STARTTLS on 119), AUTHINFO, `BODY` pipelining, streaming yEnc with per-part CRC32, positioned
   writes and resume.
-- 863 black-box tests that assert on bytes and exit codes, against local servers.
+- 876 black-box tests that assert on bytes and exit codes, against local servers.
 
 ## Contents
 
@@ -76,7 +76,7 @@ Working on macOS (arm64) and Linux x86-64-v3 with Blood `0.0.26`. The suite is g
 
 ```
 $ make test
-passed: 863   failed: 0
+passed: 876   failed: 0
 ```
 
 ## Install

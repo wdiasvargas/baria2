@@ -981,6 +981,21 @@ fn segmented(
     }
 }
 
+/// The inclusive last offset of a `total`-byte body. An empty body has no last byte, so the
+/// single segment reads `[0, 0)` instead of trapping on `total - 1` (B-01).
+fn last_byte(total: u64) -> u64 {
+    if total > 0 { total - 1 } else { 0 }
+}
+
+/// Writes the streamed path's single-segment control file (one writer for the four places that
+/// used to spell `end: total - 1` by hand).
+fn persist_single(p: Paths, total: u64, etag: Option<str>, last_modified: Option<str>, done: u64) needs { std.sys.Fs } {
+    let segs = Vec.new()
+    segs.push(baria2.segment.Segment { index: 0, start: 0, end: last_byte(total), done: std.num.min(done, total) })
+    let text = baria2.segment.encode(total, etag, last_modified, segs.view_of())
+    persist(p.state, text)
+}
+
 fn persist(path: str, text: str) needs { std.sys.Fs } {
     let wrote: Result<(), ()> = try { .Ok(std.sys.write_text(path, text)?) } catch { _ => .Err(()) }
     match wrote {
@@ -991,10 +1006,7 @@ fn persist(path: str, text: str) needs { std.sys.Fs } {
 
 /// Single-segment control file for the streaming path.
 fn write_stream_state(p: Paths, total: u64, meta: baria2.worker.Meta, done: u64) needs { std.sys.Fs } {
-    let segs = Vec.new()
-    segs.push(baria2.segment.Segment { index: 0, start: 0, end: total - 1, done: std.num.min(done, total) })
-    let text = baria2.segment.encode(total, meta.etag.clone(), meta.last_modified.clone(), segs.view_of())
-    persist(p.state, text)
+    persist_single(p, total, meta.etag.clone(), meta.last_modified.clone(), done)
 }
 
 /// Writes the per-segment progress snapshot used by `-c`, sealing a digest for every chunk that
@@ -1128,11 +1140,7 @@ fn streamed(
     // single-segment control file is written here, exactly like the cancel path does.
     if snap.stop {
         if have_length {
-            let done = std.num.min(total, start_at + snap.bytes)
-            let segs = Vec.new()
-            segs.push(baria2.segment.Segment { index: 0, start: 0, end: total - 1, done })
-            let text = baria2.segment.encode(total, meta.etag.clone(), meta.last_modified.clone(), segs.view_of())
-            persist(p.state, text)
+            persist_single(p, total, meta.etag.clone(), meta.last_modified.clone(), std.num.min(total, start_at + snap.bytes))
         }
         std.sync.Shared.release_mutex(move base)
         std.sync.Shared.release_mutex(move err_base)
@@ -1145,11 +1153,7 @@ fn streamed(
     // `.part` stays where it is, like any interrupted run.
     if stopped && snap.failed == 0 {
         if have_length {
-            let done = std.num.min(total, start_at + snap.bytes)
-            let segs = Vec.new()
-            segs.push(baria2.segment.Segment { index: 0, start: 0, end: total - 1, done })
-            let text = baria2.segment.encode(total, meta.etag.clone(), meta.last_modified.clone(), segs.view_of())
-            persist(p.state, text)
+            persist_single(p, total, meta.etag.clone(), meta.last_modified.clone(), std.num.min(total, start_at + snap.bytes))
         }
         std.sync.Shared.release_mutex(move base)
         std.sync.Shared.release_mutex(move err_base)
@@ -1161,11 +1165,7 @@ fn streamed(
         std.sync.Shared.release_mutex(move base)
         std.sync.Shared.release_mutex(move err_base)
         if have_length {
-            let done = std.num.min(total, start_at + snap.bytes)
-            let segs = Vec.new()
-            segs.push(baria2.segment.Segment { index: 0, start: 0, end: total - 1, done })
-            let text = baria2.segment.encode(total, meta.etag.clone(), meta.last_modified.clone(), segs.view_of())
-            persist(p.state, text)
+            persist_single(p, total, meta.etag.clone(), meta.last_modified.clone(), std.num.min(total, start_at + snap.bytes))
         }
         if !cfg.quiet { out("\n") }
         let code = snap.failed.to_u16()
