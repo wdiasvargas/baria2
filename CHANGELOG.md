@@ -41,6 +41,20 @@ phase lands with tests that prove the behaviour end to end.
   `/head405.bin`, `/wrong-range.bin`, plus three unit tests for `body_complete`, `parse_hex` and
   the range helpers. Suite: `passed: 876   failed: 0`.
 
+- A name that comes from outside the binary can no longer leave `-d`. Three rules used to
+  disagree about what a filename is: `url.filename` percent-decoded the leaf *after* splitting
+  the path (so `%2e%2e%2f` and `%2F` became separators), the `.torrent` layout joined `name` and
+  every `path` component as-is (`["..","..","x"]` walked two levels up), and `-o` was checked
+  with its own inline condition. Now `filename.sanitize` is the single rule and the three call
+  sites use it: an unusable URL leaf falls back to `index.html`, an unusable `-o` falls back to
+  the URL leaf, and a `.torrent` that names a component outside `-d` is refused with
+  `file path component is not a usable name: <component>` (exit 3) instead of being repaired.
+- `Content-Disposition` parameters are split on `;` only outside quotes, so
+  `filename="a;b.txt"` yields `a;b.txt` instead of `"a` and a fallback name.
+- Suite: `passed: 883   failed: 0` (+5 fixture checks and +3 unit tests: the URL leaf, the
+  quoted semicolon and `output_name`). Fixture `/names/<leaf>` serves any leaf so the traversal
+  reaches the naming rule instead of a 404.
+
 ### Added
 - `tests/check_docs.py` (`make docs-check`, and a CI step): the README flag table, every flag on
   the project page, the version the page advertises and the backlog items the Roadmap names must

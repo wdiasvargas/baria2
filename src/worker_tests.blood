@@ -19,3 +19,22 @@ test "lowest speed only trips on a full window below the limit" {
     // Zero means off, including against a transfer that moved nothing.
     assert !below_lowest_speed(0, 0, 10000000000)
 }
+
+/// `-o` names a file, never a path: the rule that guards server-supplied names guards it too.
+test "the output name never names a path" {
+    let u = baria2.url.Url {
+        scheme: "http".clone(),
+        secure: false,
+        host: "h".clone(),
+        port: 80,
+        explicit_port: false,
+        path: "/dir/leaf.bin".clone(),
+        query: Option<str>.None,
+        text: "http://h/dir/leaf.bin".clone(),
+    }
+    assert output_name(u.clone(), Option.Some("keep.bin".clone()), Option<str>.None, false) == "keep.bin"
+    // A path or a dot name in -o falls back to the URL leaf instead of escaping -d.
+    assert output_name(u.clone(), Option.Some("../escape.bin".clone()), Option<str>.None, false) == "leaf.bin"
+    assert output_name(u.clone(), Option.Some("dir/x.bin".clone()), Option<str>.None, false) == "leaf.bin"
+    assert output_name(u.clone(), Option<str>.None, Option.Some("attachment; filename=\"a;b.txt\""), false) == "a;b.txt"
+}

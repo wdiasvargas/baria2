@@ -564,6 +564,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
             return
+        if path.startswith("/names/"):
+            # B-42: any leaf under this prefix, so a percent-encoded traversal reaches the
+            # naming rule instead of a 404. Ranged like /file.bin so both download paths work.
+            rng = self._parse_range()
+            if rng is None:
+                self._send_body(0, len(BODY) - 1, 200, {"Accept-Ranges": "bytes"})
+            else:
+                self._send_body(rng[0], rng[1], 206, {"Accept-Ranges": "bytes"})
+            return
         if path == "/zero.bin":
             # B-41: an empty file. A client that subtracts one from the total dies here.
             self.send_response(200)

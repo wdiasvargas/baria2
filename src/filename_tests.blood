@@ -54,3 +54,20 @@ test "path separators and dot names are refused" {
     let hidden = sanitize(".hidden") ?? { "".clone() }
     assert hidden == ".hidden"
 }
+
+/// A semicolon inside the quotes is part of the name, not a parameter separator (R-55).
+test "a quoted semicolon stays in the name" {
+    match from_disposition("attachment; filename=\"a;b.txt\"", false) {
+        .Some(v) => assert v == "a;b.txt",
+        .None => assert false,
+    }
+    // ...and the parameters after it are still found.
+    match from_disposition("attachment; filename=plain.bin; size=12", false) {
+        .Some(v) => assert v == "plain.bin",
+        .None => assert false,
+    }
+    match from_disposition("attachment; filename=\"a;b.txt\"; size=12", false) {
+        .Some(v) => assert v == "a;b.txt",
+        .None => assert false,
+    }
+}

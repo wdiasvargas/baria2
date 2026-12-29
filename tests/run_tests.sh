@@ -4878,6 +4878,80 @@ else
   say "  skip B-41 unit tests: no blood toolchain at $BLOOD_BIN"
 fi
 
+say "== F2: names that come from outside (B-42) =="
+F2="$WORK/f2"
+mkdir -p "$F2/url" "$F2/tor/d"
+
+# A percent-encoded separator in the leaf is a path, not a name: it must not leave -d.
+$BIN -q -d "$F2/url" "$BASE/names/%2e%2e%2fescape.bin" >"$F2/url.log" 2>&1
+expect_code "B-42: a URL leaf with an encoded ../ still downloads" 0 $?
+if [ ! -e "$F2/escape.bin" ] && [ -f "$F2/url/index.html" ]; then
+  ok "B-42: the encoded traversal became a plain name inside -d"
+else
+  bad "B-42: the encoded traversal escaped -d"
+fi
+
+# A .torrent whose `path` walks up must be refused, not repaired.
+python3 - "$F2/evil.torrent" <<'PYEOF'
+import hashlib
+import sys
+
+
+def bencode(v):
+    if isinstance(v, int):
+        return b"i%de" % v
+    if isinstance(v, bytes):
+        return b"%d:%s" % (len(v), v)
+    if isinstance(v, str):
+        return bencode(v.encode())
+    if isinstance(v, list):
+        return b"l" + b"".join(bencode(x) for x in v) + b"e"
+    if isinstance(v, dict):
+        return b"d" + b"".join(bencode(k) + bencode(v[k]) for k in sorted(v)) + b"e"
+    raise TypeError(v)
+
+
+payload = b"z" * 16384
+info = {
+    "name": "tor",
+    "piece length": 16384,
+    "pieces": hashlib.sha1(payload).digest(),
+    "files": [{"length": len(payload), "path": ["..", "escape.bin"]}],
+}
+meta = {"announce": "http://127.0.0.1:1/announce", "info": info}
+with open(sys.argv[1], "wb") as f:
+    f.write(bencode(meta))
+PYEOF
+LP=$(free_port)
+$BIN -q -d "$F2/tor/d" --no-default-trackers --no-dht-announce --dht-bootstrap=127.0.0.1:1 \
+  --listen-port="$LP" "$F2/evil.torrent" >"$F2/tor.log" 2>&1
+if [ $? -ne 0 ] && [ ! -e "$F2/tor/escape.bin" ]; then
+  ok "B-42: a .torrent that walks up is refused and writes nothing outside -d"
+else
+  bad "B-42: a .torrent with ../ in its path was accepted"
+fi
+if grep -q "not a usable name" "$F2/tor.log"; then
+  ok "B-42: the refusal names the offending component"
+else
+  bad "B-42: the refusal did not say which component was refused"
+fi
+
+# The three rules behind the fix are unit-tested (no fixtures, no network).
+if [ -x "$BLOOD_BIN" ]; then
+  for f2_case in "baria2.filename.a quoted semicolon stays in the name" \
+                  "baria2.url.an encoded separator cannot leave the target directory" \
+                  "baria2.worker.the output name never names a path"; do
+    if "$BLOOD_BIN" test "$f2_case" --engine native > "$WORK/f2-unit.log" 2>&1; then
+      ok "B-42: ${f2_case#baria2.*.}"
+    else
+      bad "B-42: ${f2_case#baria2.*.}"
+      tail -n 4 "$WORK/f2-unit.log" | sed 's/^/       /'
+    fi
+  done
+else
+  say "  skip B-42 unit tests: no blood toolchain at $BLOOD_BIN"
+fi
+
 say ""
 say "passed: $PASS   failed: $FAIL"
 [ "$FAIL" -eq 0 ]
