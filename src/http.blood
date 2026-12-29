@@ -92,6 +92,25 @@ pub fn content_range(h: Head) -> Option<(u64, u64, Option<u64>)> {
     .Some((start, end, Option.Some(total)))
 }
 
+/// The resource size a `206` reply announces in `Content-Range: bytes A-B/TOTAL`. This — not
+/// `Content-Length`, which counts the bytes of this reply — is how big the file is (B-03).
+pub fn range_total(h: Head) -> Option<u64> {
+    match content_range(h) {
+        .Some(t) => t.2,
+        .None => Option<u64>.None,
+    }
+}
+
+/// True when a `206` reply starts exactly where the caller asked. A reply with no
+/// `Content-Range` is accepted (the file-size check still catches a lying peer), a reply that
+/// starts elsewhere is not (B-09).
+pub fn range_starts_at(h: Head, from: u64) -> bool {
+    match content_range(h) {
+        .Some(t) => t.0 == from,
+        .None => true,
+    }
+}
+
 /// Case-insensitive ASCII comparison, for header names.
 fn ieq(a: str, b: str) -> bool {
     if a.len() != b.len() { return false }
@@ -361,18 +380,30 @@ pub fn read_body(mut r: baria2.net.Reader, mut out: std.bytes.Bytes, max: u64, c
                 st.finish_pending = false
             }
             let line = std.bytes.Bytes.with_capacity(64)
-            let n = baria2.net.read_line(mut r, mut line, 256)?
-            if n == 0 { st.done = true; break }
+            // A blank line here is not "end of body": the transfer ends with a `0` size line,
+            // and EOF before it is a truncated body (B-02).
+            let _ = baria2.net.read_line(mut r, mut line, 256)?
             let text = line.to_str() ?? ""
             let semi = text.find(";") ?? NOFIND
             let hex = if semi == NOFIND { text.clone() } else { text[0..semi].clone() }
-            let size = parse_hex(hex.trim()) ?? 0
+            let size = match parse_hex(hex.trim()) {
+                .Some(v) => v,
+                .None => fail truncated("chunked body has an invalid size line"),
+            }
             if size == 0 {
                 // terminal chunk: swallow any trailer lines up to the blank one
                 let trailer = std.bytes.Bytes.with_capacity(64)
                 let i: u64 = 0
                 while i < 16 {
-                    let m = baria2.net.read_line(mut r, mut trailer, 4096)?
+                    // A peer that closes after the terminal chunk without the closing blank
+                    // line has still delivered the body; do not turn that into a failure.
+                    let step: Result<u64, std.sys.IoError> = try { .Ok(baria2.net.read_line(mut r, mut trailer, 4096)?) } catch {
+                        std.sys.IoError { .. } => .Err(truncated("chunked trailer")),
+                    }
+                    let m = match step {
+                        .Ok(v) => v,
+                        .Err(_) => break,
+                    }
                     if m == 0 { break }
                     trailer.clear()
                     i += 1
@@ -398,7 +429,11 @@ fn parse_hex(text: str) -> Option<u64> {
     while i < text.len() {
         let d = hex_digit(text.byte(i))
         if d < 0 { return .None }
-        acc = acc * 16 + d.to_u64()
+        // A size line longer than 16 hex digits overflows u64; refusing it here keeps the
+        // decoder from trapping on a body it can never be asked to deliver (B-24).
+        let add = d.to_u64()
+        if acc > (std.u64.MAX - add) / 16 { return .None }
+        acc = acc * 16 + add
         i += 1
     }
     .Some(acc)
@@ -435,6 +470,17 @@ pub fn wants_close(h: Head) -> bool {
     match header(h, "connection") {
         .Some(v) => contains_token(v, "close"),
         .None => false,
+    }
+}
+
+/// True when the bytes that arrived match what the reply announced: a `Content-Length` body is
+/// complete only at its declared length, a chunked body only after its terminal chunk. This is
+/// the single rule `read_body_all` applies, so a short read can never be reported as a body.
+pub fn body_complete(chunked: bool, chunk_done: bool, declared: Option<u64>, read: u64) -> bool {
+    if chunked { return chunk_done }
+    match declared {
+        .Some(n) => read == n,
+        .None => true,
     }
 }
 
@@ -478,6 +524,9 @@ pub fn read_body_all(mut r: baria2.net.Reader, mut out: std.bytes.Bytes, h: Head
         if got == 0 { break }
         read += got
     }
+    // "Arrived" must equal "announced": a `Content-Length` body that ends early, or a chunked
+    // body that never saw its terminal chunk, is a truncated body, not a short one (B-28).
+    if !body_complete(chunked, st.done, declared, read) { return .None }
     .Some(read)
 }
 

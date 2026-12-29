@@ -544,11 +544,21 @@ A revisão completa (6 shards, 90 findings consolidados: 6 P0, 21 P1, 39 P2, 36 
 uma é comportamento-preservante exceto pelo bug que ela conserta, com critério de aceite
 executável no documento.
 
-### B-41 — F1: comprimento, fim de corpo e escrita (P0, M) — OPEN
-Fecha R-02/R-03/R-01/R-28/R-09: `read_line` distingue EOF de linha vazia, `read_body` falha em
-truncamento de chunked, `http.range_of/check_range` viram regra única (probe, transfer_range,
-webseed) e o caminho streamed trata `total == 0` sem `total - 1`. Aceite: os quatro casos novos
-(0 byte, chunked cortado, HEAD 405, 206 com range errado) + suíte 863+N/0.
+### B-41 — F1: comprimento, fim de corpo e escrita (P0, M) — DONE
+Fechou R-01/R-02/R-03/R-09/R-28 (revisão 2026-12-28). O que mudou:
+- `net.read_line` distingue linha vazia legítima de EOF no meio da linha; o decodificador
+  chunked recusa linha de tamanho ilegível e `parse_hex` recusa 17 dígitos (era trap de
+  overflow, agora é `None`).
+- `http.range_total` (tamanho real de um 206, lido de `Content-Range`) e `http.range_starts_at`
+  (o 206 começa onde pedimos) são a regra única usada pelo probe de HEAD 405 e pelo worker de
+  range; `http.body_complete` é a regra de "chegou o que foi anunciado" usada por `read_body_all`.
+- `download.last_byte` + `persist_single`: um corpo de 0 byte grava um segmento `[0, 0)` em vez
+  de trapar em `total - 1`; `download_stream` lê só até o comprimento declarado (um par
+  keep-alive não fecha a conexão, então "ler até EOF" travava).
+Provas: 5 checks novos de fixture (`/zero.bin`, `/chunked-trunc.bin`, `/chunked-badsize.bin`,
+`/head405.bin`, `/wrong-range.bin`) + 3 testes unitários (`baria2.http.*`), suíte
+`passed: 876   failed: 0` neste commit. Medido antes/depois com o binário 0.19.1: 0 byte
+101 → 0; chunked cortado 0 → 7; HEAD 405 1 B → 1 MiB byte-exato.
 
 ### B-42 — F2: nomes que vêm de fora (P0, S) — OPEN
 Fecha R-06/R-11/R-55: `filename.valid_component/sanitize` únicos aplicados a URL,

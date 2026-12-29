@@ -246,7 +246,17 @@ pub fn probe(
 }
 
 fn meta_from(h: baria2.http.Head, from_range_get: bool) -> Meta {
-    let total = baria2.http.content_length(h)
+    // A `Range: bytes=0-0` reply carries `Content-Length: 1`; the file size lives in
+    // `Content-Range`. Reading the wrong one finished a 1 MiB download at one byte (B-03).
+    let declared = baria2.http.content_length(h)
+    let total = if from_range_get {
+        match baria2.http.range_total(h) {
+            .Some(n) => Option<u64>.Some(n),
+            .None => declared,
+        }
+    } else {
+        declared
+    }
     let ranges = if from_range_get { true } else { baria2.http.accepts_ranges(h) }
     let etag = baria2.http.header(h, "etag")
     let last_modified = baria2.http.header(h, "last-modified")
@@ -451,6 +461,16 @@ fn transfer_range(
         if status == 416 { return SegOut { outcome: .Ok(0), reuse: Option.None } }
         return SegOut { outcome: .Err(failure(7, "server ignored the range request (HTTP ${status})")), reuse: Option.None }
     }
+    // A 206 from the wrong offset would be written over this segment and reported as complete:
+    // the reply must start where the request did (B-09).
+    if !baria2.http.range_starts_at(reply.head, from) {
+        let served = match baria2.http.content_range(reply.head) {
+            .Some(t) => t.0,
+            .None => 0,
+        }
+        baria2.net.close_reader(move reply.reader)
+        return SegOut { outcome: .Err(failure(7, "server answered from byte ${served}, not ${from}")), reuse: Option.None }
+    }
     let chunked = baria2.http.is_chunked(reply.head)
     let declared = baria2.http.content_length(reply.head)
     let reader = reply.reader
@@ -585,7 +605,16 @@ pub fn download_stream(part: str, u: baria2.url.Url, start_at: u64, total: Optio
     let window_bytes: u64 = 0
     while true {
         buf.clear()
-        let step: Result<u64, Failure> = try { .Ok(baria2.http.read_body(mut reader, mut buf, 262144, chunked, mut chunks)?) } catch {
+        // A keep-alive peer ends at its declared length, not at EOF: asking for more than is
+        // left waits on a socket the peer will never close (B-02). A 0-byte body is complete
+        // before the first read (B-01).
+        let left_body = match declared {
+            .Some(n) => if n > transferred { n - transferred } else { 0 },
+            .None => std.u64.MAX,
+        }
+        if declared.is_some() && left_body == 0 { break }
+        let want_now = std.num.min(262144, left_body)
+        let step: Result<u64, Failure> = try { .Ok(baria2.http.read_body(mut reader, mut buf, want_now, chunked, mut chunks)?) } catch {
             std.sys.IoError { .. } => .Err(failure(7, "connection dropped during the download")),
         }
         let got = match step {

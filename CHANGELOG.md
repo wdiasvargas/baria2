@@ -18,6 +18,29 @@ phase lands with tests that prove the behaviour end to end.
 
 ## [Unreleased]
 
+### Fixed
+- A 0-byte body no longer aborts the process. `write_stream_state` and the three checkpoint
+  blocks of the single-connection path computed `total - 1` (an unsigned trap) and
+  `download_stream` waited for EOF on a keep-alive peer that had already sent its whole body, so
+  `baria2 http://host/empty` exited 101 (or, after the arithmetic fix, 7) and left a `.part`
+  behind. The inclusive last offset is now `download.last_byte` (empty body = `[0, 0)`), the four
+  copies of the control-file writer are one `persist_single`, and the stream reads only up to the
+  declared length.
+- A chunked body that stops before its terminal `0` chunk is a failure, not a short success.
+  `net.read_line` now separates "blank line" from "peer closed mid-line" (it returned 0 for
+  both), the decoder refuses an unparseable size line instead of treating it as `0`, and
+  `parse_hex` refuses a 17-digit size instead of trapping on the multiply.
+- `HEAD` refused with 405/501 falls back to `Range: bytes=0-0`, and the size is read from
+  `Content-Range` (`http.range_total`), not from the reply's `Content-Length` — the fallback used
+  to finish a 1 MiB download at one byte and report success.
+- A `206` that starts at the wrong offset is refused (`http.range_starts_at` in the ranged
+  worker) instead of being written over the segment and counted as complete.
+- `http.read_body_all` returns `None` when fewer bytes arrive than announced
+  (`http.body_complete`), so a short tracker/NZB/S3 reply is an error rather than a truncated body.
+- New fixture endpoints and checks: `/zero.bin`, `/chunked-trunc.bin`, `/chunked-badsize.bin`,
+  `/head405.bin`, `/wrong-range.bin`, plus three unit tests for `body_complete`, `parse_hex` and
+  the range helpers. Suite: `passed: 876   failed: 0`.
+
 ### Added
 - `tests/check_docs.py` (`make docs-check`, and a CI step): the README flag table, every flag on
   the project page, the version the page advertises and the backlog items the Roadmap names must

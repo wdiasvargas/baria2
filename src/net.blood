@@ -136,13 +136,14 @@ pub fn fill(mut r: Reader) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clo
 }
 
 /// Reads one CRLF/LF-terminated line (without the terminator) into `out`.
-/// Returns the line length, or raises `Malformed` if `limit` is exceeded.
+/// Returns the line length, or raises if `limit` is exceeded — and also when the peer closes
+/// before the terminator arrives: a blank line is a legitimate 0, EOF is not (B-02).
 pub fn read_line(mut r: Reader, mut out: std.bytes.Bytes, limit: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let total: u64 = 0
     while total < limit {
         if pending(r) == 0 {
             let got = fill(mut r)?
-            if got == 0 { return total }
+            if got == 0 { fail eof("connection closed mid-line") }
         }
         let avail = r.buf.view_of()[r.pos..]
         let nl = index_of(avail, 10)
