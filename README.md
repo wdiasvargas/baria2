@@ -72,7 +72,7 @@ for by hand.
 | 18 | 0.18.0 | Keep-alive and adaptive split, aria2 JSON-RPC subset, IPv6 + DHT6, ut_pex/endgame/rarest-first, streaming md5, friendly SIGINT, `--exec`, file allocation/disk cache, and the NNTP/NZB/yEnc MVP |
 | 19 | 0.19.0 | B-39: HTTP webseed (BEP 19 `url-list`) — a torrent with an empty swarm downloads from its mirrors, piece-verified, rate-limited, resumable |
 
-Working on macOS (arm64) and Linux x86-64-v3 with Blood `0.0.26`. The suite is green:
+Working on macOS (arm64) and Linux x86-64-v3 with Blood `0.0.29`. The suite is green:
 
 ```
 $ make test
@@ -108,7 +108,7 @@ It is safe to rerun: every step is skipped when it is already satisfied.
    that codename and installs `clang-18`/`lld-18` from there. If the archive's git is older than
    2.26 (Ubuntu 20.04 has 2.25) it adds `ppa:git-core/ppa`, since `blood pkg fetch` runs
    `git config --show-scope`. `--no-deps` turns this off and only prints the commands.
-4. `toolchain` — installs the pinned Blood 0.0.26 into `~/.blood` (skipped when present).
+4. `toolchain` — installs the pinned Blood 0.0.29 into `~/.blood` (skipped when present).
 5. `build` — `blood pkg fetch`, then `make` with the compiler it found.
 6. `install` — copies the binary to `~/.local/bin` (or `/usr/local/bin` when run as root), runs it
    once to verify it starts, and adds `~/.local/bin` to `~/.profile` plus `~/.zshrc` (zsh) or
@@ -132,7 +132,7 @@ Useful flags:
 ./install.sh --prefix "$HOME/bin" # anywhere writable
 ./install.sh --no-deps            # never touch system packages, only print the commands
 ./install.sh --no-path            # never edit your shell rc files
-./install.sh --refresh-toolchain  # reinstall Blood even if 0.0.26 is present
+./install.sh --refresh-toolchain  # reinstall Blood even if 0.0.29 is present
 ./install.sh --no-install         # build only, leave the binary in bin/
 ```
 
@@ -147,7 +147,7 @@ The same steps, done by hand:
 ```sh
 # 1. toolchain (pinned to the version this tree is tested against)
 curl -fsSLo /tmp/blood-install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-test -s /tmp/blood-install.sh && sh /tmp/blood-install.sh --version 0.0.26
+test -s /tmp/blood-install.sh && sh /tmp/blood-install.sh --version 0.0.29
 export PATH="$HOME/.blood/bin:$PATH"
 
 # 2. dependencies — package.lock carries a provenance receipt per entry, so a fresh
@@ -791,7 +791,7 @@ What is actually open is [`docs/backlog.md`](docs/backlog.md), each item with th
 put it there. At 0.19.1 that is: the two TLS items blocked inside the toolchain (B-06 session
 resumption, B-33 client certificates and an explicit insecure switch — `tls.ClientConfig` has
 neither field), BitTorrent encryption MSE/PE (no RC4 or DH in `std.crypto`), B-19 Windows (Blood
-0.0.26 ships a `windows-x86_64` archive, but both installers are POSIX shell scripts) and BEP 17
+0.0.29 ships a `windows-x86_64` archive, but both installers are POSIX shell scripts) and BEP 17
 `httpseeding`.
 
 ## Project layout

@@ -18,6 +18,20 @@ phase lands with tests that prove the behaviour end to end.
 
 ## [Unreleased]
 
+### Changed
+- Blood 0.0.29 (was 0.0.26): `blood pkg update` moved the five dependencies from
+  `5e39bf1df33b` to `e81cbcb1b714` and the lock now pins `refs/tags/v0.0.29`. `Grant` now needs
+  `source` (`package.blood` carries `source: .Blood`), and `blood rewrite --to 0.0.29 --from
+  0.0.26` reported 0 files to change (two notes for the new defaulted `tls.ClientConfig.groups`).
+  `http.Socket.*` and `tls.io.Handshake.*` now hold the `tls.Tls` service: `needs { tls.Tls }` is
+  threaded through `src/*.blood` (98 definitions in 14 files), `main` provides `tls.Unaudited`
+  beside `std.sys.Host`/`std.tasks.PoolTasks` (the root's own `needs` must not name a service it
+  provides), and `tls.io.Handshake.client`'s new `fails { tls.Error }` is mapped in `net.open`
+  (`OpenError.Certificate`) and `nntp.connect` (`oops(6, …)`). `blood check`, `make` and `make
+  docs-check` are clean; `blood lint` reports 255 advisories; the suite is
+  `passed: 883   failed: 0` on the new compiler. `ci.yml` (`BLOOD_VERSION` ×3), `install.sh`
+  (`BLOOD_PIN`), README, CONTRIBUTING and the project page pin 0.0.29 in the same commit.
+
 ### Fixed
 - A 0-byte body no longer aborts the process. `write_stream_state` and the three checkpoint
   blocks of the single-connection path computed `total - 1` (an unsigned trap) and

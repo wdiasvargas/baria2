@@ -160,7 +160,7 @@ fn set_bit(mut bits: Vec<u8>, piece: u64) {
 }
 
 /// Waits until the peer unchokes us, folding in its bitfield and any `have`.
-fn await_unchoke(mut w: baria2.peer.Wire, mut bits: Vec<u8>, deadline: u64, mut ex: Exchange, roster: std.sync.Shared<std.sync.Mutex<Roster>>) -> Result<(), baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn await_unchoke(mut w: baria2.peer.Wire, mut bits: Vec<u8>, deadline: u64, mut ex: Exchange, roster: std.sync.Shared<std.sync.Mutex<Roster>>) -> Result<(), baria2.peer.WireError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let rounds: u64 = 0
     while rounds < 200 {
         rounds += 1
@@ -301,7 +301,7 @@ fn sent_has(sent: Vec<(str, u16)>, host: str, port: u16) -> bool {
 }
 
 /// Our side of the BEP 10 handshake: "I understand ut_pex, message id 1".
-fn pex_hello(mut w: baria2.peer.Wire, deadline: u64) -> Result<(), baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn pex_hello(mut w: baria2.peer.Wire, deadline: u64) -> Result<(), baria2.peer.WireError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let hello = baria2.pex.handshake(UT_PEX_ID)
     baria2.peer.send(mut w, baria2.peer.ID_EXTENDED, hello.view_of(), deadline)
 }
@@ -356,7 +356,7 @@ fn pex_absorb(mut ex: Exchange, msg: baria2.peer.Msg, roster: std.sync.Shared<st
 /// B-13: waits a few seconds for a peer to name more of the swarm. A peer that only knows
 /// other peers is useless for pieces but priceless for the roster, so it is worth a short
 /// pause before the worker moves on. True when an address showed up.
-fn wait_for_roster(mut w: baria2.peer.Wire, mut ex: Exchange, roster: std.sync.Shared<std.sync.Mutex<Roster>>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn wait_for_roster(mut w: baria2.peer.Wire, mut ex: Exchange, roster: std.sync.Shared<std.sync.Mutex<Roster>>) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let rounds: u64 = 0
     while rounds < 3 {
         rounds += 1
@@ -373,7 +373,7 @@ fn wait_for_roster(mut w: baria2.peer.Wire, mut ex: Exchange, roster: std.sync.S
 
 /// Tells this peer about roster entries it has not seen yet — BEP 11 wants new names, not a
 /// repeat of the last message — and paces the next one.
-fn pex_announce(mut w: baria2.peer.Wire, mut ex: Exchange, roster: std.sync.Shared<std.sync.Mutex<Roster>>, peer_host: str, peer_port: u16, deadline: u64) -> Result<(), baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn pex_announce(mut w: baria2.peer.Wire, mut ex: Exchange, roster: std.sync.Shared<std.sync.Mutex<Roster>>, peer_host: str, peer_port: u16, deadline: u64) -> Result<(), baria2.peer.WireError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     ex.last_ns = std.sys.Clock.now()
     if !ex.enabled || ex.their_id == 0 { return .Ok(()) }
     let known: Vec<(str, u16)> = std.sync.Shared.with_mutex(roster, { r => {
@@ -555,7 +555,7 @@ pub fn done_count(shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>) 
 }
 
 /// Downloads one piece from a peer, pipelining a few block requests.
-fn fetch_piece(mut w: baria2.peer.Wire, meta: baria2.torrent.Meta, index: u64, deadline: u64, dl1: Option<baria2.limit.Gate>, dl2: Option<baria2.limit.Gate>, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, mut ex: Exchange, roster: std.sync.Shared<std.sync.Mutex<Roster>>) -> Result<Vec<u8>, baria2.peer.WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+fn fetch_piece(mut w: baria2.peer.Wire, meta: baria2.torrent.Meta, index: u64, deadline: u64, dl1: Option<baria2.limit.Gate>, dl2: Option<baria2.limit.Gate>, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, mut ex: Exchange, roster: std.sync.Shared<std.sync.Mutex<Roster>>) -> Result<Vec<u8>, baria2.peer.WireError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let len = baria2.torrent.piece_len(meta, index)
     if len == 0 { return .Ok(Vec.new()) }
     let data = Vec.filled(len, 0u8)
@@ -611,7 +611,7 @@ fn fetch_piece(mut w: baria2.peer.Wire, meta: baria2.torrent.Meta, index: u64, d
 }
 
 /// B-13: cancels the block requests still outstanding for one piece.
-fn cancel_outstanding(mut w: baria2.peer.Wire, index: u64, next_block: u64, in_flight: u64, len: u64, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn cancel_outstanding(mut w: baria2.peer.Wire, index: u64, next_block: u64, in_flight: u64, len: u64, deadline: u64) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if in_flight == 0 || in_flight > next_block { return () }
     let first = next_block - in_flight
     let b = first
@@ -639,7 +639,7 @@ fn finished_count(h: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
 /// One connection: interested, `ut_pex`, unchoke, then claim and download pieces until this
 /// peer has nothing left that we want. Everything a connection owns is deferred here, so
 /// leaving early is the same path as finishing.
-fn work_peer(ctx: Ctx, move w: baria2.peer.Wire, host: str, port: u16, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, avail: std.sync.Shared<std.sync.Mutex<baria2.pieces.Avail>>, roster: std.sync.Shared<std.sync.Mutex<Roster>>, dl1: Option<baria2.limit.Gate>, dl2: Option<baria2.limit.Gate>) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn work_peer(ctx: Ctx, move w: baria2.peer.Wire, host: str, port: u16, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, avail: std.sync.Shared<std.sync.Mutex<baria2.pieces.Avail>>, roster: std.sync.Shared<std.sync.Mutex<Roster>>, dl1: Option<baria2.limit.Gate>, dl2: Option<baria2.limit.Gate>) -> () needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     baria2.progress.conn_open(counters)
     defer baria2.progress.conn_close(counters)
     defer baria2.peer.close(move w)
@@ -761,7 +761,7 @@ fn work_peer(ctx: Ctx, move w: baria2.peer.Wire, host: str, port: u16, shared: s
 /// One worker: dial the next peer the roster has, download from it, then move on. The roster
 /// keeps growing — the tracker's answer is only the start, and `ut_pex` adds peers while the
 /// download runs — so a free worker always has somewhere to go until the swarm is drained.
-pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, finished: std.sync.Shared<std.sync.Mutex<u64>>, roster: std.sync.Shared<std.sync.Mutex<Roster>>, avail: std.sync.Shared<std.sync.Mutex<baria2.pieces.Avail>>, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, finished: std.sync.Shared<std.sync.Mutex<u64>>, roster: std.sync.Shared<std.sync.Mutex<Roster>>, avail: std.sync.Shared<std.sync.Mutex<baria2.pieces.Avail>>, limits: baria2.limit.Limits) -> () needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     defer worker_finished_later(finished)
     let dl1 = baria2.limit.take(limits.dl_overall)
     let dl2 = baria2.limit.take(limits.dl_local)
@@ -790,7 +790,7 @@ pub fn peer_worker(ctx: Ctx, shared: std.sync.Shared<std.sync.Mutex<baria2.piece
 /// the mirror for that piece's byte range over HTTP; the piece is written only after its
 /// SHA-1 matches, so a mirror can never corrupt the payload silently. A piece this mirror
 /// fails three times is left to the swarm instead of being retried forever.
-fn webseed_worker(ctx: WsCtx, url: str, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, finished: std.sync.Shared<std.sync.Mutex<u64>>, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn webseed_worker(ctx: WsCtx, url: str, shared: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, finished: std.sync.Shared<std.sync.Mutex<u64>>, limits: baria2.limit.Limits) -> () needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     defer worker_finished_later(finished)
     let dl1 = baria2.limit.take(limits.dl_overall)
     let dl2 = baria2.limit.take(limits.dl_local)
@@ -858,7 +858,7 @@ fn webseed_worker(ctx: WsCtx, url: str, shared: std.sync.Shared<std.sync.Mutex<b
 }
 
 /// Reads the `.torrent` bytes from a local path or an http(s) URL.
-pub fn load_torrent(source: str, policy: baria2.net.TlsPolicy) -> Result<Vec<u8>, EngineError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn load_torrent(source: str, policy: baria2.net.TlsPolicy) -> Result<Vec<u8>, EngineError> needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     if source.starts_with("http://") || source.starts_with("https://") {
         let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(source)?) } catch { _ => .Err(()) }
         let url = match parsed {
@@ -895,7 +895,7 @@ pub fn load_torrent(source: str, policy: baria2.net.TlsPolicy) -> Result<Vec<u8>
 }
 
 /// End-to-end: load the metainfo, announce, run one worker per peer, report.
-pub fn run(source: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+pub fn run(source: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     // B-39: BEP 19 lets `url-list` entries be relative to the URL the `.torrent` came from.
     // A URL source is that base; a local `.torrent` has none, and its relative entries are
     // dropped by `baria2.webseed.entries`.
@@ -905,7 +905,7 @@ pub fn run(source: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) ->
 
 /// B-39: the entry point for a `.torrent` that was itself downloaded from `base` (the
 /// `--follow-torrent` path), so a relative `url-list` still resolves.
-pub fn run_with_base(source: str, base: Option<str>, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+pub fn run_with_base(source: str, base: Option<str>, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     // B-32: a .torrent URL is a URL too, so --disable-ipv6 refuses an IPv6 literal here with
     // the same exit code a normal download would use.
     if cfg.disable_ipv6 && baria2.download.v6_literal_url(source.clone()) {
@@ -931,7 +931,7 @@ pub fn run_with_base(source: str, base: Option<str>, cfg: baria2.cli.Config, pol
 }
 
 /// Everything after metainfo is known: announce, dial peers, verify pieces.
-pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+pub fn run_meta(move meta: baria2.torrent.Meta, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     // B-16: --allow-torrent-over-socks tunnels every peer connection through the proxy. SOCKS5
     // carries TCP only (there is no UDP ASSOCIATE here), so a tunneled run is TCP-only: the
     // DHT and any udp:// tracker stay off instead of leaking onto the direct network.
@@ -1313,7 +1313,7 @@ fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.
 
 /// Resolves a magnet link: discover peers (trackers, then DHT), pull the info dictionary
 /// from the first peer that serves it, verify it, then run the normal engine.
-pub fn run_magnet(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+pub fn run_magnet(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     let link = match baria2.magnet.parse(text.clone()) {
         .Ok(l) => l,
         .Err(e) => {
@@ -1531,7 +1531,7 @@ fn look_up_dht(move d: baria2.dht.Dht, info_hash: [u8; 20], bootstrap: Option<st
 /// Metadata from the first peer that answers: several peers are tried at once, since a
 /// magnet often lists peers that are dead, choked, or do not speak ut_metadata. The raw
 /// info dictionary is returned with the parsed metainfo so it can be re-published verbatim.
-fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 20], peer_id: [u8; 20], move trackers: Vec<str>, quiet: bool, ipv6: bool, rules: baria2.proxy.Rules) -> Result<(baria2.torrent.Meta, Vec<u8>), baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 20], peer_id: [u8; 20], move trackers: Vec<str>, quiet: bool, ipv6: bool, rules: baria2.proxy.Rules) -> Result<(baria2.torrent.Meta, Vec<u8>), baria2.metadata.MetaError> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let slot = std.sync.Shared.new_mutex<Option<Vec<u8>>>(Option.None)
     let last = std.sync.Shared.new_mutex<str>("no peer served the metadata")
     // Magnet peers are frequently behind NAT, so try them in waves instead of one by one.
@@ -1598,7 +1598,7 @@ fn fetch_metadata(peers: Vec<baria2.tracker.Peer>, limit: u64, info_hash: [u8; 2
 }
 
 /// One peer: connect, download the info dictionary, hang up.
-fn metadata_from(peer: baria2.tracker.Peer, info_hash: [u8; 20], peer_id: [u8; 20], allow_v6: bool, rules: baria2.proxy.Rules) -> Result<Vec<u8>, baria2.metadata.MetaError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn metadata_from(peer: baria2.tracker.Peer, info_hash: [u8; 20], peer_id: [u8; 20], allow_v6: bool, rules: baria2.proxy.Rules) -> Result<Vec<u8>, baria2.metadata.MetaError> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let route = baria2.proxy.torrent_route(rules, peer.host.clone())
     let connected = baria2.peer.connect(peer.host, peer.port, info_hash, peer_id, allow_v6, route)
     let w = match connected {
@@ -1612,7 +1612,7 @@ fn metadata_from(peer: baria2.tracker.Peer, info_hash: [u8; 20], peer_id: [u8; 2
 
 
 /// Trackers first; when none answer (or a magnet carried none), ask the DHT.
-fn discover_peers(meta: baria2.torrent.Meta, peer_id: [u8; 20], cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, listen_port: u16) -> Vec<baria2.tracker.Peer> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn discover_peers(meta: baria2.torrent.Meta, peer_id: [u8; 20], cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, listen_port: u16) -> Vec<baria2.tracker.Peer> needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let peers: Vec<baria2.tracker.Peer> = Vec.new()
     if meta.trackers.len() > 0 {
         let found = baria2.tracker.discover(meta.trackers.clone(), meta.info_hash, peer_id, listen_port, meta.info.total_length, policy)

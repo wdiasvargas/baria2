@@ -66,7 +66,7 @@ pub fn fetch(
     ua: str,
     creds: Option<baria2.auth.Credentials>,
     retry: baria2.worker.Retry,
-) -> Result<Vec<u8>, FetchError> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> Result<Vec<u8>, FetchError> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     if len == 0 { return .Ok(Vec.new()) }
     let parsed_url: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(url_text)?) } catch { _ => .Err(()) }
     let u = match parsed_url {

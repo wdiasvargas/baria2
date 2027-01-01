@@ -55,7 +55,7 @@ fn put_be32(mut out: std.bytes.Bytes, v: u64) {
 }
 
 /// Reads exactly `n` bytes or fails.
-fn read_n(mut w: Wire, n: u64, deadline: u64) -> Result<std.bytes.Bytes, WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn read_n(mut w: Wire, n: u64, deadline: u64) -> Result<std.bytes.Bytes, WireError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let out = std.bytes.Bytes.with_capacity(n)
     while out.len() < n {
         let room = n - out.len()
@@ -79,7 +79,7 @@ fn read_n(mut w: Wire, n: u64, deadline: u64) -> Result<std.bytes.Bytes, WireErr
 /// what `--allow-torrent-over-socks` buys: Tor builds a fresh circuit for each peer connection,
 /// so a wide swarm is slow (and expensive for the network). A proxy carries TCP only, which is
 /// why DHT/udp trackers are switched off for that run rather than tunneled.
-pub fn connect(host: str, port: u16, info_hash: [u8; 20], peer_id: [u8; 20], allow_v6: bool, proxy: Option<baria2.socks.Proxy>) -> Result<Wire, WireError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn connect(host: str, port: u16, info_hash: [u8; 20], peer_id: [u8; 20], allow_v6: bool, proxy: Option<baria2.socks.Proxy>) -> Result<Wire, WireError> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // BitTorrent peers keep an unbounded connect: `--connect-timeout` is an HTTP knob (B-23).
     let dialed: Result<std.os.Fd, ()> = match proxy.clone() {
         .Some(p) => match baria2.socks.connect(p, host.clone(), port, 0) {
@@ -139,12 +139,12 @@ pub fn connect(host: str, port: u16, info_hash: [u8; 20], peer_id: [u8; 20], all
     .Ok(w)
 }
 
-pub fn close(move w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn close(move w: Wire) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     http.Socket.close(move w.sock)
 }
 
 /// One message; a keep-alive (zero length) is returned as id 255 with an empty body.
-pub fn recv(mut w: Wire, deadline: u64) -> Result<Msg, WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn recv(mut w: Wire, deadline: u64) -> Result<Msg, WireError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let head = read_n(mut w, 4, deadline)?
     let len = be32(head.view_of())
     let empty = std.bytes.Bytes.with_capacity(0)
@@ -158,7 +158,7 @@ pub fn recv(mut w: Wire, deadline: u64) -> Result<Msg, WireError> needs { std.sy
     .Ok(Msg { id: view[0], body })
 }
 
-pub fn send(mut w: Wire, id: u8, payload: [u8], deadline: u64) -> Result<(), WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn send(mut w: Wire, id: u8, payload: [u8], deadline: u64) -> Result<(), WireError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let frame = std.bytes.Bytes.with_capacity(payload.len() + 5)
     put_be32(mut frame, payload.len() + 1)
     frame.push_byte(id)
@@ -206,7 +206,7 @@ pub fn has_piece(bitfield: std.bytes.Bytes, piece: u64) -> bool {
 
 /// Server side of the handshake: read the peer's greeting, check it is for our torrent,
 /// and answer with ours.
-pub fn accept(move fd: std.os.Fd, info_hash: [u8; 20], peer_id: [u8; 20]) -> Result<Wire, WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn accept(move fd: std.os.Fd, info_hash: [u8; 20], peer_id: [u8; 20]) -> Result<Wire, WireError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let wrapped: Result<http.Socket, ()> = try { .Ok(http.Socket.from_fd(move fd)?) } catch { _ => .Err(()) }
     let sock = match wrapped {
         .Ok(s) => s,

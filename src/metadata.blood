@@ -47,7 +47,7 @@ fn dict_at(data: std.bytes.Bytes, from: u64) -> Option<(baria2.bencode.Doc, u64)
 }
 
 /// Downloads the info dictionary for `info_hash` from a peer and verifies it.
-pub fn fetch(mut w: baria2.peer.Wire, info_hash: [u8; 20], timeout_ms: u64) -> Result<Vec<u8>, MetaError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn fetch(mut w: baria2.peer.Wire, info_hash: [u8; 20], timeout_ms: u64) -> Result<Vec<u8>, MetaError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
 
     let hello = handshake_payload()

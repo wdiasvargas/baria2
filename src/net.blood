@@ -119,7 +119,7 @@ fn compact(mut r: Reader) {
 }
 
 /// One read from the socket onto the buffer. Returns 0 at EOF.
-pub fn fill(mut r: Reader) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+pub fn fill(mut r: Reader) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     if pending(r) > 0 { return pending(r) }
     r.pos = 0
     r.buf.clear()
@@ -138,7 +138,7 @@ pub fn fill(mut r: Reader) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clo
 /// Reads one CRLF/LF-terminated line (without the terminator) into `out`.
 /// Returns the line length, or raises if `limit` is exceeded — and also when the peer closes
 /// before the terminator arrives: a blank line is a legitimate 0, EOF is not (B-02).
-pub fn read_line(mut r: Reader, mut out: std.bytes.Bytes, limit: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+pub fn read_line(mut r: Reader, mut out: std.bytes.Bytes, limit: u64) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let total: u64 = 0
     while total < limit {
         if pending(r) == 0 {
@@ -165,7 +165,7 @@ pub fn read_line(mut r: Reader, mut out: std.bytes.Bytes, limit: u64) -> u64 nee
 
 /// Reads the response head (status line + headers) and leaves any body bytes already
 /// received in the reader's buffer, untouched.
-pub fn read_head_bytes(mut r: Reader, limit: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+pub fn read_head_bytes(mut r: Reader, limit: u64) -> std.bytes.Bytes needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let head = std.bytes.Bytes.with_capacity(1024)
     while head.len() < limit {
         if pending(r) == 0 {
@@ -222,7 +222,7 @@ fn index_of(b: [u8], needle: u8) -> u64 {
 }
 
 /// Body read: drain what the head already buffered, then read from the socket.
-pub fn read_into(mut r: Reader, mut out: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+pub fn read_into(mut r: Reader, mut out: std.bytes.Bytes, max: u64) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let have = pending(r)
     if have > 0 {
         let take = std.num.min(have, max)
@@ -242,7 +242,7 @@ pub fn read_into(mut r: Reader, mut out: std.bytes.Bytes, max: u64) -> u64 needs
 }
 
 /// Writes the whole request; a TLS record flush failure is reported as an I/O error.
-pub fn write_all(mut sock: http.Socket, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+pub fn write_all(mut sock: http.Socket, bytes: [u8]) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let step: Result<(), std.sys.IoError> = try { .Ok(http.Socket.write_all(mut sock, bytes, NO_DEADLINE)?) } catch {
         std.sys.IoError { .. } => .Err(eof("socket write failed")),
         _ => .Err(eof("TLS write failed")),
@@ -254,7 +254,7 @@ pub fn write_all(mut sock: http.Socket, bytes: [u8]) needs { std.sys.Net, std.sy
 }
 
 /// Closes the socket a reader owns (consumes the reader).
-pub fn close_reader(move r: Reader) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn close_reader(move r: Reader) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     http.Socket.close(move r.sock)
 }
 
@@ -274,7 +274,7 @@ pub fn reader_pending(r: Reader) -> u64 {
 }
 
 /// Closes a socket held for keep-alive reuse, if there is one. The last thing a worker does.
-pub fn close_optional(move c: Option<http.Socket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn close_optional(move c: Option<http.Socket>) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match move c {
         .Some(s) => http.Socket.close(move s),
         .None => {}
@@ -309,7 +309,7 @@ pub enum OpenError {
 
 /// Dials `u` and, for `https`, completes a TLS 1.3 handshake, returning a buffered socket
 /// that the HTTP layer drives exactly like a plain one.
-pub fn open(u: baria2.url.Url, policy: TlsPolicy) -> Result<http.Socket, OpenError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn open(u: baria2.url.Url, policy: TlsPolicy) -> Result<http.Socket, OpenError> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // B-34: the proxy is chosen per request, from this request's host and scheme, so every
     // redirect hop is judged on its own target instead of inheriting the first URL's transport.
     let route = baria2.proxy.select(policy.proxies, u.host.clone(), u.secure)
@@ -399,7 +399,15 @@ pub fn open(u: baria2.url.Url, policy: TlsPolicy) -> Result<http.Socket, OpenErr
     let alpn = Vec.new()
     alpn.push("http/1.1".clone())
     let cfg = tls.ClientConfig { server_name: name, roots: rooted, alpn, sig_schemes: Vec.new() }
-    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, now_ns / 1000000, 30000)
+    let started: Result<tls.io.Handshake, OpenError> = try {
+        .Ok(tls.io.Handshake.client(move cfg, move fd, seed, now_ts, now_ns / 1000000, 30000)?)
+    } catch {
+        e => .Err(OpenError.Certificate { why: "${e}" }),
+    }
+    let hs = match started {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
     let deadline = http.read_deadline(now_ns, 30000)
 
     let secured: Result<http.Socket, OpenError> = try { .Ok(http.Socket.handshake(move hs, deadline)?) } catch {

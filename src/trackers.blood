@@ -51,7 +51,7 @@ fn cache_path() -> Option<str> needs { std.sys.Env } {
 }
 
 /// Downloads the list body as UTF-8 text.
-fn fetch_text(url_text: str, policy: baria2.net.TlsPolicy) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn fetch_text(url_text: str, policy: baria2.net.TlsPolicy) -> Option<str> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(url_text)?) } catch { _ => .Err(()) }
     let url = match parsed {
         .Ok(u) => u,
@@ -140,7 +140,7 @@ fn write_cache(path: str, text: str) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 /// The default tracker set: cache first, list download second, stale cache as a last resort.
-pub fn load(cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Env, std.tasks.Tasks } {
+pub fn load(cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> Vec<str> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Env, std.tasks.Tasks } {
     if !cfg.default_trackers { return Vec.new() }
     let source = cfg.tracker_list.clone() ?? LIST_URL
 

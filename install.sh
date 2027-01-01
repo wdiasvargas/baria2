@@ -24,7 +24,7 @@
 set -eu
 
 PROG=baria2
-BLOOD_PIN=0.0.26
+BLOOD_PIN=0.0.29
 INSTALLER_URL=https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
 MIN_CLANG=16
 REPO_SLUG=wdiasvargas/baria2
@@ -40,7 +40,7 @@ usage: ./install.sh [options]
 
   --prefix DIR         install the binary into DIR/bin        (default: ~/.local, or /usr/local as root)
   --system             shorthand for --prefix /usr/local (needs root)
-  --blood-version VER  Blood toolchain version to install     (default: 0.0.25, the pin)
+  --blood-version VER  Blood toolchain version to install     (default: 0.0.29, the pin)
   --refresh-toolchain  reinstall even when that version is already present
   --no-install         build only; do not copy the binary
   --no-deps            do not install missing system packages; only print the commands

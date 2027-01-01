@@ -536,11 +536,11 @@ fn deadline(read_ms: u64) -> u64 needs { std.sys.Clock } {
     http.read_deadline(std.sys.Clock.now(), read_ms)
 }
 
-fn close_client(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn close_client(move c: Client) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     http.Socket.close(move c.sock)
 }
 
-fn write_line(mut c: Client, text: str) -> Result<(), NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn write_line(mut c: Client, text: str) -> Result<(), NntpError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let written: Result<(), NntpError> = try {
         .Ok(http.Socket.write_all(mut c.sock, text.clone(), deadline(c.read_ms))?)
     } catch {
@@ -552,7 +552,7 @@ fn write_line(mut c: Client, text: str) -> Result<(), NntpError> needs { std.sys
 
 /// Reads one CRLF/LF-terminated line. `None` at EOF is an error for the protocol: a provider
 /// that answers a command with nothing is a broken connection, not an empty response.
-fn read_line(mut c: Client) -> Result<str, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn read_line(mut c: Client) -> Result<str, NntpError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let got: Result<Option<Vec<u8>>, NntpError> = try {
         .Ok(http.Socket.read_line(mut c.sock, LINE_LIMIT, deadline(c.read_ms))?)
     } catch {
@@ -572,7 +572,7 @@ fn read_line(mut c: Client) -> Result<str, NntpError> needs { std.sys.Net, std.s
     }
 }
 
-fn read_bytes_line(mut c: Client) -> Result<Option<Vec<u8>>, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn read_bytes_line(mut c: Client) -> Result<Option<Vec<u8>>, NntpError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let got: Result<Option<Vec<u8>>, NntpError> = try {
         .Ok(http.Socket.read_line(mut c.sock, LINE_LIMIT, deadline(c.read_ms))?)
     } catch {
@@ -655,7 +655,7 @@ fn plain_send(fd: std.os.Fd, text: str) -> Result<(), NntpError> needs { std.sys
 /// what providers serve on 119): in that mode the greeting and the 382 arrive in the clear
 /// on the same socket, which then becomes the TLS record layer. The socket is a plain
 /// `http.Socket` either way; NNTP never sends ALPN, so the handshake offers no protocol name.
-pub fn connect(host: str, port: u16, policy: baria2.net.TlsPolicy, starttls: bool) -> Result<Client, NntpError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+pub fn connect(host: str, port: u16, policy: baria2.net.TlsPolicy, starttls: bool) -> Result<Client, NntpError> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
     let dialed: Result<std.os.Fd, NntpError> = try {
         .Ok(baria2.net.dial(host.clone(), port, policy.connect_ms, policy.ipv6)?)
     } catch {
@@ -750,7 +750,15 @@ pub fn connect(host: str, port: u16, policy: baria2.net.TlsPolicy, starttls: boo
     // No ALPN and no HTTP: a news server must not negotiate a web protocol.
     let alpn: Vec<str> = Vec.new()
     let cfg = tls.ClientConfig { server_name: parsed_name, roots: rooted, alpn, sig_schemes: Vec.new() }
-    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, now_ns / 1000000, 30000)
+    let started: Result<tls.io.Handshake, NntpError> = try {
+        .Ok(tls.io.Handshake.client(move cfg, move fd, seed, now_ts, now_ns / 1000000, 30000)?)
+    } catch {
+        e => .Err(oops(6, "NNTP: TLS start failed: ${e}")),
+    }
+    let hs = match started {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
     let secured: Result<http.Socket, NntpError> = try {
         .Ok(http.Socket.handshake(move hs, http.read_deadline(now_ns, 30000))?)
     } catch {
@@ -783,7 +791,7 @@ pub fn connect(host: str, port: u16, policy: baria2.net.TlsPolicy, starttls: boo
 
 /// RFC 4643 AUTHINFO. A server that answers USER with 281 is already satisfied; 381 is
 /// the challenge, then PASS must end in 281.
-pub fn auth(mut c: Client, user: str, pass: str) -> Result<(), NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn auth(mut c: Client, user: str, pass: str) -> Result<(), NntpError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if user.len() == 0 { return .Ok(()) }
     write_line(mut c, "AUTHINFO USER ${user}\r\n")?
     let answer = read_line(mut c)?
@@ -802,7 +810,7 @@ pub fn auth(mut c: Client, user: str, pass: str) -> Result<(), NntpError> needs 
 
 /// Reads one `BODY` status line and classifies it: 222 carries an article, 430 says the
 /// provider does not have it, anything else is a protocol error.
-fn read_status(mut c: Client, id: str) -> Result<u64, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn read_status(mut c: Client, id: str) -> Result<u64, NntpError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let status = read_line(mut c)?
     let code = status_code(status.clone())
     if code == 222 { return .Ok(222) }
@@ -812,14 +820,14 @@ fn read_status(mut c: Client, id: str) -> Result<u64, NntpError> needs { std.sys
 
 /// `BODY <message-id>`: send the command and read only its status line. Kept apart from the
 /// article body so pipelining can write N commands first and then read N replies in order.
-fn body_status(mut c: Client, id: str) -> Result<u64, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn body_status(mut c: Client, id: str) -> Result<u64, NntpError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     write_line(mut c, "BODY ${id}\r\n")?
     read_status(mut c, id.clone())
 }
 
 /// The article lines between a 222 and the terminating `"."`, dot-unstuffed here because
 /// the transport adds a leading dot to any line that starts with one.
-fn body_lines(mut c: Client, id: str) -> Result<Article, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn body_lines(mut c: Client, id: str) -> Result<Article, NntpError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let lines = Vec.new()
     while true {
         let got = read_bytes_line(mut c)?
@@ -838,7 +846,7 @@ fn body_lines(mut c: Client, id: str) -> Result<Article, NntpError> needs { std.
 
 /// `BODY <message-id>` by Message-ID. 222 carries the article, 430 says the provider does not
 /// have it; every other status is a protocol error.
-pub fn body(mut c: Client, id: str) -> Result<Article, NntpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn body(mut c: Client, id: str) -> Result<Article, NntpError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let code = body_status(mut c, id.clone())?
     if code == 430 { return .Err(oops(3, "NNTP: article ${id} is missing (430)")) }
     body_lines(mut c, id.clone())
@@ -1030,7 +1038,7 @@ fn no_outcomes() -> Vec<UnitOutcome> {
 
 /// Connect and authenticate to one provider. The single place a worker opens a connection,
 /// so STARTTLS and AUTHINFO are exercised identically on every path.
-fn open_provider(prov: Provider, pool: Pool, policy: baria2.net.TlsPolicy) -> Result<Client, NntpError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+fn open_provider(prov: Provider, pool: Pool, policy: baria2.net.TlsPolicy) -> Result<Client, NntpError> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
     let made = connect(prov.host.clone(), prov.port, policy.clone(), pool.starttls)
     let opened = match made {
         .Ok(c) => c,
@@ -1057,7 +1065,7 @@ fn attempt_once(
     policy: baria2.net.TlsPolicy,
     article_id: str,
     want: u64,
-) -> (Option<Client>, Result<Vec<u8>, NntpError>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+) -> (Option<Client>, Result<Vec<u8>, NntpError>) needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
     // A held client is only reusable against the provider it authenticated to; one that
     // belongs elsewhere is closed rather than pointed at a foreign server.
     if p == held_idx {
@@ -1080,7 +1088,7 @@ fn attempt_once(
 
 /// One `BODY` on a live connection, then the yEnc check. The connection is kept when the
 /// failure is about the article (430, a yEnc mismatch) and dropped when it is the socket.
-fn article_over(move c: Client, article_id: str, want: u64) -> (Option<Client>, Result<Vec<u8>, NntpError>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn article_over(move c: Client, article_id: str, want: u64) -> (Option<Client>, Result<Vec<u8>, NntpError>) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let got = body(mut c, article_id.clone())
     match got {
         .Ok(article) => {
@@ -1116,7 +1124,7 @@ fn sequential_unit(
     unit: Unit,
     retry: baria2.worker.Retry,
     conn: u64,
-) -> (Option<Client>, u64, Option<(u16, str)>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> (Option<Client>, u64, Option<(u16, str)>) needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let client = held
     let client_idx = held_idx
     let nprov = pool.providers.len()
@@ -1196,7 +1204,7 @@ fn sequential_unit(
 /// order, which is the order the provider answers them. A 430 is a complete answer and keeps
 /// the stream in sync; a broken stream marks every unread unit as failed so the caller can
 /// retry them elsewhere instead of trusting the remaining replies.
-fn pipeline_round(move c: Client, units: Vec<Unit>) -> (Option<Client>, Vec<UnitOutcome>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn pipeline_round(move c: Client, units: Vec<Unit>) -> (Option<Client>, Vec<UnitOutcome>) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let outcomes = Vec.new()
     let sent = true
     let i: u64 = 0
@@ -1270,7 +1278,7 @@ fn ensure_client(
     held_idx: u64,
     pool: Pool,
     policy: baria2.net.TlsPolicy,
-) -> (Option<Client>, u64, Option<NntpError>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+) -> (Option<Client>, u64, Option<NntpError>) needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
     match held {
         .Some(c) => (Option.Some(c), held_idx, Option.None),
         .None => {
@@ -1312,7 +1320,7 @@ fn worker(
     id: u64,
     nseg: u64,
     retry: baria2.worker.Retry,
-) -> () needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> () needs { tls.Tls, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let fd_open: Result<std.os.Fd, NntpError> = try {
         .Ok(std.sys.Fs.open(part.clone(), std.sys.OpenHow.ReadWrite)?)
     } catch { _ => .Err(oops(9, "cannot open ${part} for writing")) }
@@ -1476,7 +1484,7 @@ fn worker(
 /// One NZB file: plan one segment per article at its cumulative byte offset (an article is
 /// already a fixed work unit), resume from the sidecar when `-c` finds one, run the fixed
 /// connection pool, then rename the `.part` into place.
-fn download_file(file: NzbFile, index: u64, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, pool: Pool) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } {
+fn download_file(file: NzbFile, index: u64, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, pool: Pool) -> u16 needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } {
     let segments = Vec.new()
     let offset: u64 = 0
     let i: u64 = 0
@@ -1745,7 +1753,7 @@ fn split_host_port(authority: str, fallback: u16) -> Result<(str, u16), str> {
 /// Fetches an NZB over HTTP(S) with the project's own plumbing: proxy selection per scheme,
 /// `--http-user`/`--http-passwd` (and `.netrc`), `--header`, the User-Agent, `--max-tries`
 /// and the CA policy all come from the same path a payload download uses.
-fn fetch_nzb(source: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> Result<Vec<u8>, NntpError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn fetch_nzb(source: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> Result<Vec<u8>, NntpError> needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(source.clone())?) } catch { _ => .Err(()) }
     let u = match parsed {
         .Ok(v) => v,
@@ -1851,7 +1859,7 @@ fn resolve_pool(cfg: baria2.cli.Config) -> Result<Pool, str> needs { std.sys.Env
 
 /// Runs an NZB: fetch it (a path, or an http(s) URL through the HTTP plumbing), then one pool
 /// per file, files in NZB order, over the provider list in order.
-pub fn run(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } {
+pub fn run(cfg: baria2.cli.Config) -> u16 needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } {
     let source = match cfg.nzb_file.clone() {
         .Some(v) => v,
         .None => if cfg.urls.len() > 0 { cfg.urls[0].clone() } else { "".clone() },

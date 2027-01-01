@@ -81,7 +81,7 @@ pub fn open_conn(u: baria2.url.Url, policy: baria2.net.TlsPolicy) -> Result<std.
 }
 
 /// One HTTP request, mapping transport errors to the exit codes used everywhere else.
-fn fetch_one(move u: baria2.url.Url, method: str, full: Vec<(str, str)>, policy: baria2.net.TlsPolicy) -> Result<baria2.http.Reply, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn fetch_one(move u: baria2.url.Url, method: str, full: Vec<(str, str)>, policy: baria2.net.TlsPolicy) -> Result<baria2.http.Reply, Failure> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let got: Result<baria2.http.Reply, Failure> = try { .Ok(baria2.http.fetch(u.clone(), method, full, 10, policy)?) } catch {
         std.sys.IoError { .. } => .Err(failure(7, "connection failed while fetching")),
         std.Malformed { .. } => .Err(failure(3, "malformed response/redirect on ${method} ${u.text}")),
@@ -105,12 +105,12 @@ pub fn fetch(
     policy: baria2.net.TlsPolicy,
     creds: Option<baria2.auth.Credentials>,
     retry: Retry,
-) -> Result<baria2.http.Reply, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> Result<baria2.http.Reply, Failure> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let full = baria2.http.with_user_agent(headers, extra, ua)
     do_fetch(u, method, full, policy, creds, retry)
 }
 
-fn do_fetch(move u: baria2.url.Url, method: str, full: Vec<(str, str)>, policy: baria2.net.TlsPolicy, creds: Option<baria2.auth.Credentials>, retry: Retry) -> Result<baria2.http.Reply, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn do_fetch(move u: baria2.url.Url, method: str, full: Vec<(str, str)>, policy: baria2.net.TlsPolicy, creds: Option<baria2.auth.Credentials>, retry: Retry) -> Result<baria2.http.Reply, Failure> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let attempt: u64 = 0
     let last: Failure = failure(7, "connection failed while fetching")
     // B-23: `--max-tries` counts attempts, and a parsed value is always at least one.
@@ -179,7 +179,7 @@ fn fetch_reusing(
     creds: Option<baria2.auth.Credentials>,
     retry: Retry,
     move hint: Option<http.Socket>,
-) -> Result<baria2.http.Reply, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> Result<baria2.http.Reply, Failure> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // The policy is consumed by the fresh-connection path, so take the read budget first.
     let read_ms = policy.read_ms
     match move hint {
@@ -212,7 +212,7 @@ pub fn probe(
     creds: Option<baria2.auth.Credentials>,
     retry: Retry,
     if_modified_since: Option<str>,
-) -> Result<Meta, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> Result<Meta, Failure> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let head_extra: Vec<(str, str)> = Vec.new()
     // B-24: --conditional-get asks about the file we already have; a 304 comes back here with
     // no length and no ranges, and the caller turns it into a success without transferring.
@@ -351,7 +351,7 @@ pub fn download_segment(
     creds: Option<baria2.auth.Credentials>,
     retry: Retry,
     move pool: Option<http.Socket>,
-) -> SegOut needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> SegOut needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     defer baria2.limit.drop_opt(move dl1)
     defer baria2.limit.drop_opt(move dl2)
     let want = baria2.segment.len(s)
@@ -450,7 +450,7 @@ fn transfer_range(
     creds: Option<baria2.auth.Credentials>,
     retry: Retry,
     move hint: Option<http.Socket>,
-) -> SegOut needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> SegOut needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let extra = Vec.new()
     extra.push(("Range".clone(), "bytes=${from}-${end}".clone()))
     let full = baria2.http.with_user_agent(headers.clone(), extra, ua.clone())
@@ -551,7 +551,7 @@ fn transfer_range(
 }
 
 /// Single-connection streaming path: used when ranges or the length are unavailable.
-pub fn download_stream(part: str, u: baria2.url.Url, start_at: u64, total: Option<u64>, id: u64, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, policy: baria2.net.TlsPolicy, move dl1: Option<baria2.limit.Gate>, move dl2: Option<baria2.limit.Gate>, headers: Vec<(str, str)>, ua: str, creds: Option<baria2.auth.Credentials>, retry: Retry) -> Result<u64, Failure> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn download_stream(part: str, u: baria2.url.Url, start_at: u64, total: Option<u64>, id: u64, counters: std.sync.Shared<std.sync.Mutex<baria2.progress.Counters>>, policy: baria2.net.TlsPolicy, move dl1: Option<baria2.limit.Gate>, move dl2: Option<baria2.limit.Gate>, headers: Vec<(str, str)>, ua: str, creds: Option<baria2.auth.Credentials>, retry: Retry) -> Result<u64, Failure> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     defer baria2.limit.drop_opt(move dl1)
     defer baria2.limit.drop_opt(move dl2)
     // B-20: the single-connection path still reports its own row, so a `--log` reader sees the

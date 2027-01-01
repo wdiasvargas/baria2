@@ -237,7 +237,7 @@ pub fn request_head_length(method: str, target: str, host: str, extra: Vec<(str,
 
 /// Sends one request on `c` and parses the response head. `read_ms` is the per-read deadline the
 /// response reader will apply (B-23: `--timeout`, 0 = none).
-pub fn exchange(move sock: http.Socket, method: str, move u: baria2.url.Url, extra: Vec<(str, str)>, read_ms: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, HttpError } {
+pub fn exchange(move sock: http.Socket, method: str, move u: baria2.url.Url, extra: Vec<(str, str)>, read_ms: u64) -> Reply needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, HttpError } {
     let req = request_text(method, baria2.url.request_target(u), baria2.url.host_header(u), extra)
 
     let sent: Result<(), std.sys.IoError> = try { .Ok(baria2.net.write_all(mut sock, req)?) } catch { e => .Err(e) }
@@ -320,7 +320,7 @@ pub fn is_success(status: u16) -> bool {
 
 /// Follows up to `max_hops` redirects and returns the final reply. Each hop opens its own
 /// connection, so a redirect never leaves a half-consumed body behind.
-pub fn fetch(move u: baria2.url.Url, method: str, extra: Vec<(str, str)>, max_hops: u64, policy: baria2.net.TlsPolicy) -> Reply needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError, std.sys.DnsError, std.Malformed, HttpError, baria2.net.OpenError } {
+pub fn fetch(move u: baria2.url.Url, method: str, extra: Vec<(str, str)>, max_hops: u64, policy: baria2.net.TlsPolicy) -> Reply needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError, std.sys.DnsError, std.Malformed, HttpError, baria2.net.OpenError } {
     let reply = loop (target: baria2.url.Url = u, hops: u64 = 0) {
         let base = target.clone()
         let sock = baria2.net.open(target.clone(), policy.clone())?
@@ -345,7 +345,7 @@ pub fn get_status(r: Reply) -> u16 {
     r.head.status
 }
 
-pub fn close_reply(move r: Reply) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn close_reply(move r: Reply) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     baria2.net.close_reader(move r.reader)
 }
 
@@ -366,7 +366,7 @@ fn truncated(what: str) -> std.sys.IoError {
 
 /// Reads up to `max` body bytes, appending them to `out`. Returns how many were appended.
 /// Handles both `Content-Length` bodies and chunked transfer-encoding.
-pub fn read_body(mut r: baria2.net.Reader, mut out: std.bytes.Bytes, max: u64, chunked: bool, mut st: ChunkState) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+pub fn read_body(mut r: baria2.net.Reader, mut out: std.bytes.Bytes, max: u64, chunked: bool, mut st: ChunkState) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let before = out.len()
     if !chunked {
         let _ = baria2.net.read_into(mut r, mut out, max)?
@@ -490,7 +490,7 @@ pub fn body_complete(chunked: bool, chunk_done: bool, declared: Option<u64>, rea
 ///
 /// A keep-alive peer never sends EOF after a delimited body, so this — not "read until 0" — is
 /// what a caller must use now that requests ask for keep-alive (B-01/B-02).
-pub fn read_body_all(mut r: baria2.net.Reader, mut out: std.bytes.Bytes, h: Head, cap: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn read_body_all(mut r: baria2.net.Reader, mut out: std.bytes.Bytes, h: Head, cap: u64) -> Option<u64> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let chunked = is_chunked(h)
     let declared = content_length(h)
     let st = chunk_state()
@@ -533,7 +533,7 @@ pub fn read_body_all(mut r: baria2.net.Reader, mut out: std.bytes.Bytes, h: Head
 /// Reads and discards the rest of a response body so the socket can serve another request.
 /// Returns false when the body cannot be delimited (no `Content-Length`, not chunked) or the
 /// stream broke: the caller must close the socket instead of reusing it.
-pub fn drain_body(mut r: baria2.net.Reader, h: Head) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn drain_body(mut r: baria2.net.Reader, h: Head) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if wants_close(h) { return false }
     let chunked = is_chunked(h)
     let expected = content_length(h)

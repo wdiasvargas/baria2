@@ -30,7 +30,7 @@ struct Outcome {
 /// Runs one URL end to end and returns its aria2c-compatible exit code, the file it actually
 /// wrote, whether this run produced that payload (`--checksum` has to hash the renamed
 /// target, not the name the URL implies), and the downloaded torrent still to follow (B-36).
-pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> (u16, Option<str>, bool, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> (u16, Option<str>, bool, Option<str>) needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // The plain command line watches nothing, so it gets a board with no reader (B-35).
     // B-20: Ctrl-C is friendly for a command-line transfer; the watcher is armed inside the
     // transfer itself, on the thread that forks its workers.
@@ -45,7 +45,7 @@ pub fn run_one(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, 
 
 /// B-35: the same transfer, with its progress published to a board under `gid` so a JSON-RPC
 /// client can watch it and cancel it. `board` is borrowed: the caller owns the handle.
-pub fn run_tracked(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> (u16, Option<str>, bool, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn run_tracked(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str) -> (u16, Option<str>, bool, Option<str>) needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // B-20: the RPC server owns the process's Ctrl-C. A job running inside it must not install a
     // watcher of its own, or it would swallow the keypress the server is supposed to die on.
     let stop = baria2.sigint.new_run()
@@ -57,7 +57,7 @@ pub fn run_tracked(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPoli
     }
 }
 
-fn run_detailed(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str, friendly: bool, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> (u16, Option<Outcome>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn run_detailed(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str, friendly: bool, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> (u16, Option<Outcome>) needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     // SOCKS5 in this build tunnels TCP/HTTP only; DHT, udp trackers and peer
     // connections would bypass the proxy, so BitTorrent over any configured
     // proxy is refused (B-15, B-34) instead of silently leaking traffic.
@@ -219,7 +219,7 @@ pub fn retry_from(cfg: baria2.cli.Config) -> baria2.worker.Retry {
 
 /// Drains the command line in batches of `-j` connections.
 /// The plain command line: one entry per URL, global settings.
-pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+pub fn run_all(cfg: baria2.cli.Config) -> u16 needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let entries: Vec<baria2.batch.Entry> = Vec.with_capacity(cfg.urls.len())
     let i: u64 = 0
     while i < cfg.urls.len() {
@@ -251,7 +251,7 @@ fn socks_refuses_torrent(cfg: baria2.cli.Config, entries: Vec<baria2.batch.Entry
     false
 }
 
-pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u16 needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     if socks_refuses_torrent(cfg.clone(), entries.clone()) {
         note(cfg, "baria2: a proxy cannot carry BitTorrent (DHT/udp/peers bypass it); refusing this torrent")
         return 2
@@ -310,7 +310,7 @@ pub fn run_batch(entries: Vec<baria2.batch.Entry>, cfg: baria2.cli.Config) -> u1
 }
 
 /// Applies the entry's overrides, then tries its mirrors in order.
-fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, overall: baria2.limit.Limits, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+fn run_entry(entry: baria2.batch.Entry, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, overall: baria2.limit.Limits, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> u16 needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let eff = cfg.clone()
     match entry.dir.clone() {
         .Some(d) => eff.dir = d,
@@ -572,7 +572,7 @@ fn metainfo_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
 /// B-36: hands a downloaded metainfo file to the BitTorrent engine. The engine runs `--exec`
 /// itself, once per payload file, so the `.torrent` never reaches the hook; the file is removed
 /// once the payload is complete and kept when the transfer failed, so a rerun can resume.
-fn follow_torrent(path: str, base: Option<str>, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+fn follow_torrent(path: str, base: Option<str>, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy) -> u16 needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     // B-39: the URL the `.torrent` was fetched from is the base a relative `url-list` needs.
     let code = baria2.torrent_engine.run_with_base(path.clone(), base, cfg, policy)
     if code == 0 {
@@ -594,7 +594,7 @@ pub fn effective_ua(cfg: baria2.cli.Config) -> str {
     }
 }
 
-fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str, friendly: bool, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {
+fn attempt(text: str, cfg: baria2.cli.Config, policy: baria2.net.TlsPolicy, limits: baria2.limit.Limits, board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>, gid: str, friendly: bool, stop: std.sync.Shared<std.sync.Mutex<bool>>) -> Outcome needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } fails { std.Malformed, baria2.worker.Failure } {
     // B-20: the friendly Ctrl-C is installed by the transfer's own poll loop, once the `.part`
     // and the control file exist to save. A keypress during the probe or the dial before that
     // keeps its default meaning: the process dies at once and there is nothing to resume yet.
@@ -789,7 +789,7 @@ fn segmented(
     gid: str,
     friendly: bool,
     stop: std.sync.Shared<std.sync.Mutex<bool>>,
-) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { baria2.worker.Failure } {
+) -> () needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { baria2.worker.Failure } {
     // Many small work units over a fixed pool (B-03): a connection that ends a unit takes
     // the next one from the queue, so a fast connection does more of the file and a
     // connection the server throttles holds only its own unit. A resumed run keeps the
@@ -1046,7 +1046,7 @@ fn streamed(
     gid: str,
     friendly: bool,
     stop: std.sync.Shared<std.sync.Mutex<bool>>,
-) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { baria2.worker.Failure } {
+) -> () needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { baria2.worker.Failure } {
     let part_bytes = size_of(p.part) ?? { 0 }
     let start_at = if saved.is_some() { part_bytes } else { 0 }
     let headers = cfg.headers.clone()
@@ -1223,7 +1223,7 @@ fn bridge(
     retry: baria2.worker.Retry,
     board: std.sync.Shared<std.sync.Mutex<Vec<baria2.progress.Job>>>,
     gid: str,
-) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> () needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let conn: Option<http.Socket> = Option.None
     // B-20: one row per worker for as long as the worker lives, so the progress line and the
     // --log record can show which connection is slow instead of only the sum of all of them.

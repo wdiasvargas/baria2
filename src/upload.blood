@@ -245,7 +245,7 @@ fn dead(why: str, code: u16) -> Sent {
 /// SHA-256 travels as `X-Chunk-SHA256`, so a retry re-reads the same on-disk bytes instead of
 /// remembering a chunk-sized buffer. `Ok(Some(sha))` carries the server's whole-file digest
 /// when it reports one; `Err(code)` is 3 for a refusal (4xx, do not retry) and 7 otherwise.
-pub fn post_chunk(plan: Plan, index: u64, policy: baria2.net.TlsPolicy, move hint: Option<http.Socket>) -> Sent needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn post_chunk(plan: Plan, index: u64, policy: baria2.net.TlsPolicy, move hint: Option<http.Socket>) -> Sent needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(plan.url.clone())?) } catch { _ => .Err(()) }
     let u = match parsed {
         .Ok(v) => v,
@@ -375,7 +375,7 @@ fn sha256_hex(path: str, size: u64) -> Option<str> needs { std.sys.Fs } {
 
 /// One worker: pulls indices from the shared counter until the plan is exhausted, keeping one
 /// HTTP/1.1 connection alive for its own chunks (B-01).
-fn worker(plan: Plan, policy: baria2.net.TlsPolicy, state: std.sync.Shared<std.sync.Mutex<Shared>>, total: u64, move gate: Option<baria2.limit.Gate>) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn worker(plan: Plan, policy: baria2.net.TlsPolicy, state: std.sync.Shared<std.sync.Mutex<Shared>>, total: u64, move gate: Option<baria2.limit.Gate>) -> () needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     defer baria2.limit.drop_opt(move gate)
     let conn: Option<http.Socket> = Option.None
     let running = true
@@ -568,7 +568,7 @@ fn xml_escape(text: str) -> str {
 /// keep-alive connection, and hands the socket back only when the body was fully consumed and
 /// the reply did not ask for a close. `chunk_sha` is the on-disk SHA-256 of a part body (B-12)
 /// and travels as `X-Chunk-SHA256`; control requests pass `None`.
-fn send_body(plan: Plan, method: str, query: Option<str>, ctype: Option<str>, move body: Vec<u8>, chunk_sha: Option<str>, policy: baria2.net.TlsPolicy, move hint: Option<http.Socket>) -> S3Sent needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn send_body(plan: Plan, method: str, query: Option<str>, ctype: Option<str>, move body: Vec<u8>, chunk_sha: Option<str>, policy: baria2.net.TlsPolicy, move hint: Option<http.Socket>) -> S3Sent needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(plan.url.clone())?) } catch { _ => .Err(()) }
     let u = match parsed {
         .Ok(v) => v,
@@ -713,7 +713,7 @@ pub struct S3Shared {
 /// One worker: pulls part indices from the shared counter and PUTs each one, remembering its
 /// ETag. A 4xx stops the run at once; a 5xx or a transport error is retried with the same backoff
 /// the custom upload uses.
-fn s3_worker(plan: Plan, upload_id: str, policy: baria2.net.TlsPolicy, state: std.sync.Shared<std.sync.Mutex<S3Shared>>, total: u64, move gate: Option<baria2.limit.Gate>) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn s3_worker(plan: Plan, upload_id: str, policy: baria2.net.TlsPolicy, state: std.sync.Shared<std.sync.Mutex<S3Shared>>, total: u64, move gate: Option<baria2.limit.Gate>) -> () needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     defer baria2.limit.drop_opt(move gate)
     let conn: Option<http.Socket> = Option.None
     let running = true
@@ -797,7 +797,7 @@ fn s3_worker(plan: Plan, upload_id: str, policy: baria2.net.TlsPolicy, state: st
 
 /// AbortMultipartUpload: drops the parts the server is holding so a failed run leaves nothing
 /// behind. Returns false when the abort itself did not go through (the caller reports it).
-fn abort_upload(plan: Plan, upload_id: str, policy: baria2.net.TlsPolicy) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn abort_upload(plan: Plan, upload_id: str, policy: baria2.net.TlsPolicy) -> bool needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let empty: Vec<u8> = Vec.new()
     let out = send_body(plan.clone(), "DELETE".clone(), Option.Some("uploadId=${url_encode(upload_id.clone())}"), Option.None, empty, Option.None, policy, Option.None)
     let S3Sent { outcome, reuse } = out
@@ -808,7 +808,7 @@ fn abort_upload(plan: Plan, upload_id: str, policy: baria2.net.TlsPolicy) -> boo
     }
 }
 
-fn run_s3(cfg: baria2.cli.Config, plan: Plan, policy: baria2.net.TlsPolicy) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+fn run_s3(cfg: baria2.cli.Config, plan: Plan, policy: baria2.net.TlsPolicy) -> u8 needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let total = chunk_count(plan.size, plan.chunk)
     if total == 0 {
         std.sys.Stdio.eprintln("baria2: ${plan.path} has nothing to upload")
@@ -1044,7 +1044,7 @@ fn base_name(path: str) -> str {
     }
 }
 
-pub fn run(cfg: baria2.cli.Config) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn run(cfg: baria2.cli.Config) -> u8 needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let url = match cfg.upload_url.clone() {
         .Some(v) => v,
         .None => {

@@ -49,7 +49,7 @@ pub fn announce_url(base: str, info_hash: [u8; 20], peer_id: [u8; 20], port: u16
 }
 
 /// Announces against one tracker and turns the compact peer list into addresses.
-pub fn announce(base: str, info_hash: [u8; 20], peer_id: [u8; 20], port: u16, left: u64, policy: baria2.net.TlsPolicy) -> Result<Vec<Peer>, TrackerError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn announce(base: str, info_hash: [u8; 20], peer_id: [u8; 20], port: u16, left: u64, policy: baria2.net.TlsPolicy) -> Result<Vec<Peer>, TrackerError> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let url_text = announce_url(base, info_hash, peer_id, port, left)
     let parsed: Result<baria2.url.Url, ()> = try { .Ok(baria2.url.parse(url_text)?) } catch { _ => .Err(()) }
     let url = match parsed {
@@ -133,7 +133,7 @@ pub fn tcp_only(trackers: Vec<str>) -> Vec<str> {
 }
 
 /// Tries each tracker in order until one yields peers.
-pub fn discover(trackers: Vec<str>, info_hash: [u8; 20], peer_id: [u8; 20], port: u16, left: u64, policy: baria2.net.TlsPolicy) -> Result<Vec<Peer>, TrackerError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn discover(trackers: Vec<str>, info_hash: [u8; 20], peer_id: [u8; 20], port: u16, left: u64, policy: baria2.net.TlsPolicy) -> Result<Vec<Peer>, TrackerError> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
     let last = bad("no tracker answered")
     let i: u64 = 0
     while i < trackers.len() {

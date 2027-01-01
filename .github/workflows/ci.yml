@@ -16,11 +16,11 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     env:
-      # package.lock pins refs/tags/v0.0.26 for every dependency, so the toolchain must be that
+      # package.lock pins refs/tags/v0.0.29 for every dependency, so the toolchain must be that
       # version: a newer installer HEAD refuses the lock ("the ref pin (expected
       # refs/tags/vX.Y.Z for toolchain X.Y.Z)"). Bumping this pin and BLOOD_PIN in install.sh
       # is one commit, with `blood pkg update` and the suite on the new compiler (B-40).
-      BLOOD_VERSION: "0.0.26"
+      BLOOD_VERSION: "0.0.29"
     steps:
       - uses: actions/checkout@v5
 
@@ -76,7 +76,7 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     env:
-      BLOOD_VERSION: "0.0.26"
+      BLOOD_VERSION: "0.0.29"
     steps:
       - uses: actions/checkout@v5
 
@@ -109,7 +109,7 @@ jobs:
         env:
           # the bootstrap fetches the source from GitHub; pin it to the commit under test
           BARIA2_REF: ${{ github.sha }}
-          BLOOD_VERSION: "0.0.26"
+          BLOOD_VERSION: "0.0.29"
         run: |
           set -euo pipefail
           curl -fsSLo /tmp/baria2-install.sh \

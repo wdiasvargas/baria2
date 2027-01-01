@@ -205,6 +205,12 @@ Status: the CI matrix now includes `ubuntu-24.04-arm` next to `ubuntu-latest`; b
 workflow: the official Blood installer supports only macos-arm64, linux-x86_64 and linux-arm64
 and exits for any other platform. The Windows job can be added when Blood ships a Windows build.
 
+B-40 note (0.0.29): Blood 0.0.29's `Grant` needs `source`, `http.Socket`/`tls.io` hold the
+`tls.Tls` service (`needs { tls.Tls }` threaded through the net/peer/nntp/upload/worker chain,
+`main` provides `tls.Unaudited`), and `tls.io.Handshake.client` fails `tls.Error`; the suite is
+`passed: 883   failed: 0` on the new compiler. `ci.yml`, `install.sh`, README, CONTRIBUTING and the
+project page pin 0.0.29.
+
 B-40 note (0.19.1): Blood 0.0.26 publishes a `windows-x86_64.zip` release asset, where 0.0.25
 published none. The baria2 installer is a POSIX shell script and the Blood installer still
 targets POSIX shells, so a Windows CI job means running them under Git Bash or shipping a

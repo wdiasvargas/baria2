@@ -88,7 +88,7 @@ pub fn read_range(share: Share, index: u64, begin: u64, len: u64) -> Option<Vec<
 }
 
 /// Serves one inbound peer: handshake, our bitfield, then unchoke + request handling.
-pub fn serve(move inbound: std.os.Fd, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, activity: std.sync.Shared<std.sync.Mutex<baria2.seeder.Activity>>, stop: std.sync.Shared<std.sync.Mutex<bool>>, max_uploads: u64, peer_id: [u8; 20], quiet: bool, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn serve(move inbound: std.os.Fd, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, activity: std.sync.Shared<std.sync.Mutex<baria2.seeder.Activity>>, stop: std.sync.Shared<std.sync.Mutex<bool>>, max_uploads: u64, peer_id: [u8; 20], quiet: bool, limits: baria2.limit.Limits) -> () needs { tls.Tls, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     // A connection is peer activity even before it asks for a block.
     mark_active(activity)
     let accepted = baria2.peer.accept(move inbound, share.meta.info_hash, peer_id)
@@ -219,7 +219,7 @@ fn be32(b: [u8], at: u64) -> u64 {
 /// Several of these run in parallel, which is how concurrency is obtained without handing
 /// a linear socket to another task. `v6` picks the listener family: a v6 peer is served
 /// exactly like a v4 one once accepted.
-fn serve_loop(port: u16, v6: bool, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, activity: std.sync.Shared<std.sync.Mutex<baria2.seeder.Activity>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn serve_loop(port: u16, v6: bool, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, activity: std.sync.Shared<std.sync.Mutex<baria2.seeder.Activity>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool, limits: baria2.limit.Limits) -> () needs { tls.Tls, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let opened = listen_shared(port, v6)
     let l = match opened {
         .Ok(v) => v,
@@ -264,7 +264,7 @@ fn listen_shared(port: u16, v6: bool) -> Result<Listener, str> needs { std.sys.N
 /// Starts `acceptors` uplink workers and waits until `stop` is set. `ipv6` adds a second,
 /// parallel set of acceptors on the same port with a v6 listener, so a peer announced over
 /// the IPv6 DHT can actually connect (`--enable-dht6`).
-pub fn serve_fanout(port: u16, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, activity: std.sync.Shared<std.sync.Mutex<baria2.seeder.Activity>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool, acceptors: u64, ipv6: bool, limits: baria2.limit.Limits) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn serve_fanout(port: u16, share: Share, states: std.sync.Shared<std.sync.Mutex<baria2.pieces.State>>, slots: std.sync.Shared<std.sync.Mutex<u64>>, activity: std.sync.Shared<std.sync.Mutex<baria2.seeder.Activity>>, max_uploads: u64, peer_id: [u8; 20], stop: std.sync.Shared<std.sync.Mutex<bool>>, quiet: bool, acceptors: u64, ipv6: bool, limits: baria2.limit.Limits) -> () needs { tls.Tls, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let k: u64 = 0

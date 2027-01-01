@@ -3,7 +3,7 @@
 ## Before you start
 
 Blood is pre-alpha: the language and its stdlib change between releases, and the toolchain is
-pinned here to **0.0.26**. Read `AGENTS.md` and, if you are new to the language,
+pinned here to **0.0.29**. Read `AGENTS.md` and, if you are new to the language,
 `blood guide` / `blood guide std`.
 
 ## Workflow
