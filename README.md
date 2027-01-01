@@ -788,7 +788,7 @@ missing.
 ## Roadmap
 
 What is actually open is [`docs/backlog.md`](docs/backlog.md), each item with the evidence that
-put it there. At 0.19.1 that is: the two TLS items blocked inside the toolchain (B-06 session
+put it there. At 0.19.2 that is: the two TLS items blocked inside the toolchain (B-06 session
 resumption, B-33 client certificates and an explicit insecure switch — `tls.ClientConfig` has
 neither field), BitTorrent encryption MSE/PE (no RC4 or DH in `std.crypto`), B-19 Windows (Blood
 0.0.29 ships a `windows-x86_64` archive, but both installers are POSIX shell scripts) and BEP 17

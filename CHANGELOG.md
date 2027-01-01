@@ -16,7 +16,7 @@ phase lands with tests that prove the behaviour end to end.
   `sig_schemes`), so B-06 (session resumption) and B-33 (client certificates, explicit insecure
   switch) remain blocked on the toolchain, not on baria2 plumbing.
 
-## [Unreleased]
+## [0.19.2] — 2026-12-31
 
 ### Changed
 - Blood 0.0.29 (was 0.0.26): `blood pkg update` moved the five dependencies from
